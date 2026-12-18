@@ -4,6 +4,47 @@
 
 操作员用 Apple Vision Pro 驱动 G1 双臂和 BrainCo 灵巧手。机器人上的 PC2 负责运动控制、三路相机采集和数据保存。Mac 可以查看实时反馈、回放示教数据，也可以运行 GR00T N1.7 模型。使用头显独立遥操时，无需打开 Mac。
 
+## 硬件配置
+
+**完整示教采集**使用一台 G1、机载 PC2、一对灵巧手、三台 USB 相机和一台 Vision Pro。**模型抓放**可在 PC2 或 Mac 上推理，当前模型只读取头部广角图像和双臂、双手状态，无需佩戴头显。
+
+### 机器人与遥操设备
+
+| 设备 | 数量 | 配置与用途 |
+| --- | ---: | --- |
+| Unitree G1 | 1 台 | 29 自由度版本，双臂各 7 轴。读取全身关节、机身 IMU 和电池状态，控制双臂与灵巧手。配套[运动学模型](robot_cpp/assets/README.md) |
+| 机载开发计算机 PC2 | 1 台 | 实测为 NVIDIA Jetson Orin NX，ARM64、Ubuntu 20.04、L4T R35.3.1。通过 Unitree SDK2 和 Cyclone DDS 接入机器人，运行 [C++ 机载服务](robot_cpp/README.md) |
+| BrainCo Revo 2 灵巧手 | 左右各 1 只 | 每手 6 路电机。采集十指触觉需使用[电容触觉版](G1Controller/docs/Tactile.md)并启用触觉采样 |
+| USB 转串口接口 | 2 路 | 每只手独占一路，接入 PC2，由[灵巧手串口桥](robot_cpp/g1_visualizer_hand_bridge/README.md)读写。另需匹配机载架构的 BrainCo Stark SDK |
+| Apple Vision Pro | 1 台 | 用于手部遥操，当前工程部署目标为 visionOS 2.0。使用头显内置追踪，需要手部追踪、世界感知和本地网络权限 |
+| 局域网设备 | 1 套 | 头显经 Wi-Fi 接入可访问 PC2 的局域网。Mac 可经 Wi-Fi 或千兆以太网连接，无网口时可用 USB 千兆网卡。控制网络需与公网隔离 |
+| 录制存储 | 按时长配置 | PC2 本地磁盘持续写入三路原始 MJPEG 与传感器记录，Mac 同步时另需留出副本空间。可按一次短录制的实际容量估算[存储需求](robot_cpp/docs/EPISODES.md) |
+| 供电与现场安全设备 | 1 套 | 准备机器人和头显的配套电池、充电设备、机器人及双臂的独立支撑和可用的硬件急停。软件急停不能替代硬件急停 |
+
+### 三路相机
+
+每个机位配 **1 台 USB 鱼眼相机、固定支架和数据线**。PC2 通过 Linux V4L2 采集，每路必须支持 **1920 × 1080 MJPEG**。下表给出实验室接线和 Mac 默认预览设置，实际帧率取决于相机输出、USB 带宽和网络。
+
+| 安装位置 | 设备名 | PC2 默认 USB 路径 | Mac 目标帧率 | 用途 |
+| --- | --- | --- | ---: | --- |
+| 头部前向广角 | `front` | `3.4` | 60 fps | 头显与 Mac 预览、示教录制、模型输入 |
+| 机器人左手腕 | `left` | `2.1.2` | 30 fps | 左手近景预览与录制 |
+| 机器人右手腕 | `right` | `2.1.4` | 30 fps | 右手近景预览与录制 |
+
+PC2 需同时接入三路相机和两路手部串口。若使用 USB 集线器，请核对供电和并发带宽。更改接线后在[机载配置](robot_cpp/config/server.example.json)中核对 `devices`。更换镜头或移动支架后，请重新核对[每路内参与手眼外参](G1Controller/docs/Cameras.md)。机载推理使用的[前向标定](G1Controller/docs/N1.7-DUAL-VLA.md)需单独更新。
+
+### 开发、推理与可选传感器
+
+| 用途 | 设备与配置 |
+| --- | --- |
+| 构建应用、监测与回放 | 1 台 Mac。控制台要求 macOS 14 或更高版本，构建头显应用还需带 visionOS SDK 的 Xcode。已部署的头显可独立遥操 |
+| 本机 VLA | 使用支持 Metal 的 Apple Silicon Mac 和 LibTorch MPS。本项目实测配置为 Apple M5、24 GB 统一内存。左右手模型文件各约 9.4 GiB，权重需另行部署 |
+| 机载 VLA | 复用 PC2 的 Jetson GPU，实测环境为 CUDA 11.4 和 LibTorch。[启动程序](robot_cpp/tools/native_n17/jetson_run.py)要求启动时至少有 **8 GiB 可用内存**。两种推理位置任选其一 |
+| 深度与点云采集（可选） | 1 台 Intel RealSense D435 或 D435i，供[独立采集进程](robot_cpp/docs/VISION.md#realsense-发布进程)采集彩色和深度数据。它独立于上述三路 USB 相机 |
+| 激光雷达采集（可选） | 1 台能发布兼容点云的激光雷达。[兼容采集配置](robot_cpp/legacy/sensors.example.json)示例使用 Livox MID-360 的 DDS 话题，按实际设备核对发布源。常规遥操和 N1.7 推理均无需雷达 |
+
+## 系统架构与模块导航
+
 ![Vision Pro、Mac 与 VLA 推理进程通过 PC2 连接 G1、BrainCo 双手和三路相机](robot_cpp/docs/images/system.svg)
 
 | 我想做什么 | 从这里开始 |
