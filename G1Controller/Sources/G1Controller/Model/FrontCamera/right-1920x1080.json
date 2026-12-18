@@ -1,0 +1,333 @@
+{
+  "camera": "right",
+  "port": "2.1.4",
+  "device": "/dev/v4l/by-path/platform-3610000.xhci-usb-0:2.1.4:1.0-video-index0",
+  "board": {
+    "squares": [
+      9,
+      7
+    ],
+    "square_px": 225,
+    "marker_px": 162,
+    "square_m": 0.022411764705882353,
+    "marker_m": 0.016136470588235294,
+    "dictionary": "DICT_5X5_100",
+    "scale_note": "Nominal 255 ppi. Unverified physical lengths. Intrinsics only."
+  },
+  "screen_px": [
+    3024,
+    1964
+  ],
+  "pattern": "charuco-9x7",
+  "source": "USB MJPEG",
+  "created_local": "2026-12-14T19:34:03.107908",
+  "model": "fisheye",
+  "K": [
+    [
+      759.3292835701184,
+      0.0,
+      948.507448529943
+    ],
+    [
+      0.0,
+      759.6767748648335,
+      538.4948266762493
+    ],
+    [
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "D": [
+    -0.015968870233429355,
+    0.0037248312383280626,
+    -0.00044157096268033206,
+    -0.0009261320411072468
+  ],
+  "rms_px": 0.3411675656655941,
+  "holdout_rms_px": 0.3582510646037943,
+  "validation": {
+    "pinhole": {
+      "error": "边缘畸变拟合不可靠，请补拍画面边缘"
+    },
+    "fisheye": {
+      "holdout_rms_px": 0.3582510646037943,
+      "per_view_rms_px": [
+        0.3816482696292926,
+        0.32442659490658055,
+        0.3711993358672674,
+        0.37093335903668984,
+        0.247339729284045,
+        0.3857487369704722
+      ]
+    }
+  },
+  "holdout_indices": [
+    2,
+    7,
+    12,
+    17,
+    22,
+    27
+  ],
+  "image_size": [
+    1920,
+    1080
+  ],
+  "view_count": 30,
+  "corners_grid_coverage": 9,
+  "num_valid_images": 30,
+  "files": [
+    "frame-001.jpg",
+    "frame-002.jpg",
+    "frame-003.jpg",
+    "frame-004.jpg",
+    "frame-005.jpg",
+    "frame-006.jpg",
+    "frame-007.jpg",
+    "frame-008.jpg",
+    "frame-009.jpg",
+    "frame-010.jpg",
+    "frame-011.jpg",
+    "frame-012.jpg",
+    "frame-013.jpg",
+    "frame-014.jpg",
+    "frame-015.jpg",
+    "frame-016.jpg",
+    "frame-017.jpg",
+    "frame-018.jpg",
+    "frame-019.jpg",
+    "frame-020.jpg",
+    "frame-021.jpg",
+    "frame-022.jpg",
+    "frame-023.jpg",
+    "frame-024.jpg",
+    "frame-025.jpg",
+    "frame-026.jpg",
+    "frame-027.jpg",
+    "frame-028.jpg",
+    "frame-029.jpg",
+    "frame-030.jpg"
+  ],
+  "opencv_version": "4.11.0",
+  "distortion_order": [
+    "k1",
+    "k2",
+    "k3",
+    "k4"
+  ],
+  "api": "cv2.fisheye",
+  "input": "Uncropped 1920x1080 right wrist USB MJPEG, optical coordinates +X right +Y down +Z forward",
+  "scope": "Intrinsics only. No metric depth, table plane or robot extrinsics.",
+  "session": "20261214-193403-right-screen",
+  "source_file": "intrinsics-193615-743352.json",
+  "source_sha256": "f3d84cf2e4357e6ac2b1accb2d2bbe5350617b0e18007fba9792d9ed523d5fd2",
+  "verification_file": "verify-193615-743352.json",
+  "verification_sha256": "6d2bdcedcbd29befde145598333f565721597bb288793949734b6f1fc162c0af",
+  "pose_groups": 30,
+  "verification": "review",
+  "limitations": [
+    "以下外侧 10% 区域不足两组姿态：bottom"
+  ],
+  "coverage": {
+    "grid_cells": 9,
+    "corners_yx": [
+      [
+        140,
+        236,
+        36
+      ],
+      [
+        153,
+        57,
+        171
+      ],
+      [
+        24,
+        3,
+        22
+      ]
+    ],
+    "independent_groups_yx": [
+      [
+        9,
+        13,
+        4
+      ],
+      [
+        10,
+        12,
+        8
+      ],
+      [
+        4,
+        1,
+        2
+      ]
+    ],
+    "hull_percent": 65.47932762398227,
+    "min_xy_px": [
+      72.02790069580078,
+      35.235774993896484
+    ],
+    "max_xy_px": [
+      1887.9193115234375,
+      893.2322387695312
+    ],
+    "outer_10pct_groups": {
+      "left": 3,
+      "right": 6,
+      "top": 8,
+      "bottom": 0
+    }
+  },
+  "observed_convex_hull_px": [
+    [
+      1887.9193115234375,
+      545.6558227539062
+    ],
+    [
+      1886.4490966796875,
+      668.4150390625
+    ],
+    [
+      1873.1258544921875,
+      893.2322387695312
+    ],
+    [
+      473.94342041015625,
+      869.189208984375
+    ],
+    [
+      406.17822265625,
+      866.8663330078125
+    ],
+    [
+      338.83721923828125,
+      863.0408325195312
+    ],
+    [
+      273.9165954589844,
+      856.7080078125
+    ],
+    [
+      152.53524780273438,
+      632.792236328125
+    ],
+    [
+      72.02790069580078,
+      461.7630310058594
+    ],
+    [
+      80.01947021484375,
+      397.28570556640625
+    ],
+    [
+      162.48641967773438,
+      181.05458068847656
+    ],
+    [
+      276.0830993652344,
+      58.89069366455078
+    ],
+    [
+      414.3435363769531,
+      49.06259536743164
+    ],
+    [
+      1031.82861328125,
+      35.235774993896484
+    ],
+    [
+      1300.0777587890625,
+      36.882408142089844
+    ],
+    [
+      1594.1876220703125,
+      131.4148406982422
+    ],
+    [
+      1878.5130615234375,
+      434.6903991699219
+    ],
+    [
+      1882.3448486328125,
+      470.1538391113281
+    ],
+    [
+      1885.64306640625,
+      507.244384765625
+    ]
+  ],
+  "grouped_cv_rms_px": 0.3620505934201323,
+  "grouped_cv_corner_rms_px": 0.4585117992690434,
+  "verification_summary": {
+    "valid_frames": 30,
+    "recovered_poses": 30,
+    "reprojection": {
+      "points": 842,
+      "rms_px": 0.3531476370491734,
+      "median_px": 0.23994925536271777,
+      "p95_px": 0.6385836460819714,
+      "max_px": 2.645837697303793
+    },
+    "evaluated_frames": 30,
+    "evaluated_corner_frames": 30,
+    "heldout_views": {
+      "points": 842,
+      "rms_px": 0.3620505934201323,
+      "median_px": 0.24575401291350646,
+      "p95_px": 0.6550757867875423,
+      "max_px": 2.6517403849432193
+    },
+    "heldout_views_and_corners": {
+      "points": 842,
+      "rms_px": 0.4585117992690434,
+      "median_px": 0.3260250716557281,
+      "p95_px": 0.8354634412164118,
+      "max_px": 3.103989852001316
+    }
+  },
+  "rectified_preview": {
+    "model": "pinhole",
+    "K": [
+      [
+        625.0,
+        0.0,
+        959.5
+      ],
+      [
+        0.0,
+        625.0,
+        539.5
+      ],
+      [
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "D": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "image_size": [
+      1920,
+      1080
+    ],
+    "note": "Virtual centred perspective crop. Use identity R and linear interpolation.",
+    "checked_pixels": 2073600,
+    "raw_min_xy_px": [
+      204.2861785888672,
+      1.4500744342803955
+    ],
+    "raw_max_xy_px": [
+      1692.728759765625,
+      1075.53955078125
+    ]
+  }
+}

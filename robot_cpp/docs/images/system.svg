@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="450" viewBox="0 0 1100 450" role="img" aria-labelledby="title desc">
+<title id="title">遥操系统架构</title><desc id="desc">Vision Pro 与 Mac 分别连接 PC2。机载服务协调控制权，读写机器人并采集相机和传感器数据。</desc>
+<rect x="0" y="0" width="1100" height="450" rx="24" fill="#0d192b" stroke="none"/>
+<g font-family="system-ui, PingFang SC, Microsoft YaHei, sans-serif">
+<rect x="34" y="30" width="6" height="32" rx="3" fill="#67efd0" stroke="none"/>
+<text x="56" y="56" font-size="30" fill="#f4f8ff" font-weight="650" text-anchor="start">遥操系统架构</text>
+<text x="1064" y="54" font-size="18" fill="#67efd0" font-weight="650" text-anchor="end">G1   /   SYSTEM</text>
+<rect x="34" y="88" width="292" height="96" rx="16" fill="#192c44" stroke="#304762"/>
+<text x="56" y="127" font-size="24" fill="#f4f8ff" font-weight="650" text-anchor="start">Vision Pro</text>
+<text x="56" y="161" font-size="19" fill="#c1d1e2" font-weight="400" text-anchor="start">位姿上行 · 前向预览</text>
+<rect x="774" y="88" width="292" height="96" rx="16" fill="#192c44" stroke="#304762"/>
+<text x="796" y="127" font-size="24" fill="#f4f8ff" font-weight="650" text-anchor="start">Unitree G1</text>
+<text x="796" y="161" font-size="19" fill="#c1d1e2" font-weight="400" text-anchor="start">29 轴反馈 · 双臂控制</text>
+<path d="M341 136h49m-9 -7 9 7 -9 7M350 129l-9 7 9 7" stroke="#8ac4ff" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M710 136h49m-9 -7 9 7 -9 7M719 129l-9 7 9 7" stroke="#67efd0" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="34" y="202" width="292" height="96" rx="16" fill="#192c44" stroke="#304762"/>
+<text x="56" y="241" font-size="24" fill="#f4f8ff" font-weight="650" text-anchor="start">Mac 控制台</text>
+<text x="56" y="275" font-size="19" fill="#c1d1e2" font-weight="400" text-anchor="start">状态监测 · 录制 · 急停</text>
+<rect x="774" y="202" width="292" height="96" rx="16" fill="#192c44" stroke="#304762"/>
+<text x="796" y="241" font-size="24" fill="#f4f8ff" font-weight="650" text-anchor="start">BrainCo 双手</text>
+<text x="796" y="275" font-size="19" fill="#c1d1e2" font-weight="400" text-anchor="start">12 路电机 · 指尖触觉</text>
+<path d="M341 250h49m-9 -7 9 7 -9 7M350 243l-9 7 9 7" stroke="#8ac4ff" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M710 250h49m-9 -7 9 7 -9 7M719 243l-9 7 9 7" stroke="#67efd0" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="34" y="316" width="292" height="96" rx="16" fill="#192c44" stroke="#304762"/>
+<text x="56" y="355" font-size="24" fill="#f4f8ff" font-weight="650" text-anchor="start">VLA 推理进程</text>
+<text x="56" y="389" font-size="19" fill="#c1d1e2" font-weight="400" text-anchor="start">Mac MPS 或 PC2 CUDA</text>
+<rect x="774" y="316" width="292" height="96" rx="16" fill="#192c44" stroke="#304762"/>
+<text x="796" y="355" font-size="24" fill="#f4f8ff" font-weight="650" text-anchor="start">三路 USB 相机</text>
+<text x="796" y="389" font-size="19" fill="#c1d1e2" font-weight="400" text-anchor="start">头部广角 · 左腕 · 右腕</text>
+<path d="M341 364h49m-9 -7 9 7 -9 7M350 357l-9 7 9 7" stroke="#8ac4ff" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M759 364h-49m9 -7 -9 7 9 7" stroke="#67efd0" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="404" y="88" width="292" height="324" rx="16" fill="#103638" stroke="#29746c"/>
+<text x="550" y="133" font-size="22" fill="#67efd0" font-weight="650" text-anchor="middle">PC2</text>
+<text x="550" y="176" font-size="32" fill="#f4f8ff" font-weight="650" text-anchor="middle">g1_server</text>
+<path d="M434 201H666" stroke="#29746c" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="550" y="244" font-size="21" fill="#e1fffa" font-weight="400" text-anchor="middle">跟随与 API 交接</text>
+<text x="550" y="286" font-size="21" fill="#e1fffa" font-weight="400" text-anchor="middle">逆运动学与持位</text>
+<text x="550" y="328" font-size="21" fill="#e1fffa" font-weight="400" text-anchor="middle">三路采集与预览</text>
+<text x="550" y="370" font-size="21" fill="#e1fffa" font-weight="400" text-anchor="middle">手动录制与急停保存</text>
+</g></svg>

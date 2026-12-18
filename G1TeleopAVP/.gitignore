@@ -1,0 +1,29 @@
+# Xcode / build
+build/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+*.xcworkspace/xcuserdata/
+*.xcworkspace/xcshareddata/swiftpm/configuration/
+
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.pyc
+
+# simulator build
+build-sim/
+
+# Local signing, simulation and robot credentials
+build-device/
+*.app/
+*.pem
+*.mobileprovision
+*.p12
+.env
+.g1-device
+robot/launcher_config.json
+# Lab captures stay local, except for the samples already in Git.
+docs/0[3-9]-*.png

@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="480" viewBox="0 0 1100 480" role="img" aria-labelledby="title desc">
+<title id="title">GR00T N1.7 推理与执行</title><desc id="desc">同一时间只运行一个模型主机。启用推理与允许提交动作分别配置，模型权重单独部署。</desc>
+<rect x="0" y="0" width="1100" height="480" rx="24" fill="#0d192b" stroke="none"/>
+<g font-family="system-ui, PingFang SC, Microsoft YaHei, sans-serif">
+<rect x="34" y="30" width="6" height="32" rx="3" fill="#67efd0" stroke="none"/>
+<text x="56" y="56" font-size="30" fill="#f4f8ff" font-weight="650" text-anchor="start">GR00T N1.7 推理与执行</text>
+<text x="1064" y="54" font-size="18" fill="#67efd0" font-weight="650" text-anchor="end">VLA   /   STAGE C</text>
+<text x="34" y="107" font-size="18" fill="#8ac4ff" font-weight="650" text-anchor="start">输入</text>
+<text x="394" y="107" font-size="18" fill="#67efd0" font-weight="650" text-anchor="start">处理</text>
+<text x="754" y="107" font-size="18" fill="#ffcb7e" font-weight="650" text-anchor="start">输出</text>
+<rect x="34" y="123" width="312" height="84" rx="16" fill="#192e48" stroke="none"/>
+<text x="52" y="157" font-size="22" fill="#8ac4ff" font-weight="650" text-anchor="start">前向广角原图</text>
+<text x="52" y="188" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">模型只使用一个 RGB 视角</text>
+<path d="M356 165h28m-9 -7 9 7 -9 7" stroke="#c1d1e2" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="394" y="123" width="312" height="84" rx="16" fill="#10393b" stroke="none"/>
+<text x="412" y="157" font-size="22" fill="#67efd0" font-weight="650" text-anchor="start">图像预处理</text>
+<text x="412" y="188" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">Mac 按前向内参校正</text>
+<path d="M716 165h28m-9 -7 9 7 -9 7" stroke="#c1d1e2" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="754" y="123" width="312" height="84" rx="16" fill="#332e2b" stroke="none"/>
+<text x="772" y="157" font-size="22" fill="#ffcb7e" font-weight="650" text-anchor="start">模型输入</text>
+<text x="772" y="188" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">前向图像与 26 维状态</text>
+<rect x="34" y="223" width="312" height="84" rx="16" fill="#192e48" stroke="none"/>
+<text x="52" y="257" font-size="22" fill="#8ac4ff" font-weight="650" text-anchor="start">图像与双臂、双手状态</text>
+<text x="52" y="288" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">按任务选择左手或右手模型</text>
+<path d="M356 265h28m-9 -7 9 7 -9 7" stroke="#c1d1e2" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="394" y="223" width="312" height="84" rx="16" fill="#10393b" stroke="none"/>
+<text x="412" y="257" font-size="22" fill="#67efd0" font-weight="650" text-anchor="start">g1_stage_c</text>
+<text x="412" y="288" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">Mac MPS 或 PC2 CUDA</text>
+<path d="M716 265h28m-9 -7 9 7 -9 7" stroke="#c1d1e2" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="754" y="223" width="312" height="84" rx="16" fill="#332e2b" stroke="none"/>
+<text x="772" y="257" font-size="22" fill="#ffcb7e" font-weight="650" text-anchor="start">prediction</text>
+<text x="772" y="288" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">仅诊断，返回偏差和耗时</text>
+<rect x="34" y="323" width="312" height="84" rx="16" fill="#192e48" stroke="none"/>
+<text x="52" y="357" font-size="22" fill="#8ac4ff" font-weight="650" text-anchor="start">同一轮观测与预测</text>
+<text x="52" y="388" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">仅执行模式提交动作</text>
+<path d="M356 365h28m-9 -7 9 7 -9 7" stroke="#c1d1e2" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="394" y="323" width="312" height="84" rx="16" fill="#10393b" stroke="none"/>
+<text x="412" y="357" font-size="22" fill="#67efd0" font-weight="650" text-anchor="start">target</text>
+<text x="412" y="388" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">检查权限、时效与关节偏差</text>
+<path d="M716 365h28m-9 -7 9 7 -9 7" stroke="#c1d1e2" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="754" y="323" width="312" height="84" rx="16" fill="#332e2b" stroke="none"/>
+<text x="772" y="357" font-size="22" fill="#ffcb7e" font-weight="650" text-anchor="start">机载控制器</text>
+<text x="772" y="388" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">有效序列按时间插值执行</text>
+<text x="34" y="457" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">同一时间只运行一个模型主机。启用推理与允许提交动作分别配置，模型权重单独部署。</text>
+</g></svg>

@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="480" viewBox="0 0 1100 480" role="img" aria-labelledby="title desc">
+<title id="title">双臂控制与急停</title><desc id="desc">软件急停请求已接收和双臂已确认持位是两个状态。现场仍需独立支撑和硬件急停。</desc>
+<rect x="0" y="0" width="1100" height="480" rx="24" fill="#0d192b" stroke="none"/>
+<g font-family="system-ui, PingFang SC, Microsoft YaHei, sans-serif">
+<rect x="34" y="30" width="6" height="32" rx="3" fill="#67efd0" stroke="none"/>
+<text x="56" y="56" font-size="30" fill="#f4f8ff" font-weight="650" text-anchor="start">双臂控制与急停</text>
+<text x="1064" y="54" font-size="18" fill="#67efd0" font-weight="650" text-anchor="end">PC2   /   CONTROL</text>
+<text x="34" y="107" font-size="18" fill="#8ac4ff" font-weight="650" text-anchor="start">请求来源</text>
+<text x="394" y="107" font-size="18" fill="#67efd0" font-weight="650" text-anchor="start">机载处理</text>
+<text x="754" y="107" font-size="18" fill="#ffcb7e" font-weight="650" text-anchor="start">执行结果</text>
+<rect x="34" y="123" width="312" height="84" rx="16" fill="#192e48" stroke="none"/>
+<text x="52" y="157" font-size="22" fill="#8ac4ff" font-weight="650" text-anchor="start">Vision Pro</text>
+<text x="52" y="188" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">双腕姿态与手指骨架</text>
+<path d="M356 165h28m-9 -7 9 7 -9 7" stroke="#c1d1e2" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="394" y="123" width="312" height="84" rx="16" fill="#10393b" stroke="none"/>
+<text x="412" y="157" font-size="22" fill="#67efd0" font-weight="650" text-anchor="start">跟随解算</text>
+<text x="412" y="188" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">逆运动学与手指重定向</text>
+<path d="M716 165h28m-9 -7 9 7 -9 7" stroke="#c1d1e2" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="754" y="123" width="312" height="84" rx="16" fill="#332e2b" stroke="none"/>
+<text x="772" y="157" font-size="22" fill="#ffcb7e" font-weight="650" text-anchor="start">双臂与灵巧手</text>
+<text x="772" y="188" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">按有效追踪更新目标</text>
+<rect x="34" y="223" width="312" height="84" rx="16" fill="#192e48" stroke="none"/>
+<text x="52" y="257" font-size="22" fill="#8ac4ff" font-weight="650" text-anchor="start">Mac / API</text>
+<text x="52" y="288" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">预设姿态或模型动作</text>
+<path d="M356 265h28m-9 -7 9 7 -9 7" stroke="#c1d1e2" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="394" y="223" width="312" height="84" rx="16" fill="#10393b" stroke="none"/>
+<text x="412" y="257" font-size="22" fill="#67efd0" font-weight="650" text-anchor="start">接管检查</text>
+<text x="412" y="288" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">持位、控制权与目标有效性</text>
+<path d="M716 265h28m-9 -7 9 7 -9 7" stroke="#c1d1e2" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="754" y="223" width="312" height="84" rx="16" fill="#332e2b" stroke="none"/>
+<text x="772" y="257" font-size="22" fill="#ffcb7e" font-weight="650" text-anchor="start">目标执行</text>
+<text x="772" y="288" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">拒绝的指令不排队</text>
+<rect x="34" y="323" width="312" height="84" rx="16" fill="#192e48" stroke="none"/>
+<text x="52" y="357" font-size="22" fill="#8ac4ff" font-weight="650" text-anchor="start">软件急停</text>
+<text x="52" y="388" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">头显或 Mac 发出请求</text>
+<path d="M356 365h28m-9 -7 9 7 -9 7" stroke="#c1d1e2" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="394" y="323" width="312" height="84" rx="16" fill="#10393b" stroke="none"/>
+<text x="412" y="357" font-size="22" fill="#67efd0" font-weight="650" text-anchor="start">撤销运动授权</text>
+<text x="412" y="388" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">取消跟随、回位与 API 目标</text>
+<path d="M716 365h28m-9 -7 9 7 -9 7" stroke="#c1d1e2" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="754" y="323" width="312" height="84" rx="16" fill="#332e2b" stroke="none"/>
+<text x="772" y="357" font-size="22" fill="#ffcb7e" font-weight="650" text-anchor="start">请求原位持位</text>
+<text x="772" y="388" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">检查反馈与持位确认</text>
+<text x="34" y="457" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">软件急停请求已接收和双臂已确认持位是两个状态。现场仍需独立支撑和硬件急停。</text>
+</g></svg>

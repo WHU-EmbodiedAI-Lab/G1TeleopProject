@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="480" viewBox="0 0 1100 480" role="img" aria-labelledby="title desc">
+<title id="title">三路采集与录制</title><desc id="desc">服务启动时间、内存上限和数据缺失都会影响实际保存时长。断电不会触发软件急停保存。</desc>
+<rect x="0" y="0" width="1100" height="480" rx="24" fill="#0d192b" stroke="none"/>
+<g font-family="system-ui, PingFang SC, Microsoft YaHei, sans-serif">
+<rect x="34" y="30" width="6" height="32" rx="3" fill="#67efd0" stroke="none"/>
+<text x="56" y="56" font-size="30" fill="#f4f8ff" font-weight="650" text-anchor="start">三路采集与录制</text>
+<text x="1064" y="54" font-size="18" fill="#67efd0" font-weight="650" text-anchor="end">PC2   /   DATA</text>
+<text x="34" y="107" font-size="18" fill="#8ac4ff" font-weight="650" text-anchor="start">数据来源</text>
+<text x="394" y="107" font-size="18" fill="#67efd0" font-weight="650" text-anchor="start">处理方式</text>
+<text x="754" y="107" font-size="18" fill="#ffcb7e" font-weight="650" text-anchor="start">读取位置</text>
+<rect x="34" y="123" width="312" height="84" rx="16" fill="#192e48" stroke="none"/>
+<text x="52" y="157" font-size="22" fill="#8ac4ff" font-weight="650" text-anchor="start">三路 USB 相机</text>
+<text x="52" y="188" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">头部广角、左腕、右腕</text>
+<path d="M356 165h28m-9 -7 9 7 -9 7" stroke="#c1d1e2" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="394" y="123" width="312" height="84" rx="16" fill="#10393b" stroke="none"/>
+<text x="412" y="157" font-size="22" fill="#67efd0" font-weight="650" text-anchor="start">预览流 · 8102</text>
+<text x="412" y="188" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">按订阅生成 JPEG 预览</text>
+<path d="M716 165h28m-9 -7 9 7 -9 7" stroke="#c1d1e2" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="754" y="123" width="312" height="84" rx="16" fill="#332e2b" stroke="none"/>
+<text x="772" y="157" font-size="22" fill="#ffcb7e" font-weight="650" text-anchor="start">实时画面</text>
+<text x="772" y="188" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">头显看前向，Mac 可看三路</text>
+<rect x="34" y="223" width="312" height="84" rx="16" fill="#192e48" stroke="none"/>
+<text x="52" y="257" font-size="22" fill="#8ac4ff" font-weight="650" text-anchor="start">原始图像与传感器</text>
+<text x="52" y="288" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">三路 MJPEG 与关节、手部反馈</text>
+<path d="M356 265h28m-9 -7 9 7 -9 7" stroke="#c1d1e2" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="394" y="223" width="312" height="84" rx="16" fill="#10393b" stroke="none"/>
+<text x="412" y="257" font-size="22" fill="#67efd0" font-weight="650" text-anchor="start">手动录制</text>
+<text x="412" y="288" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">Mac 和头显控制同一会话</text>
+<path d="M716 265h28m-9 -7 9 7 -9 7" stroke="#c1d1e2" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="754" y="223" width="312" height="84" rx="16" fill="#332e2b" stroke="none"/>
+<text x="772" y="257" font-size="22" fill="#ffcb7e" font-weight="650" text-anchor="start">episode_NNNN</text>
+<text x="772" y="288" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">原始帧、传感器与索引</text>
+<rect x="34" y="323" width="312" height="84" rx="16" fill="#192e48" stroke="none"/>
+<text x="52" y="357" font-size="22" fill="#8ac4ff" font-weight="650" text-anchor="start">同一组原始数据</text>
+<text x="52" y="388" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">独立于预览帧率和画质</text>
+<path d="M356 365h28m-9 -7 9 7 -9 7" stroke="#c1d1e2" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="394" y="323" width="312" height="84" rx="16" fill="#10393b" stroke="none"/>
+<text x="412" y="357" font-size="22" fill="#67efd0" font-weight="650" text-anchor="start">滚动缓存 · 最多 30 秒</text>
+<text x="412" y="388" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">收到软件急停后冻结片段</text>
+<path d="M716 365h28m-9 -7 9 7 -9 7" stroke="#c1d1e2" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="754" y="323" width="312" height="84" rx="16" fill="#332e2b" stroke="none"/>
+<text x="772" y="357" font-size="22" fill="#ffcb7e" font-weight="650" text-anchor="start">emergency_&lt;UUID&gt;</text>
+<text x="772" y="388" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">资料库标注急停来源</text>
+<text x="34" y="457" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">服务启动时间、内存上限和数据缺失都会影响实际保存时长。断电不会触发软件急停保存。</text>
+</g></svg>

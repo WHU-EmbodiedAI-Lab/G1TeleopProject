@@ -1,0 +1,847 @@
+//
+//  RobotLauncher.swift
+//  G1Teleop
+//
+//  机器人端启动器（PC2 上的 g1_server，端口 8099）的客户端。
+//
+//  机载服务决定头显是否可以独立跟随。旧版本仍要求 Mac 在线。
+
+import Foundation
+
+/// 机器人端一次状态快照
+struct RobotSnapshot: Decodable {
+    var proc: String = "stopped"
+    var ready: Bool = false
+    var following: Bool = false
+    var paused: Bool = false
+    var recording: Bool = false
+    var rawDir: String = ""
+    var datasetDir: String = ""
+    var rawEpisodes: Int = 0
+    var lerobotEpisodes: Int = 0
+    var error: String?
+    var convertOK: Bool?
+    let teleopPort: Bool
+    let version: String?
+    let hb: SupervisorHeartbeat?
+    let hbAge: Double?
+    // Decode display-only values separately. Bad BMS telemetry must never
+    // invalidate the supervisor heartbeat or turn into a synthetic zero.
+    let g1Battery: Int?
+    var maintenanceLock: Bool { hb?.MAINTENANCE_LOCK == true }
+    private enum DisplayKeys: String, CodingKey { case G1_BATTERY }
+    enum CodingKeys: String, CodingKey {
+        case proc, ready, following, paused, recording, error
+        case rawDir = "raw_dir"
+        case datasetDir = "dataset_dir"
+        case rawEpisodes = "raw_episodes"
+        case lerobotEpisodes = "lerobot_episodes"
+        case lastConvert = "last_convert"
+        case teleopPort = "teleop_port"
+        case version, hb
+        case hbAge = "hb_age"
+    }
+
+    private struct ConvertBlock: Decodable { let ok: Bool? }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        hb = try? c.decode(SupervisorHeartbeat.self, forKey: .hb)
+        hbAge = try? c.decode(Double.self, forKey: .hbAge)
+        let display = try? c.nestedContainer(keyedBy: DisplayKeys.self, forKey: .hb)
+        if let percent = try? display?.decode(Double.self, forKey: .G1_BATTERY),
+           percent.isFinite, (0...100).contains(percent) {
+            g1Battery = Int(percent.rounded())
+        } else {
+            g1Battery = nil
+        }
+        proc = try c.decode(String.self, forKey: .proc)
+        guard ["starting", "running", "stopped", "error"].contains(proc) else {
+            throw DecodingError.dataCorruptedError(forKey: .proc, in: c, debugDescription: "未知的遥操服务状态")
+        }
+        ready = try c.decode(Bool.self, forKey: .ready)
+        following = try c.decode(Bool.self, forKey: .following)
+        paused = try c.decode(Bool.self, forKey: .paused)
+        recording = try c.decode(Bool.self, forKey: .recording)
+        teleopPort = try c.decode(Bool.self, forKey: .teleopPort)
+        version = try c.decodeIfPresent(String.self, forKey: .version)
+        rawDir = (try? c.decode(String.self, forKey: .rawDir)) ?? ""
+        datasetDir = (try? c.decode(String.self, forKey: .datasetDir)) ?? ""
+        rawEpisodes = (try? c.decode(Int.self, forKey: .rawEpisodes)) ?? 0
+        lerobotEpisodes = (try? c.decode(Int.self, forKey: .lerobotEpisodes)) ?? 0
+        let rawError: String? = (try? c.decodeIfPresent(String.self, forKey: .error)) ?? nil
+        error = (rawError?.isEmpty == false) ? rawError : nil
+        let block: ConvertBlock? = (try? c.decodeIfPresent(ConvertBlock.self, forKey: .lastConvert)) ?? nil
+        convertOK = block?.ok
+    }
+}
+
+/// A status readout can explain a denial, never grant control. Its deadline
+/// remains valid during a lock, unlike the shorter-lived follow permission.
+struct RobotPanelStatus {
+    let expires: Double
+    let battery: Int?
+    let unavailable: String?
+    let independentVision: Bool
+    private let tracking: String?
+    private let operatorStopped: Bool
+    private let takeover: Bool
+
+    init(_ s: RobotSnapshot, startedAt: Double, now: Double) {
+        guard s.proc == "running", s.teleopPort,
+              let h = s.hb, h.G1_SUPERVISED, let age = s.hbAge,
+              age.isFinite, age >= 0, startedAt <= now, startedAt + 0.7 - age > now,
+              (1...VisionGate.maxID).contains(h.CONTROL_EPOCH),
+              (1...VisionGate.maxID).contains(h.CONTROL_SAMPLE),
+              ["stopped", "hold", "vision", "api"].contains(h.CONTROL_PHASE)
+        else {
+            expires = -.infinity
+            independentVision = false
+            operatorStopped = false
+            takeover = false
+            battery = nil
+            tracking = nil
+            if s.proc != "running" || !s.teleopPort {
+                unavailable = "PC2 遥操服务未就绪"
+            } else if s.hb?.G1_SUPERVISED != true {
+                unavailable = "缺少机载状态，请核对头显 IP 和机载配置"
+            } else {
+                unavailable = "PC2 状态已过期或不完整"
+            }
+            return
+        }
+        expires = startedAt + 0.7 - age
+        battery = s.g1Battery
+        operatorStopped = h.MAC_ESTOP == true && h.LOCKED && h.CONTROL_PHASE == "stopped" &&
+            !h.START && !s.following && h.RETURNING != true && h.FATAL != true && !s.maintenanceLock && !h.STOP
+        takeover = h.apiTakeover && !h.stopped && h.RESTART_PENDING != true
+        independentVision = h.independentVision && !h.stopped && h.RESTART_PENDING != true
+        if h.CONTROL_PHASE != "vision" || !h.permitsVision || h.stopped || h.RESTART_PENDING == true {
+            tracking = nil
+        } else if h.RETURN_STATE == "interrupted" && !h.START && h.RETURNING != true && !h.TRACKING_FRESH {
+            tracking = h.interruptedReturnNotice
+        } else if h.TRACKING_HOLD == true {
+            tracking = s.following ? "双手追踪短暂中断，保持上一帧目标" : "跟随已暂停，请手动重新准备双手"
+        } else if h.TRACKING_RECOVERY == true {
+            tracking = "正在平稳恢复双手追踪"
+        } else {
+            tracking = nil
+        }
+        if operatorStopped {
+            unavailable = h.stopNotice
+        } else if h.RESTART_PENDING == true {
+            unavailable = "PC2 正在重启遥操服务"
+        } else if let reason = h.stopNotice ?? h.connectionIssue {
+            unavailable = reason
+        } else if h.START != s.following {
+            unavailable = "跟随状态正在同步"
+        } else if !s.following && h.INITIALIZING {
+            unavailable = "PC2 正在初始化"
+        } else if !s.following && h.RETURN_STATE == "interrupted" && !h.HOLD_CONFIRMED {
+            unavailable = h.interruptedReturnNotice
+        } else if !s.following && (!s.ready || !h.READY) {
+            unavailable = "PC2 尚未准备好，请核对机载反馈"
+        } else if s.following && !h.TRACKING_FRESH {
+            unavailable = "PC2 未收到有效双手追踪"
+        } else {
+            unavailable = nil
+        }
+    }
+
+    func batteryPercent(at now: Double) -> Int? { now < expires ? battery : nil }
+    func emergencyStopped(at now: Double) -> Bool { now < expires && operatorStopped }
+    func canTakeOverAPI(at now: Double) -> Bool { now < expires && takeover }
+    func trackingNotice(at now: Double) -> String? { now < expires ? tracking : nil }
+    func reason(at now: Double) -> String? {
+        if expires.isFinite && now >= expires { return "PC2 状态已过期" }
+        return unavailable
+    }
+}
+
+/// Bind a rendered action to the same PC2 process and control generation.
+/// Use the latest sample from that generation when the button is tapped.
+struct RuntimeIdentity: Equatable {
+    let endpointRevision: Int
+    let runtimeID: Int
+    let epoch: Int
+}
+
+/// Saving a pose is independent of recording a dataset. A previous saved pose,
+/// even in the same runtime, must never acknowledge a new request.
+struct HomeCapture: Equatable {
+    let identity: RuntimeIdentity
+    let previousRevision: Int
+    let sample: Int
+    let expires: Double
+
+    init?(_ s: RobotSnapshot, panel: RobotPanelStatus, revision: Int, now: Double) {
+        guard now < panel.expires, let h = s.hb, h.CAN_SET_HOME == true,
+              h.CONTROL_PHASE == "vision", h.permitsVision, !h.stopped,
+              h.HOME_SAVING == false, h.RESTART_PENDING != true, !h.INITIALIZING,
+              h.START, s.following, s.ready, h.READY, h.TRACKING_FRESH,
+              !s.recording, h.RECORD_RUNNING == false, h.RETURNING == false,
+              let runtime = h.RUNTIME_ID, (1...VisionGate.maxID).contains(runtime),
+              let prior = h.HOME_REVISION, (0...VisionGate.maxID).contains(prior) else { return nil }
+        identity = RuntimeIdentity(endpointRevision: revision, runtimeID: runtime, epoch: h.CONTROL_EPOCH)
+        previousRevision = prior
+        sample = h.CONTROL_SAMPLE
+        expires = panel.expires
+    }
+
+    func path(pressed: RuntimeIdentity, now: Double) -> String? {
+        guard pressed == identity, now < expires - 0.25 else { return nil }
+        return "/cmd?c=CMD_SET_HOME.\(identity.epoch).\(sample)"
+    }
+
+    enum Outcome { case pending, saved, failed, unknown }
+    func outcome(_ s: RobotSnapshot, panel: RobotPanelStatus, revision: Int, now: Double,
+                 acceptedRevision: Int) -> Outcome {
+        guard revision == identity.endpointRevision, acceptedRevision > previousRevision,
+              acceptedRevision <= VisionGate.maxID else { return .unknown }
+        guard now < panel.expires, let h = s.hb else { return .pending }
+        guard h.RUNTIME_ID == identity.runtimeID else { return .unknown }
+        if h.HOME_SAVING == true { return .pending }
+        if h.HOME_SAVE_ERROR == true { return .failed }
+        guard let current = h.HOME_REVISION else { return .unknown }
+        if current < acceptedRevision { return .pending }
+        return current == acceptedRevision && h.HOME_CUSTOM == true &&
+            h.HOME_AVAILABLE == true && h.HOME_SAVING == false ? .saved : .unknown
+    }
+}
+
+/// An explicit request to end an operator emergency stop. It never arms the hands.
+struct StandbyResume: Equatable {
+    let identity: RuntimeIdentity
+    private let sample: Int
+    private let expires: Double
+
+    init?(_ s: RobotSnapshot, panel: RobotPanelStatus, revision: Int, now: Double) {
+        guard panel.emergencyStopped(at: now), let h = s.hb, let runtime = h.RUNTIME_ID,
+              (1...VisionGate.maxID).contains(runtime), h.G1_SUPERVISED,
+              h.MAC_STOP_ONLY == true, h.VISION_INDEPENDENT == true, h.MAC_ESTOP == true,
+              h.CAN_RESUME == true, h.LOCKED, h.CONTROL_PHASE == "stopped", !h.STOP,
+              h.READY, s.ready, h.FATAL != true,
+              h.MAINTENANCE_LOCK == false, h.RESTART_PENDING == false,
+              !s.recording, h.RECORD_RUNNING == false, !h.START, !s.following,
+              !h.INITIALIZING, h.RETURNING == false else { return nil }
+        identity = RuntimeIdentity(endpointRevision: revision, runtimeID: runtime, epoch: h.CONTROL_EPOCH)
+        sample = h.CONTROL_SAMPLE
+        expires = panel.expires
+    }
+
+    func path(pressed: RuntimeIdentity, now: Double) -> String? {
+        guard identity == pressed, now < expires - 0.25 else { return nil }
+        return "/cmd?c=CMD_RESUME.\(identity.epoch).\(sample)"
+    }
+
+    /// An HTTP acknowledgement alone does not establish standby.
+    func completed(_ s: RobotSnapshot, panel: RobotPanelStatus, revision: Int, now: Double) -> Bool {
+        guard revision == identity.endpointRevision, now < panel.expires, panel.reason(at: now) == nil,
+              let h = s.hb, h.RUNTIME_ID == identity.runtimeID, h.MAC_STOP_ONLY == true,
+              h.MAC_ESTOP == false, !h.stopped, h.independentVision,
+              h.CONTROL_EPOCH == identity.epoch % VisionGate.maxID + 1,
+              h.RESTART_PENDING == false, !h.START, !s.following, !h.INITIALIZING,
+              h.RETURNING == false, !s.recording, h.RECORD_RUNNING == false else { return false }
+        return true
+    }
+}
+
+struct RuntimeRestart: Equatable {
+    typealias Identity = RuntimeIdentity
+
+    let identity: Identity
+    private let sample: Int
+    private let expires: Double
+
+    init?(_ s: RobotSnapshot, panel: RobotPanelStatus, revision: Int, now: Double) {
+        guard panel.reason(at: now) == nil, now < panel.expires,
+              let h = s.hb, let runtime = h.RUNTIME_ID, (1...VisionGate.maxID).contains(runtime),
+              h.CAN_RESTART == true, h.RESTART_PENDING == false, h.permitsVision,
+              h.CONTROL_PHASE == "vision", !h.LOCKED, !h.STOP, !s.maintenanceLock,
+              !s.recording, h.RECORD_RUNNING == false, !h.START, !s.following,
+              !h.INITIALIZING, !h.HOLD_CONFIRMED, h.RUNTIME_READY != true,
+              h.RETURNING == false, !h.TRACKING_FRESH, h.TRACKING_HOLD != true,
+              h.TRACKING_RECOVERY != true else { return nil }
+        identity = Identity(endpointRevision: revision, runtimeID: runtime, epoch: h.CONTROL_EPOCH)
+        sample = h.CONTROL_SAMPLE
+        expires = panel.expires
+    }
+
+    func valid(at now: Double) -> Bool { now < expires }
+
+    func path(confirmed: Identity, now: Double) -> String? {
+        guard confirmed == identity, valid(at: now) else { return nil }
+        return "/cmd?c=CMD_RESTART.\(identity.epoch).\(sample)"
+    }
+
+    /// Only a fresh poll of a different, maintenance-locked process can
+    /// confirm success. A command response only reports acceptance.
+    struct Attempt: Equatable {
+        let identity: Identity
+        let startedAt: Double
+
+        func expired(at now: Double) -> Bool { now >= startedAt + 60 }
+
+        func completed(_ s: RobotSnapshot, panel: RobotPanelStatus,
+                       revision: Int, pollStarted: Double, now: Double) -> Bool {
+            guard identity.endpointRevision == revision, startedAt <= pollStarted,
+                  !expired(at: now), now < panel.expires, let h = s.hb,
+                  let runtime = h.RUNTIME_ID, (1...VisionGate.maxID).contains(runtime),
+                  runtime != identity.runtimeID, s.maintenanceLock, h.LOCKED,
+                  h.CONTROL_PHASE == "stopped", h.RESTART_PENDING == false,
+                  !h.STOP, !h.START, !s.following, !h.INITIALIZING, h.RETURNING == false,
+                  !s.recording, h.RECORD_RUNNING != true, h.RUNTIME_READY != true else { return false }
+            return true
+        }
+    }
+}
+
+struct RobotReply: Decodable {
+    let ok: Bool?
+    let msg: String?
+    let homeRevision: Int?
+    enum CodingKeys: String, CodingKey {
+        case ok, msg
+        case homeRevision = "home_revision"
+    }
+}
+
+/// 极简 HTTP 客户端（不引第三方库）
+private final class LocalServiceDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
+struct RobotClient: Sendable {
+    static let session = URLSession(configuration: .ephemeral, delegate: LocalServiceDelegate(), delegateQueue: nil)
+
+    // The stop request cannot wait behind a slow status, motion or recording request.
+    private static let stopSession = URLSession(configuration: .ephemeral, delegate: LocalServiceDelegate(), delegateQueue: nil)
+    static let emergencyPath = "/cmd?c=CMD_ESTOP"
+
+    var host: String
+    var port: Int
+
+    private func url(_ path: String) -> URL? {
+        URL(string: "http://\(host):\(port)\(path)")
+    }
+
+    func makeRequest(_ path: String, method: String, timeout: TimeInterval, body: Data? = nil,
+                     power: VisionPower? = nil) throws -> URLRequest {
+        guard let url = url(path) else { throw URLError(.badURL) }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+        req.httpMethod = method
+        req.timeoutInterval = timeout
+        if let power, path == "/state", method == "GET", url.path == "/state",
+           url.host == host, url.port == port, url.user == nil, url.password == nil,
+           url.query == nil, url.fragment == nil {
+            req.setValue(power.wire, forHTTPHeaderField: "X-G1-Vision-Power")
+        }
+        req.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        req.setValue("close", forHTTPHeaderField: "Connection")
+        if let body {
+            req.httpBody = body
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        return req
+    }
+
+    private func request(_ path: String, method: String, timeout: TimeInterval, body: Data? = nil,
+                         power: VisionPower? = nil) async throws -> Data {
+        let req = try makeRequest(path, method: method, timeout: timeout, body: body, power: power)
+        let (data, resp) = try await Self.session.data(for: req)
+        guard let http = resp as? HTTPURLResponse, http.statusCode == 200, data.count < 256 * 1024 else {
+            throw URLError(.badServerResponse)
+        }
+        return data
+    }
+
+    func emergencyStop() async -> RobotReply? {
+        guard let req = try? makeRequest(Self.emergencyPath, method: "POST", timeout: 0.7),
+              let (data, response) = try? await Self.stopSession.data(for: req),
+              (response as? HTTPURLResponse)?.statusCode == 200, data.count < 256 * 1024 else { return nil }
+        return try? JSONDecoder().decode(RobotReply.self, from: data)
+    }
+
+    func captureHome(_ ticket: HomeCapture, pressed: RuntimeIdentity) async -> RobotReply? {
+        guard !Task.isCancelled,
+              let path = ticket.path(pressed: pressed, now: ProcessInfo.processInfo.systemUptime),
+              let data = try? await request(path, method: "POST", timeout: 1.2) else { return nil }
+        return try? JSONDecoder().decode(RobotReply.self, from: data)
+    }
+
+    func health() async -> Bool {
+        guard let data = try? await request("/health", method: "GET", timeout: 2) else { return false }
+        struct Health: Decodable { let ok: Bool }
+        return (try? JSONDecoder().decode(Health.self, from: data))?.ok == true
+    }
+
+    func state(power: VisionPower? = nil) async -> RobotSnapshot? {
+        guard let data = try? await request("/state", method: "GET", timeout: 0.4, power: power)
+            else { return nil }
+        return try? JSONDecoder().decode(RobotSnapshot.self, from: data)
+    }
+
+    func post(_ path: String, timeout: TimeInterval = 5) async -> RobotReply? {
+        guard path == "/record/start" || path == "/record/stop" else { return nil }
+        guard let data = try? await request(path, method: "POST", timeout: timeout) else { return nil }
+        return try? JSONDecoder().decode(RobotReply.self, from: data)
+    }
+
+    func command(_ command: FollowCommand) async -> RobotReply? {
+        guard !Task.isCancelled else { return nil }
+        guard let data = try? await request(command.path, method: command.method, timeout: 0.4) else { return nil }
+        return try? JSONDecoder().decode(RobotReply.self, from: data)
+    }
+
+    func resume(_ ticket: StandbyResume, pressed: RuntimeIdentity) async -> RobotReply? {
+        guard !Task.isCancelled,
+              let path = ticket.path(pressed: pressed, now: ProcessInfo.processInfo.systemUptime),
+              let data = try? await request(path, method: "POST", timeout: 2) else { return nil }
+        return try? JSONDecoder().decode(RobotReply.self, from: data)
+    }
+
+    func restart(_ ticket: RuntimeRestart, confirmed: RuntimeRestart.Identity) async -> RobotReply? {
+        guard !Task.isCancelled,
+              let path = ticket.path(confirmed: confirmed, now: ProcessInfo.processInfo.systemUptime),
+              let data = try? await request(path, method: "POST", timeout: 2) else { return nil }
+        return try? JSONDecoder().decode(RobotReply.self, from: data)
+    }
+}
+
+// Appended to RobotLauncher.swift in the independent review build.
+// Foundation only. The state machine can be exercised on macOS without ARKit.
+import Foundation
+
+struct SupervisorHeartbeat: Decodable {
+    let G1_SUPERVISED, LOCKED, HOLD_CONFIRMED, START, READY, STOP: Bool
+    let MAC_ONLINE, MAC_STOP_ONLY, MAC_ESTOP, MAINTENANCE_LOCK, FATAL: Bool?
+    let TRACKING_FRESH, INITIALIZING: Bool
+    let CONTROL_PHASE: String
+    let CONTROL_EPOCH, CONTROL_SAMPLE: Int
+    // An older bridge can still pause in place, never initiate a return.
+    let RETURNING, CAN_PAUSE_HOME, HOME_AVAILABLE: Bool?
+    let RETURN_STATE: String?
+    let RETURN_HEAD_SUPPORTED: Bool?
+    let CAN_ESTOP: Bool?
+    let ESTOP_SOURCE: String?
+    let CAN_SET_HOME, HOME_CUSTOM, HOME_SAVING, HOME_SAVE_ERROR: Bool?
+    let HOME_REVISION: Int?
+    let CAN_RESTART, RESTART_PENDING, RECORD_RUNNING, RUNTIME_READY: Bool?
+    let RUNTIME_ID: Int?
+    let TRACKING_HOLD, TRACKING_RECOVERY: Bool?
+    let VISION_INDEPENDENT, CAN_RESUME, AUTO_API: Bool?
+
+    // Only legacy deployments may use a Mac lease. In the stop-only profile,
+    // even a stale MAC_ONLINE=true cannot stand in for independent operation.
+    var independentVision: Bool { CONTROL_PHASE == "vision" && VISION_INDEPENDENT == true }
+    // API keeps control through preparation. Only a fresh CMD_START can
+    // switch the active source, and its acknowledgement must report vision.
+    var apiTakeover: Bool {
+        CONTROL_PHASE == "api" && MAC_STOP_ONLY == true && VISION_INDEPENDENT == true &&
+        AUTO_API == true && !START && RETURNING != true
+    }
+    var permitsVision: Bool {
+        independentVision || apiTakeover || (MAC_STOP_ONLY != true && MAC_ONLINE == true && CONTROL_PHASE == "vision")
+    }
+    var stopped: Bool {
+        STOP || LOCKED || CONTROL_PHASE == "stopped" || MAC_ESTOP == true || MAINTENANCE_LOCK == true || FATAL == true
+    }
+    var emergencyDescription: String { ESTOP_SOURCE == "vision" ? "头显已急停" : "Mac 已急停" }
+    var interruptedReturnNotice: String {
+        HOLD_CONFIRMED ? "追踪中断，回位已取消。请重新准备双手，再选择跟随或回位。" :
+            "追踪中断，回位已取消。双臂持位未确认，请核对现场。"
+    }
+    var stopNotice: String? {
+        if STOP { return "PC2 正在停机，请核实机器人状态" }
+        if FATAL == true { return "PC2 报告故障，请现场核查" }
+        if MAC_ESTOP == true {
+            if RUNTIME_READY == false && CAN_RESUME == true {
+                return emergencyDescription + "，双臂未启动"
+            }
+            return emergencyDescription + (HOLD_CONFIRMED ? "，双臂持位已确认" : "，双臂持位未确认")
+        }
+        if MAINTENANCE_LOCK == true { return "PC2 处于维护状态，请现场复核" }
+        if stopped { return "G1 已停止，请现场核查机载状态" }
+        return nil
+    }
+    var connectionIssue: String? {
+        if CONTROL_PHASE == "api" && !apiTakeover { return "API 正在控制，头显跟随不可用" }
+        if CONTROL_PHASE == "hold" { return "原位保持中，头显跟随不可用" }
+        if !permitsVision { return "PC2 未启用头显独立遥操，请核对机载配置" }
+        return nil
+    }
+}
+
+// Explanations only. Call after the existing stream/heartbeat checks reject
+// a frame. A PC2 observation alone cannot tell us what happened inside ARKit.
+enum UplinkObservation {
+    static func anchor(left: Bool, removed: Bool, tracked: Bool, skeleton: Bool,
+                       timestamp: Double, previous: Double) -> String {
+        let side = left ? "左手" : "右手"
+        if removed { return side + "锚点已移除" }
+        if !tracked { return side + "追踪丢失" }
+        if !skeleton { return side + "缺少骨骼数据" }
+        if !timestamp.isFinite || timestamp < previous { return side + "时间戳异常" }
+        return side + "更新间隔超过 150 ms"
+    }
+
+    static func staleHands(left: Double, right: Double, now: Double) -> String? {
+        let l = VisionGate.freshPair(left: left, right: left, now: now)
+        let r = VisionGate.freshPair(left: right, right: right, now: now)
+        guard !l || !r else { return nil }
+        let side = l ? "右手" : (r ? "左手" : "双手")
+        return side + "采样时间超出 150 ms 有效范围"
+    }
+
+    static func status(_ snapshot: RobotSnapshot, expired: Bool) -> String {
+        guard snapshot.proc == "running", snapshot.teleopPort else { return "PC2 遥操服务不可用" }
+        guard let hb = snapshot.hb, hb.G1_SUPERVISED else { return "PC2 控制状态无效" }
+        if hb.MAC_ESTOP == true { return hb.emergencyDescription }
+        if let reason = hb.stopNotice ?? hb.connectionIssue { return reason }
+        if expired { return "PC2 状态已过期" }
+        if !hb.TRACKING_FRESH { return "PC2 未收到有效追踪数据" }
+        if !snapshot.following && hb.RETURNING != true { return "PC2 未在跟随或回位" }
+        return "PC2 会话状态与本次请求不符"
+    }
+}
+
+enum FollowCommand: Equatable {
+    case start(epoch: Int, sample: Int)
+    case pause
+    case pauseHome(epoch: Int, sample: Int)
+
+    var wire: String {
+        switch self {
+        case .start(let epoch, let sample): return "CMD_START.\(epoch).\(sample)"
+        case .pause: return "CMD_PAUSE"
+        case .pauseHome(let epoch, let sample): return "CMD_PAUSE_HOME.\(epoch).\(sample)"
+        }
+    }
+
+    var method: String {
+        if case .pauseHome = self { return "POST" }
+        return "GET"
+    }
+    var path: String { "/cmd?c=\(wire)" }
+}
+
+/// A faster send loop is not new hand tracking. Consume each pair once,
+/// including across a transport reconnect or a renewed authorization.
+struct HandPairClock {
+    private var left: Double = -.infinity
+    private var right: Double = -.infinity
+
+    mutating func take(left: Double, right: Double, now: Double) -> Bool {
+        guard VisionGate.freshPair(left: left, right: right, now: now),
+              left > self.left, right > self.right else { return false }
+        self.left = left
+        self.right = right
+        return true
+    }
+}
+
+struct VisionGate {
+    struct ReturnHead {
+        let runtime: Int
+        let epoch: Int
+        let connection: Int
+    }
+    enum Stage { case idle, prepared, requesting, active, requestingReturn, returning }
+    static let maxID = (1 << 53) - 1
+    private(set) var stage = Stage.idle
+    private(set) var phase = ""
+    private(set) var initializing = false
+    private(set) var supervisorFreshUntil = -Double.infinity
+    private var epoch = 0
+    private var sample = 0
+    private var firstSample = 0
+    private var eligibility = false
+    private var serverFollowing = false
+    private var serverReturning = false
+    private(set) var supportsReturn = false
+    private var homeAllowed = false
+    private var serverHeld = false
+    private var returningFromHold = false
+    private var headRuntime: Int?
+    private(set) var returnHead: ReturnHead?
+    var supportsReturnHead: Bool { headRuntime != nil }
+    private(set) var homeCustom = false
+    private(set) var homeAvailable: Bool?
+    private(set) var returnState: String?
+    private(set) var returnOutcome: String?
+    private var trackingFresh = false
+    private var supportsRecovery = false
+    private var handGeneration = -1
+    private var acknowledgeBefore = -Double.infinity
+
+    var armed: Bool { stage != .idle }
+
+    static func freshPair(left: Double, right: Double, now: Double) -> Bool {
+        (0...0.150).contains(now - left) && (0...0.150).contains(now - right)
+    }
+
+    func available(_ now: Double) -> Bool { eligibility && now < supervisorFreshUntil }
+    func following(_ now: Double) -> Bool { available(now) && serverFollowing }
+    func showsFollowToolbar(_ now: Double) -> Bool {
+        stage == .active && following(now) && !initializing && !returning(now)
+    }
+    func returning(_ now: Double) -> Bool { serverReturning && now < supervisorFreshUntil }
+    var returnRequested: Bool { stage == .requestingReturn || stage == .returning }
+    func canReturn(_ now: Double) -> Bool {
+        let supervised = (stage == .active && following(now)) || (stage == .prepared && serverHeld && startable(now))
+        return supervised && trackingFresh && !initializing && homeAllowed && now < supervisorFreshUntil - 0.25
+    }
+    // A missing or negative HTTP response cannot tell us whether PC2
+    // already changed epochs. The last fresh, still-following heartbeat
+    // can justify a pause only after the acknowledgement window expires.
+    func unconfirmedReturnEpoch(at now: Double) -> Int? {
+        guard stage == .requestingReturn, now >= acknowledgeBefore, following(now) else { return nil }
+        return epoch
+    }
+
+    func startable(_ now: Double) -> Bool {
+        stage == .prepared && trackingFresh && !serverFollowing && sample != firstSample &&
+        available(now) && now < supervisorFreshUntil - 0.25
+    }
+
+    mutating func reset() {
+        stage = .idle
+        returnHead = nil
+        returningFromHold = false
+        handGeneration = -1
+        acknowledgeBefore = -Double.infinity
+    }
+
+    mutating func observe(_ hb: SupervisorHeartbeat?, age: Double?, running: Bool,
+                          following: Bool, ready: Bool, recording: Bool = false,
+                          startedAt: Double, now: Double) {
+        guard let hb, let age, age.isFinite, age >= 0, startedAt <= now,
+              hb.G1_SUPERVISED, hb.permitsVision, !hb.stopped, hb.RESTART_PENDING != true, running,
+              (1...Self.maxID).contains(hb.CONTROL_SAMPLE),
+              (1...Self.maxID).contains(hb.CONTROL_EPOCH),
+              hb.START == following, startedAt + 0.7 - age > now else {
+            self = VisionGate()
+            return
+        }
+        if !available(now) { reset() }
+        headRuntime = hb.RETURN_HEAD_SUPPORTED == true && (1...Self.maxID).contains(hb.RUNTIME_ID ?? 0)
+            ? hb.RUNTIME_ID : nil
+        if let returnHead, returnHead.runtime != headRuntime { reset() }
+        let prior = phase
+        let previousEpoch = epoch
+        phase = hb.CONTROL_PHASE
+        epoch = hb.CONTROL_EPOCH
+        sample = hb.CONTROL_SAMPLE
+        supervisorFreshUntil = startedAt + 0.7 - age
+        trackingFresh = hb.TRACKING_FRESH
+        supportsRecovery = hb.TRACKING_HOLD != nil && hb.TRACKING_RECOVERY != nil
+        // READY gates new requests only. During startup PC2 may still be
+        // holding the previous pose and may not have initialized the arm.
+        serverReturning = phase == "vision" && hb.RETURNING == true
+        // Only an existing active session can bridge a brief stale target.
+        // Never grant a start or return using a held or cached pair.
+        let preserveStream = stage == .active && epoch == previousEpoch && !hb.INITIALIZING &&
+            supportsRecovery && hb.TRACKING_HOLD == true
+        serverFollowing = following && phase == "vision" && (trackingFresh || preserveStream) && !serverReturning
+        serverHeld = phase == "vision" && !following && !serverReturning && hb.HOLD_CONFIRMED &&
+            hb.CAN_SET_HOME != nil
+        initializing = serverFollowing && hb.INITIALIZING
+        supportsReturn = hb.CAN_PAUSE_HOME != nil
+        homeAvailable = hb.HOME_AVAILABLE
+        homeCustom = hb.HOME_CUSTOM == true
+        homeAllowed = homeAvailable != false && hb.CAN_PAUSE_HOME == true && !serverReturning &&
+            ready && hb.READY && !recording && hb.HOME_SAVING != true && hb.TRACKING_HOLD != true
+        returnState = phase == "vision" ? hb.RETURN_STATE : nil
+        returnOutcome = nil
+        if !following && !serverReturning {
+            switch returnState {
+            case "completed":
+                returnOutcome = hb.HOLD_CONFIRMED ? "双臂回位完成，持位已确认。" : "双臂回位完成，等待持位确认。"
+            case "unsettled": returnOutcome = "双臂未能停稳，回位已中止。请核实持位。"
+            case "rejected": returnOutcome = "回位条件不满足，PC2 已改为原位暂停。"
+            case "cancelled": returnOutcome = "回位已取消，请核实双臂持位。"
+            case "interrupted": returnOutcome = hb.interruptedReturnNotice
+            default: break
+            }
+        }
+        // PC2 reports the selected source. A return observed after
+        // reconnect can be stopped, but it cannot arm the tracking stream.
+        if serverReturning {
+            eligibility = !following && !recording && !hb.INITIALIZING && trackingFresh
+        } else {
+            eligibility = following ? serverFollowing :
+                (hb.READY && ready && !hb.INITIALIZING && (phase == "vision" || hb.apiTakeover) &&
+                 (returnState != "interrupted" || hb.HOLD_CONFIRMED))
+        }
+        if !eligibility { reset(); return }
+        switch stage {
+        case .idle: break
+        case .prepared:
+            if following || serverReturning || phase != prior || epoch != previousEpoch { reset() }
+        case .requesting:
+            if now >= acknowledgeBefore || !trackingFresh || serverReturning {
+                reset()
+            } else if serverFollowing && epoch == previousEpoch % Self.maxID + 1 {
+                stage = .active
+            } else if following || phase != prior || epoch != previousEpoch {
+                reset()
+            }
+        case .active:
+            if !serverFollowing || epoch != previousEpoch { reset() }
+        case .requestingReturn:
+            if now >= acknowledgeBefore || recording || !trackingFresh {
+                reset()
+            } else if serverReturning && epoch == previousEpoch % Self.maxID + 1 {
+                stage = .returning
+            } else if !(returningFromHold ? serverHeld : serverFollowing) || epoch != previousEpoch || initializing {
+                reset()
+            }
+        case .returning:
+            if !serverReturning || epoch != previousEpoch { reset() }
+        }
+    }
+
+    mutating func prepare(now: Double, generation: Int) -> Bool {
+        guard stage == .idle, available(now), !serverFollowing, !serverReturning else { return false }
+        handGeneration = generation
+        firstSample = sample
+        stage = .prepared
+        return true
+    }
+
+    static func continuousAnchor(removed: Bool, stamp: Double, previous: Double) -> Bool {
+        !removed && previous >= 0 && (0...0.150).contains(stamp - previous)
+    }
+
+    // MotionSource limits this wait to 150 ms from the last real pair.
+    // Waiting sends nothing and cannot extend the server's tracking deadline.
+    func canWaitForHands(now: Double, generation: Int) -> Bool {
+        guard generation == handGeneration, available(now), !initializing, supportsRecovery else { return false }
+        switch stage {
+        case .active: return following(now)
+        case .requestingReturn:
+            return now < acknowledgeBefore && trackingFresh && (returningFromHold ? serverHeld : following(now))
+        case .returning: return returning(now) && trackingFresh
+        default: return false
+        }
+    }
+
+    mutating func permitFrames(now: Double, hands: Bool, generation: Int) -> Bool {
+        guard armed, hands, generation == handGeneration, available(now),
+              (stage != .requesting && stage != .requestingReturn) || now < acknowledgeBefore else {
+            reset()
+            return false
+        }
+        return true
+    }
+
+    mutating func requestOnce(now: Double, hands: Bool, generation: Int) -> FollowCommand? {
+        guard startable(now), permitFrames(now: now, hands: hands, generation: generation)
+            else { return nil }
+        stage = .requesting
+        acknowledgeBefore = now + 0.8
+        return .start(epoch: epoch, sample: sample)
+    }
+
+    mutating func requestReturnOnce(now: Double, hands: Bool, generation: Int) -> FollowCommand? {
+        guard canReturn(now), permitFrames(now: now, hands: hands, generation: generation)
+        else { return nil }
+        returningFromHold = stage == .prepared
+        stage = .requestingReturn
+        acknowledgeBefore = now + 0.8
+        return .pauseHome(epoch: epoch, sample: sample)
+    }
+
+    func canSendReturn(_ now: Double) -> Bool {
+        stage == .requestingReturn && (returningFromHold ? serverHeld && available(now) : following(now)) &&
+        trackingFresh && !initializing && homeAllowed &&
+        now < supervisorFreshUntil - 0.25 && now < acknowledgeBefore
+    }
+
+    // This can only be armed by the local button after final hand checks.
+    // Send on the existing socket while the POST is in flight. PC2 ignores
+    // these samples until it accepts the request and enters the next epoch.
+    mutating func beginReturnUpload(now: Double, connection: Int) -> Bool {
+        guard canSendReturn(now), returnHead == nil else { return false }
+        if let runtime = headRuntime {
+            returnHead = ReturnHead(runtime: runtime, epoch: epoch % Self.maxID + 1, connection: connection)
+        }
+        return true
+    }
+
+    func permitsReturnHead(now: Double, connection: Int) -> Bool {
+        guard let ticket = returnHead, ticket.connection == connection, ticket.runtime == headRuntime,
+              available(now), trackingFresh, !initializing else { return false }
+        switch stage {
+        case .requestingReturn:
+            return ticket.epoch == epoch % Self.maxID + 1 && now < acknowledgeBefore &&
+                (returningFromHold ? serverHeld : following(now))
+        case .returning: return ticket.epoch == epoch && returning(now)
+        default: return false
+        }
+    }
+}
+
+// Appended to the launcher client. This metadata shares the existing state
+// poll. It never authorizes control, selects a host or initiates a connection.
+#if canImport(UIKit)
+import UIKit
+#endif
+
+struct VisionPower: Sendable {
+    enum Plug: String { case charging, full, unplugged, unknown }
+    let wire: String
+
+    init(level: Float, plug: Plug) {
+        guard level.isFinite, (0...1).contains(level) else {
+            wire = "unknown"
+            return
+        }
+        wire = "\(Int((level * 100).rounded())),\(plug.rawValue)"
+    }
+
+    @MainActor static func read() -> VisionPower {
+        #if canImport(UIKit)
+        let device = UIDevice.current
+        if !device.isBatteryMonitoringEnabled { device.isBatteryMonitoringEnabled = true }
+        let plug: Plug
+        switch device.batteryState {
+        case .charging: plug = .charging
+        case .full: plug = .full
+        case .unplugged: plug = .unplugged
+        default: plug = .unknown
+        }
+        return VisionPower(level: device.batteryLevel, plug: plug)
+        #else
+        return VisionPower(level: -1, plug: .unknown)
+        #endif
+    }
+}
+
+struct VisionPowerPeer {
+    private let host: String
+    private let port, revision: Int
+    private let until: Double
+
+    init?(_ client: RobotClient, revision: Int, status: RobotSnapshot,
+          startedAt: Double, now: Double) {
+        guard status.proc == "running", status.teleopPort,
+              let hb = status.hb, hb.G1_SUPERVISED,
+              (1...VisionGate.maxID).contains(hb.CONTROL_EPOCH),
+              (1...VisionGate.maxID).contains(hb.CONTROL_SAMPLE),
+              ["hold", "stopped", "vision", "api"].contains(hb.CONTROL_PHASE),
+              let age = status.hbAge, age.isFinite, age >= 0, startedAt <= now,
+              startedAt + 0.7 - age > now else { return nil }
+        host = client.host
+        port = client.port
+        self.revision = revision
+        until = startedAt + 0.7 - age
+    }
+
+    func matches(_ client: RobotClient, revision: Int, now: Double) -> Bool {
+        self.revision == revision && host == client.host && port == client.port && now < until
+    }
+}

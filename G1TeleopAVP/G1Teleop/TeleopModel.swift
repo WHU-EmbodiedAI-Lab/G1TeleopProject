@@ -1,0 +1,1257 @@
+//
+//  TeleopModel.swift
+//  G1Teleop
+//
+//  把「WebSocket 客户端 + ARKit 动捕 + 图传解码 + 机器人控制面板」缝在一起。
+//
+//  数据流：
+//    ARKit 手骨 (≈90 Hz) ─┐
+//                         ├─► 10~11 ms 定时器 ─► msgpack HAND_MOVE ─► wss://PC2:8012
+//    ARKit 头显位姿 ──────┘                        CAMERA_MOVE (30 Hz)
+//
+//    wss://PC2:8102/v1/camera/front ─► JPEG ─► CGImage ─► 前向广角窗口
+//
+
+import Foundation
+import SwiftUI
+import CoreGraphics
+import simd
+
+enum DisplayMode: String, CaseIterable, Identifiable {
+    case immersive
+    case ego
+    case passThrough
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .immersive: return "沉浸式"
+        case .ego: return "通透 + 小窗"
+        case .passThrough: return "通透"
+        }
+    }
+
+    /// 对应机器人端 --display-mode
+    var robotFlag: String {
+        switch self {
+        case .immersive: return "immersive"
+        case .ego: return "ego"
+        case .passThrough: return "pass-through"
+        }
+    }
+
+    var showsVideo: Bool { self != .passThrough }
+
+}
+
+/// ARKit 与 WebXR 腕关节轴向若有固定偏差，用这里补偿（平移不受影响）。
+/// 默认「自动」：App 从解剖结构量出实际轴向后自己补偿，不用试。
+enum WristFixMode: String, CaseIterable, Identifiable {
+    case auto, none, xPlus90, xMinus90, yPlus90, yMinus90, z180
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .auto: return "自动校准"
+        case .none: return "不补偿"
+        case .xPlus90: return "X+90°"
+        case .xMinus90: return "X-90°"
+        case .yPlus90: return "Y+90°"
+        case .yMinus90: return "Y-90°"
+        case .z180: return "Z 180°"
+        }
+    }
+
+    var matrix: simd_float3x3 {
+        let h = Float.pi / 2
+        switch self {
+        case .auto, .none: return matrix_identity_float3x3
+        case .xPlus90: return simd_float3x3(simd_quatf(angle: h, axis: [1, 0, 0]))
+        case .xMinus90: return simd_float3x3(simd_quatf(angle: -h, axis: [1, 0, 0]))
+        case .yPlus90: return simd_float3x3(simd_quatf(angle: h, axis: [0, 1, 0]))
+        case .yMinus90: return simd_float3x3(simd_quatf(angle: -h, axis: [0, 1, 0]))
+        case .z180: return simd_float3x3(simd_quatf(angle: .pi, axis: [0, 0, 1]))
+        }
+    }
+}
+
+@MainActor
+@Observable
+final class TeleopModel {
+    static let immersiveSpaceID = "teleop-immersive"
+    static let mainWindowID = "main"
+
+    @ObservationIgnored let preferences = LocalPreferences.current()
+    @ObservationIgnored private var restoringPreferences = true
+
+    // MARK: 连接参数
+
+    // 模拟器仅连接本机。真实头显保留 G1_HOST 和可编辑地址。
+    #if targetEnvironment(simulator)
+    let host = "127.0.0.1"
+    #else
+    static let defaultHost = ProcessInfo.processInfo.environment["G1_HOST"] ?? "192.168.123.164"
+    private(set) var host = TeleopModel.defaultHost
+    #endif
+    var initialLaunchPending = true
+    private(set) var portText = ProcessInfo.processInfo.environment["G1_PORT"] ?? "8012"
+    /// 设 G1_AUTOCONNECT=1 时启动即连（联调/模拟器用，省掉手点）
+    let autoConnectOnLaunch = ProcessInfo.processInfo.environment["G1_AUTOCONNECT"] == "1"
+    /// 设 G1_AUTO_IMMERSIVE=1 时启动即进沉浸空间；只消费一次，
+    /// 否则退出沉浸空间后窗口重开会再次触发，形成「进空间↔恢复窗口」死循环
+    var autoImmersivePending = ProcessInfo.processInfo.environment["G1_AUTO_IMMERSIVE"] == "1"
+
+    // MARK: 遥操参数
+
+    var displayMode: DisplayMode = .immersive {
+        didSet {
+            guard displayMode != oldValue, !restoringPreferences else { return }
+            if displayMode.showsVideo != oldValue.showsVideo {
+                cameras.visible = displayMode.showsVideo
+                    ? ClientPreferences.visibleCameras(preferences.settings.visibleWithVideo,
+                                                       available: cameras.available, defaultOn: true)
+                    : []
+            }
+            showsSurroundings = displayMode != .immersive
+            savePreferences()
+        }
+    }
+    @ObservationIgnored let windows = NativeWindows()
+    @ObservationIgnored let windowHands = WindowHands()
+    var nativeCloseID = 0
+    var panelVisible = true
+    // The panel can move between a native window and a RealityKit attachment mid-session.
+    var followDetailsExpanded = false
+    var followingWindows: Set<SpatialItem> = [] { didSet { savePreferences() } }
+    var visibleItems: Set<SpatialItem> {
+        panelVisible ? cameras.visible.union([.panel]) : cameras.visible
+    }
+    var attachedItems: Set<SpatialItem> {
+        viewerUnavailable ? [] : visibleItems.intersection(followingWindows)
+    }
+    var windowRequest: WindowRequest {
+        WindowRequest(native: isImmersive && !leavingVR ? visibleItems.subtracting(attachedItems) : [], revision: layoutResetID, closeID: nativeCloseID)
+    }
+    var viewerUnavailable = false
+    let cameras = CameraOptions()
+    var showHandKeypoints = false { didSet { savePreferences() } }
+    var mainWindowVisible = false
+    var showsSurroundings: Bool {
+        get { immersionStyle is MixedImmersionStyle }
+        set {
+            immersionStyle = newValue ? .mixed : .full
+            savePreferences()
+        }
+    }
+    private(set) var layoutResetID = 0
+
+    func prepareImmersion() {
+        leavingVR = false
+        panelVisible = true
+    }
+
+    /// 找回不改通透、跟随或录制状态，隐藏的小窗也会一起回到面前。
+    func restoreLayout() {
+        preferences.resetLayout()
+        panelVisible = true
+        if cameras.visible.isEmpty { cameras.visible = Set(cameras.available) }
+        layoutResetID &+= 1
+    }
+
+    var sendRateHz: Double = 90 { didSet { savePreferences() } }
+    var sendRotations = false { didSet { savePreferences() } }
+    var wristFixMode: WristFixMode = .auto {
+        didSet {
+            savePreferences()
+            motion.autoWristFix = (wristFixMode == .auto)
+            if wristFixMode != .auto {
+                motion.setWristFix(wristFixMode.matrix)
+            } else {
+                motion.resetAutoWristFix()
+            }
+        }
+    }
+
+    /// 界面上显示腕部补偿的实际状态（自动模式下显示量出来的角度）
+    var wristFixText: String {
+        wristFixMode == .auto ? motion.autoFixText : wristFixMode.title
+    }
+    var immersionStyle: any ImmersionStyle = .full
+
+    // MARK: 状态
+
+    var connectionText = "未连接"
+    var isConnected = false {
+        didSet { if !isConnected { resetFollowIntent(reason: "动捕连接断开") } }
+    }
+    private(set) var uplinkInterruption: String?
+    var lastError: String?
+    var isImmersive = false
+    var leavingVR = false
+    var motionReady = false
+
+    // MARK: 统计
+
+    var sendHz: Double = 0
+    /// 中指指尖到腕距离（cm），随手指张合变化
+    var fingerCm: Float { motion.leftFingerCm > 0 ? motion.leftFingerCm : motion.rightFingerCm }
+
+    var handHz: Double = 0
+    var imageHz: Double { cameras.front.status.fps }
+    var uplinkKBps: Double = 0
+
+    // MARK: 机器人端启动器（PC2 上的 g1_server，端口 8099）
+
+    var robotPortText = ProcessInfo.processInfo.environment["G1_ROBOT_PORT"] ?? "8099"
+    let bonjour = G1Bonjour()
+    var automaticAddress = true
+    private(set) var detectionFinished = false
+    private(set) var alternatives = [String]()
+    private(set) var teleopPortOpen = false
+    private(set) var robotVersion: String?
+    private var endpointRevision = 0
+    private var discoveryRunning = false
+    var canSelectHost: Bool {
+        !isImmersive && !isConnected && connectionText != "连接中…" && !pausePending
+            && !robotFollowing && !robotReturning && !robotRecording && !followIntentActive && !restarting && !resuming
+            && !stopping && !savingHome
+    }
+    private var panelStatus: RobotPanelStatus?
+    private var stopSequence = 0
+    private var stopPressedAt: Double?
+    private(set) var stopNotice: String?
+    private(set) var supportsEmergencyStop: Bool?
+    var stopping: Bool { stopPressedAt != nil }
+    private var homeTicket: HomeCapture?
+    private var pendingHome: (ticket: HomeCapture, accepted: Int?, after: Double)?
+    private var serverSavingHome = false
+    private var supportsHomeCapture: Bool?
+    private var loadedHomeRuntime: Int?
+    private var homeStorageError = false
+    private(set) var captureNotice: String?
+    var savingHome: Bool { pendingHome != nil || serverSavingHome }
+    var homeIdentity: RuntimeIdentity? {
+        guard let ticket = homeTicket, !savingHome, controlAvailable, gate.stage == .active,
+              robotFollowing, !robotReturning, !robotRecording, !recordingPending, !pausePending,
+              isImmersive, isConnected, motionReady, motion.handsFresh,
+              ticket.path(pressed: ticket.identity, now: now) != nil else { return nil }
+        return ticket.identity
+    }
+    var homeLabel: String {
+        if savingHome { return "正在保存回位姿态…" }
+        if supportsHomeCapture == false { return "旧版 PC2 不支持设置回位姿态" }
+        if homeStorageError { return gate.homeCustom ? "保存失败，仍使用之前的回位姿态" : "回位姿态保存或读取失败" }
+        if gate.homeCustom { return "回位目标 · 已录制姿态" }
+        if gate.homeAvailable == true { return "回位目标 · 本次启动姿态" }
+        if gate.homeAvailable == false { return "未设置回位姿态" }
+        return "回位目标 · 等待 PC2"
+    }
+    private var resumeTicket: StandbyResume?
+    private var pendingResume: (ticket: StandbyResume, acceptedAt: Double?)?
+    var resuming: Bool { pendingResume != nil }
+    var resumeIdentity: RuntimeIdentity? {
+        guard let ticket = resumeTicket, !restarting, !resuming, !stopping, emergencyStopped,
+              ticket.identity.endpointRevision == endpointRevision,
+              ticket.path(pressed: ticket.identity, now: now) != nil,
+              !followIntentActive, !recordingPending, !pausePending, !robotRecording else { return nil }
+        return ticket.identity
+    }
+    var apiTakeoverNotice: String? {
+        guard robotAvailable, panelStatus?.canTakeOverAPI(at: now) == true else { return nil }
+        return "API 控制中，点「开始跟随」后由头显接管。"
+    }
+    private var restartTicket: RuntimeRestart?
+    private var restartAttempt: RuntimeRestart.Attempt?
+    private(set) var restartNotice: String?
+    var restarting: Bool { restartAttempt != nil }
+    var emergencyStopped: Bool { robotAvailable && panelStatus?.emergencyStopped(at: now) == true }
+    var trackingNotice: String? { panelStatus?.trackingNotice(at: now) }
+    var returnHint: String? {
+        guard showPauseHome, !canPauseHome, !gate.initializing, !pausePending else { return nil }
+        if gate.homeAvailable == false {
+            return supportsHomeCapture == true ? "请在跟随中停稳双臂，点「设为回位姿态」。" : "本次开机未记录初始姿态，仅可原位暂停。"
+        }
+        if savingHome { return nil }
+        if !motion.handsFresh { return "请将双手保持在头显视野内。" }
+        return "等待 PC2 确认双臂可回位。"
+    }
+    var independentVision: Bool {
+        guard robotAvailable, let panelStatus, now < panelStatus.expires else { return false }
+        return panelStatus.independentVision
+    }
+    var restartIdentity: RuntimeRestart.Identity? {
+        guard let ticket = restartTicket, !restarting, controlAvailable,
+              ticket.identity.endpointRevision == endpointRevision,
+              ticket.valid(at: now),
+              !robotFollowing, !robotReturning, !robotRecording, !followIntentActive,
+              !recordingPending, !pausePending, returnTask == nil else { return nil }
+        return ticket.identity
+    }
+    private var checkedHands = false
+    var robotBatteryPercent: Int? {
+        guard robotAvailable else { return nil }
+        return panelStatus?.batteryPercent(at: now)
+    }
+    var robotAvailable = false
+    var robotProc = "stopped"      // stopped / starting / running / error
+    var robotReady = false
+    var robotRecording = false
+    var rawDir = ""
+    var datasetDir = ""
+    var rawEpisodes = 0
+    var lerobotEpisodes = 0
+    /// 启动器返回的最近一条错误/提示
+    var robotMessage = ""
+    /// 界面上给用户看的落盘位置（录制写到哪）
+    var datasetPathText: String {
+        datasetDir.isEmpty ? "（连接启动器后显示）" : datasetDir
+    }
+
+    // MARK: 动捕连接
+
+    @ObservationIgnored private let client = VuerClient()
+    @ObservationIgnored let motion = MotionSource()
+    @ObservationIgnored private var tickTask: Task<Void, Never>?
+    @ObservationIgnored private var statsTask: Task<Void, Never>?
+
+    // 统计累加器
+    @ObservationIgnored private var sentCounter = 0
+    @ObservationIgnored private var lastSentBytes = 0
+    @ObservationIgnored private var lastFrames = (sent: 0, hand: 0)
+
+    init() {
+        loadPreferences()
+        cameras.onSettingsChange = { [weak self] in self?.savePreferences() }
+        restoringPreferences = false
+        client.onState = { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .idle:
+                self.isConnected = false
+                self.connectionText = "未连接"
+            case .connecting:
+                self.isConnected = false
+                self.connectionText = "连接中…"
+            case .connected:
+                self.isConnected = true
+                self.connectionText = "已连接"
+                self.lastError = nil
+            case let .failed(reason):
+                if self.gate.armed { self.noteInterruption(reason) }
+                self.isConnected = false
+                self.connectionText = "连接失败"
+                self.lastError = reason
+            }
+        }
+    }
+
+    // MARK: 设备本地偏好
+
+    private func loadPreferences() {
+        let saved = preferences.settings
+        let env = ProcessInfo.processInfo.environment
+        displayMode = saved.displayMode.flatMap(DisplayMode.init(rawValue:)) ?? .immersive
+        showsSurroundings = saved.surroundings ?? (displayMode != .immersive)
+        showHandKeypoints = saved.handKeypoints ?? false
+        followingWindows = Set((saved.following ?? []).compactMap(SpatialItem.init(rawValue:)))
+        cameras.visible = ClientPreferences.visibleCameras(saved.visible, available: cameras.available,
+                                                           defaultOn: displayMode.showsVideo)
+        cameras.profile = saved.cameraProfile
+        if let rate = saved.sendRate, [30, 60, 90].contains(rate) { sendRateHz = rate }
+        sendRotations = saved.sendRotations ?? false
+        wristFixMode = saved.wristFix.flatMap(WristFixMode.init(rawValue:)) ?? .auto
+        #if targetEnvironment(simulator)
+        if let value = env["G1_SIM_HANDS"], ["0","1"].contains(value) { showHandKeypoints = value == "1" }
+        #else
+        if env["G1_HOST"] == nil, let address = saved.manualHost.flatMap(ClientPreferences.host) {
+            host = address
+            automaticAddress = false
+        }
+        if env["G1_PORT"] == nil, let port = saved.videoPort, (1...65535).contains(port) {
+            portText = String(port)
+        }
+        #endif
+    }
+
+    private func savePreferences() {
+        guard !restoringPreferences else { return }
+        var saved = preferences.settings
+        saved.displayMode = displayMode.rawValue
+        saved.surroundings = showsSurroundings
+        #if targetEnvironment(simulator)
+        let overridingHands = ["0", "1"].contains(ProcessInfo.processInfo.environment["G1_SIM_HANDS"] ?? "")
+        if !overridingHands { saved.handKeypoints = showHandKeypoints }
+        #else
+        saved.handKeypoints = showHandKeypoints
+        #endif
+        saved.following = followingWindows.map(\.rawValue).sorted()
+        if cameras.paired {
+            saved.cameraProfile = cameras.profile
+            saved.visible = cameras.visible.map(\.rawValue).sorted()
+            if displayMode.showsVideo { saved.visibleWithVideo = saved.visible }
+        }
+        saved.sendRate = sendRateHz
+        saved.sendRotations = sendRotations
+        saved.wristFix = wristFixMode.rawValue
+        #if !targetEnvironment(simulator)
+        let env = ProcessInfo.processInfo.environment
+        if env["G1_HOST"] == nil { saved.manualHost = automaticAddress ? nil : host }
+        if env["G1_PORT"] == nil, let port = ClientPreferences.port(portText) { saved.videoPort = port }
+        #endif
+        preferences.save(saved)
+    }
+
+    func savedPlacement(for item: SpatialItem) -> (center: SIMD3<Float>, scale: Float)? {
+        preferences.placement(for: item)
+    }
+
+    func savePlacement(for item: SpatialItem, center: SIMD3<Float>, scale: Float) {
+        preferences.put(item, center: center, scale: scale)
+    }
+
+    /// 公用设备可单独清除显示偏好，不触碰网络、动捕设置或运行中的机器人。
+    func restoreDisplayDefaults() {
+        restoringPreferences = true
+        displayMode = .immersive
+        showsSurroundings = false
+        showHandKeypoints = false
+        followingWindows = []
+        cameras.visible = Set(cameras.available)
+        cameras.profile = CameraProfile()
+        restoreLayout()
+        restoringPreferences = false
+        savePreferences()
+    }
+
+    // MARK: 连接
+
+    func connect() {
+        let port = Int(portText.trimmingCharacters(in: .whitespaces)) ?? 8012
+        lastError = nil
+        client.connect(host: host, port: port)
+        lastSentBytes = client.bytesSent
+        startStatsLoop()
+    }
+
+    func cancelMotionConnection() {
+        guard client.state == .connecting else { return }
+        client.disconnect()
+        statsTask?.cancel()
+        statsTask = nil
+    }
+
+    func disconnect() {
+        stopTeleop()
+        tickTask?.cancel(); tickTask = nil
+        statsTask?.cancel(); statsTask = nil
+        client.disconnect()
+        isConnected = false
+        connectionText = "未连接"
+    }
+
+    // MARK: 遥操启停
+
+    func startTeleop() async {
+        guard !motion.isRunning else { return }
+        viewerUnavailable = false
+        // 每次都重新量一遍腕部坐标系（换了佩戴者/换了手姿，量一次就够）
+        motion.autoWristFix = (wristFixMode == .auto)
+        if wristFixMode == .auto { motion.resetAutoWristFix() }
+        do {
+            try await motion.start()
+            guard !Task.isCancelled else {
+                motion.stop()
+                return
+            }
+            motionReady = true
+            viewerUnavailable = !motion.worldTrackingReady
+            if isConnected { lastError = nil }
+            print("[G1][Teleop] 动捕已启动，开始 \(sendRateHz) Hz 上行")
+        } catch {
+            motionReady = false
+            guard !Task.isCancelled else { return }
+            lastError = "动捕启动失败：\(error.localizedDescription)"
+            print("[G1][Teleop] 动捕启动失败：\(error.localizedDescription)")
+            await motion.startViewerOnly()
+            if !Task.isCancelled { viewerUnavailable = !motion.worldTrackingReady }
+            return
+        }
+        startTickLoop()
+    }
+
+    func stopTeleop() {
+        resetFollowIntent()
+        tickTask?.cancel(); tickTask = nil
+        if motion.isRunning || motion.worldTrackingReady { motion.stop() }
+        motionReady = false
+        viewerUnavailable = false
+        sendHz = 0
+    }
+
+    // MARK: 发送循环
+
+    private func startTickLoop() {
+        tickTask?.cancel()
+        tickTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let clock = ContinuousClock()
+            var next = clock.now
+            var tick = 0
+            while !Task.isCancelled {
+                let interval = Duration.nanoseconds(Int(1_000_000_000 / max(sendRateHz, 1)))
+                next = next + interval
+                let now = clock.now
+                if next < now { next = now } // 落后就重新对齐，不做补偿性连发
+                try? await clock.sleep(until: next, tolerance: .milliseconds(1))
+                guard !Task.isCancelled else { return }
+                await self.sendFrame(tick: tick)
+                tick &+= 1
+            }
+        }
+    }
+
+    @ObservationIgnored private var handClock = HandPairClock()
+    @ObservationIgnored private var lastHeadSend: Double = -.infinity
+
+    private func sendFrame(tick: Int) async {
+        guard !Task.isCancelled else { return }
+        let timestamp = CACurrentMediaTime()
+        if let ticket = gate.returnHead {
+            if gate.unconfirmedReturnEpoch(at: now) != nil {
+                pauseAfterReturnTimeout()
+                return
+            }
+            guard isConnected, isImmersive, !leavingVR, !stopping, !pausePending,
+                  gate.permitsReturnHead(now: now, connection: client.connectionRevision) else {
+                resetFollowIntent(reason: "回位连接或机载状态已变化")
+                return
+            }
+            guard timestamp - lastHeadSend >= 1.0 / 30,
+                  let head = motion.headSample(at: timestamp),
+                  CACurrentMediaTime() - timestamp < 0.15 else { return }
+            lastHeadSend = timestamp
+            let message = VuerProtocol.cameraMove(timestampMS: Int64(timestamp * 1000), matrix: head,
+                                                 returnSession: (ticket.runtime, ticket.epoch))
+            if await client.send(message) { sentCounter += 1 }
+            return
+        }
+        guard checkHandStream() else { return }
+        guard handClock.take(left: motion.lastLeftTimestamp, right: motion.lastRightTimestamp, now: timestamp),
+              let left = motion.leftPoses, let right = motion.rightPoses else { return }
+        let nowMS = Int64(Date().timeIntervalSince1970 * 1000)
+        let revision = actionRevision
+        let pairRevision = motion.interruptedPair
+        let connection = client.connectionRevision
+        let message = VuerProtocol.handMove(
+            timestampMS: nowMS,
+            left: left,
+            right: right,
+            leftState: motion.leftState,
+            rightState: motion.rightState,
+            sendRotations: sendRotations,
+            compactHands: client.compactHands
+        )
+        // The pair is captured before any suspension. Do not send an
+        // older hand sample after a slow camera write or intent change.
+        if timestamp - lastHeadSend >= 1.0 / 30, let head = motion.headSample(at: timestamp) {
+            lastHeadSend = timestamp
+            guard await client.send(VuerProtocol.cameraMove(timestampMS: nowMS, matrix: head)) else { return }
+        }
+        guard !Task.isCancelled, revision == actionRevision, connection == client.connectionRevision,
+              gate.returnHead == nil, checkHandStream(),
+              pairRevision == motion.interruptedPair, CACurrentMediaTime() - timestamp < 0.15 else { return }
+        guard await client.send(message) else { return }
+        sentCounter += 1
+
+        // 每 2 秒报一次，确认「在发」以及「手部有没有新帧」
+        if tick % (Int(max(sendRateHz, 1)) * 2) == 0 {
+            print("[G1][Teleop] 发送中：已发=\(sentCounter) 手部累计帧=\(motion.totalHandUpdates) "
+                  + "锚点 左=\(motion.leftAnchorPresent) 右=\(motion.rightAnchorPresent)")
+        }
+    }
+
+    // MARK: 统计
+
+    private func startStatsLoop() {
+        statsTask?.cancel()
+        statsTask = Task { @MainActor [weak self] in
+            var lastTick = ContinuousClock.now
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard let self else { return }
+                let now = ContinuousClock.now
+                let elapsed = lastTick.duration(to: now)
+                lastTick = now
+                let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) * 1e-18
+                guard seconds > 0.05 else { continue }
+
+                let sent = self.sentCounter - self.lastFrames.sent
+                let hands = self.motion.totalHandUpdates - self.lastFrames.hand
+                let bytes = self.client.bytesSent - self.lastSentBytes
+
+                self.sendHz = Double(sent) / seconds
+                self.handHz = Double(hands) / seconds
+                self.uplinkKBps = Double(bytes) / seconds / 1024
+
+                self.lastFrames = (self.sentCounter, self.motion.totalHandUpdates)
+                self.lastSentBytes = self.client.bytesSent
+            }
+        }
+    }
+
+    // MARK: 机器人端启动器（8099）
+
+    @ObservationIgnored private var robotPollTask: Task<Void, Never>?
+    @ObservationIgnored private var readingStatusAt: Int?
+
+    // The settings window and the immersive space share one timer. Keep observing
+    // active operations even while switching between them, but skip idle traffic.
+    private var needsRobotStatus: Bool {
+        mainWindowVisible || isImmersive || followIntentActive || robotFollowing || robotReturning ||
+        robotRecording || recordingPending || pausePending || restarting || resuming || stopping || savingHome
+    }
+
+    private var robotClient: RobotClient {
+        RobotClient(host: host, port: Int(robotPortText.trimmingCharacters(in: .whitespaces)) ?? 8099)
+    }
+
+    /// 状态轮询不产生任何控制命令。
+    func startRobotPolling() {
+        guard robotPollTask == nil else { return }
+        robotPollTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                if self.needsRobotStatus && self.readingStatusAt != self.endpointRevision {
+                    await self.refreshRobot()
+                }
+                try? await Task.sleep(nanoseconds: 180_000_000)
+            }
+        }
+    }
+
+    func refreshRobot() async {
+        let revision = endpointRevision
+        statusRevision &+= 1
+        let serial = statusRevision
+        // An explicit refresh after a command may supersede an older read.
+        // The timer must not supersede that explicit refresh in turn.
+        readingStatusAt = revision
+        defer { if serial == statusRevision { readingStatusAt = nil } }
+        let startedAt = now
+        let address = robotClient
+        let known = powerPeer?.matches(address, revision: revision, now: startedAt) == true
+        let snap = await address.state(power: known ? VisionPower.read() : nil)
+        guard revision == endpointRevision, serial == statusRevision,
+              !Task.isCancelled else { return }
+        detectionFinished = true
+        if let requested = stopPressedAt, now - requested > 1.6 {
+            stopPressedAt = nil
+            stopNotice = "未确认急停，请立即核对现场并按现场停机流程处置。"
+        }
+        if let capture = pendingHome, now - capture.after > 3 {
+            pendingHome = nil
+            captureNotice = "未确认本次保存，请核对 PC2 的回位目标。"
+        }
+        if let acceptedAt = pendingResume?.acceptedAt, now - acceptedAt >= 2 {
+            pendingResume = nil
+            robotMessage = "未确认恢复待命，请核对机载状态。没有重试。"
+        }
+        if restartAttempt?.expired(at: now) == true {
+            restartAttempt = nil
+            restartNotice = "60 秒内未确认重启结果，请核对机载服务。没有重试。"
+        }
+        guard let snap else {
+            powerPeer = nil
+            panelStatus = nil
+            homeTicket = nil
+            serverSavingHome = false
+            resumeTicket = nil
+            restartTicket = nil
+            resetFollowIntent(reason: "PC2 状态读取失败")
+            gate = VisionGate()
+            robotRecording = false
+            robotAvailable = false
+            robotReady = false
+            teleopPortOpen = false
+            #if !targetEnvironment(simulator)
+            await discoverAlternatives()
+            #endif
+            return
+        }
+        alternatives.removeAll()
+        robotAvailable = true
+        powerPeer = VisionPowerPeer(address, revision: revision, status: snap,
+                                    startedAt: startedAt, now: now)
+        apply(snap, startedAt: startedAt)
+    }
+
+    #if !targetEnvironment(simulator)
+    /// 只读检查 G1 的 Bonjour 公告和已知地址，绝不在当前会话中切换机器人。
+    private func discoverAlternatives() async {
+        guard automaticAddress, canSelectHost, !discoveryRunning else { return }
+        let revision = endpointRevision
+        let targets = ([Self.defaultHost] + bonjour.candidates.filter { $0 != Self.defaultHost })
+            .filter { $0 != host }.prefix(6)
+        guard !targets.isEmpty else { alternatives = []; return }
+        discoveryRunning = true
+        defer { discoveryRunning = false }
+        let matches = await withTaskGroup(of: (String, RobotSnapshot)?.self) { group in
+            for ip in targets {
+                group.addTask {
+                    let client = RobotClient(host: ip, port: 8099)
+                    guard await client.health(), let result = await client.state() else { return nil }
+                    return (ip, result)
+                }
+            }
+            var found = [(String, RobotSnapshot)]()
+            for await match in group { if let match { found.append(match) } }
+            return found
+        }
+        guard revision == endpointRevision, !Task.isCancelled, !robotAvailable, automaticAddress, canSelectHost else { return }
+        if matches.count == 1, let (ip, _) = matches.first {
+            chooseHost(ip, automatic: true)
+            detectionFinished = true
+        } else {
+            alternatives = matches.map { $0.0 }.sorted()
+        }
+    }
+
+    func chooseHost(_ address: String, automatic: Bool, videoPort: String? = nil) {
+        guard canSelectHost, let next = ClientPreferences.host(address) else { return }
+        if let videoPort {
+            guard let port = ClientPreferences.port(videoPort) else { return }
+            portText = String(port)
+        }
+        endpointRevision &+= 1
+        automaticAddress = automatic
+        host = next
+        if automatic { portText = "8012"; robotPortText = "8099" }
+        savePreferences()
+        detectionFinished = false
+        robotAvailable = false
+        robotReady = false
+        robotVersion = nil
+        teleopPortOpen = false
+        robotProc = "stopped"
+        powerPeer = nil
+        panelStatus = nil
+        homeTicket = nil
+        captureNotice = nil
+        stopNotice = nil
+        supportsEmergencyStop = nil
+        supportsHomeCapture = nil
+        homeStorageError = false
+        loadedHomeRuntime = nil
+        resumeTicket = nil
+        restartTicket = nil
+        restartNotice = nil
+        resetFollowIntent()
+        uplinkInterruption = nil
+        gate = VisionGate()
+        robotRecording = false
+        robotMessage = ""
+        rawDir = ""
+        datasetDir = ""
+        rawEpisodes = 0
+        lerobotEpisodes = 0
+        lastError = nil
+        alternatives = []
+    }
+    #endif
+
+    @ObservationIgnored private var powerPeer: VisionPowerPeer?
+    private var gate = VisionGate()
+    private var startTask: Task<Void, Never>?
+    private var returnTask: Task<Void, Never>?
+    private var returnReplyMissing = false
+    private var expiryTask: Task<Void, Never>?
+    private var pausePending = false
+    private var recordingPending = false
+    private var actionRevision = 0
+    private var statusRevision = 0
+    private var now: Double { ProcessInfo.processInfo.systemUptime }
+    var followIntentActive: Bool { gate.armed || startTask != nil }
+    var controlAvailable: Bool { !stopping && !restarting && !resuming && robotAvailable && gate.available(now) }
+    var canStopRecording: Bool {
+        guard robotAvailable, robotRecording, !recordingPending, let panelStatus else { return false }
+        return now < panelStatus.expires
+    }
+    var robotFollowing: Bool { robotAvailable && gate.following(now) }
+    var showsFollowToolbar: Bool {
+        robotAvailable && gate.showsFollowToolbar(now) && !pausePending && !stopping && !emergencyStopped && !resuming
+    }
+    var robotReturning: Bool { gate.returnRequested || (robotAvailable && gate.returning(now)) }
+    var returnGuidance: String { gate.supportsReturnHead ? "请保持佩戴并留在沉浸空间" : "请保持双手可见" }
+    var canPause: Bool { !pausePending && (gate.armed || robotFollowing || robotReturning) }
+    var showPauseHome: Bool { (gate.stage == .active || gate.stage == .prepared) && gate.supportsReturn && !robotRecording }
+    var canPauseHome: Bool {
+        canPause && gate.canReturn(now) && !savingHome && !stopping && !robotRecording && !recordingPending &&
+        isImmersive && motionReady && isConnected && motion.handsFresh
+    }
+    var canStartRecording: Bool {
+        controlAvailable && !savingHome && robotFollowing && gate.stage == .active && !gate.initializing &&
+        !robotRecording && !recordingPending && !pausePending
+    }
+    // The local check may explain a blocked request. It does not arm the
+    // stream or queue a start for when permission is eventually granted.
+    var canCheckHands: Bool {
+        isImmersive && !stopping && !restarting && !resuming && !emergencyStopped && !followIntentActive && !robotFollowing && !robotReturning && !pausePending
+    }
+    private var preparationIssue: String? {
+        guard robotAvailable, let panelStatus else { return "请检查 PC2 状态连接和头显网络" }
+        if let reason = panelStatus.reason(at: now) { return reason }
+        if !controlAvailable { return "等待 PC2 确认跟随条件" }
+        if robotRecording { return "录制中，暂不能准备双手" }
+        if !isImmersive { return "请进入沉浸界面准备双手" }
+        if !isConnected { return connectionText == "连接中…" ? "动捕正在连接" : "动捕连接已断开，点「准备双手」重连" }
+        if !motionReady { return "手部追踪未就绪，请检查动捕权限" }
+        return nil
+    }
+    var handCheckNotice: String? {
+        guard checkedHands && canCheckHands else { return nil }
+        if let issue = preparationIssue {
+            if motionReady && motion.handsFresh { return "本地双手可见 · " + issue }
+            return issue
+        }
+        return motion.handsFresh ? "条件已恢复，请再点「准备双手」" : "请将双手放在头显可见范围"
+    }
+    var canPrepare: Bool {
+        isConnected && isImmersive && motionReady && controlAvailable &&
+        !robotFollowing && !robotReturning && !robotRecording && !followIntentActive && !pausePending
+    }
+    var canStart: Bool {
+        gate.startable(now) && controlAvailable &&
+        !robotFollowing && !robotRecording && !pausePending
+    }
+    var phaseText: String {
+        if stopping { return "已停止本机上行，正在核实 PC2 急停状态" }
+        if resuming { return "正在核实 PC2 待命状态" }
+        if emergencyStopped { return panelStatus?.reason(at: now) ?? "已急停" }
+        if restarting { return "正在等待 PC2 重启并进入维护状态" }
+        if pausePending { return "正在请求原位暂停" }
+        if gate.stage == .requestingReturn {
+            return (returnReplyMissing ? "正在核对回位状态，" : "回位请求待确认，") + returnGuidance
+        }
+        if robotReturning {
+            if gate.stage != .returning { return "机载端报告回位中，请核实或停止回位" }
+            return (gate.returnState == "settling" ? "正在原位停稳，" : "双臂正在回位，") + returnGuidance
+        }
+        if !controlAvailable { return preparationIssue ?? "等待 PC2 确认跟随条件" }
+        if robotFollowing && gate.initializing { return "PC2 正在初始化，保持双手可见" }
+        if robotFollowing {
+            if gate.stage != .active { return "PC2 报告跟随，请核实机器人状态" }
+            if supportsHomeCapture == true && !robotRecording && !savingHome && homeIdentity == nil {
+                return "头显跟随中 · 设为回位姿态前请停稳双臂"
+            }
+            return "头显跟随中"
+        }
+        if gate.stage == .requesting { return "等待 PC2 确认，超时不会重试" }
+        if gate.stage == .prepared {
+            if !gate.startable(now) { return "等待 PC2 收到双手数据" }
+            return canPauseHome ? "双手已准备，可开始跟随或回位" : "双手已准备，请手动开始跟随"
+        }
+        if let issue = preparationIssue { return issue }
+        return motion.handsFresh ? "双手可见，请点「准备双手」" : "等待双手进入头显视野"
+    }
+
+    private func noteInterruption(_ reason: String) {
+        guard uplinkInterruption == nil else { return }
+        let time = Date().formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute().second())
+        uplinkInterruption = "\(time) 上行已停 · \(reason)"
+    }
+
+    func resetFollowIntent(reason: String? = nil) {
+        followDetailsExpanded = false
+        checkedHands = false
+        if gate.armed, let reason { noteInterruption(reason) }
+        actionRevision &+= 1
+        startTask?.cancel()
+        startTask = nil
+        returnTask?.cancel()
+        returnTask = nil
+        gate.reset()
+    }
+
+    private func checkHandStream() -> Bool {
+        guard gate.armed else { return false }
+        if gate.unconfirmedReturnEpoch(at: now) != nil {
+            pauseAfterReturnTimeout()
+            return false
+        }
+        if isConnected, isImmersive, motion.waitingForPair,
+           gate.canWaitForHands(now: now, generation: motion.trackingGeneration) {
+            return false
+        }
+        guard gate.permitFrames(now: now, hands: motion.handsFresh && isConnected && isImmersive,
+                                generation: motion.trackingGeneration) else {
+            let reason: String
+            if !isConnected { reason = "动捕连接断开" }
+            else if !isImmersive { reason = "已离开沉浸空间" }
+            else if let issue = motion.trackingIssue { reason = issue }
+            else if !gate.available(now) { reason = "PC2 状态已过期" }
+            else { reason = "控制请求确认超时" }
+            noteInterruption(reason)
+            resetFollowIntent()
+            robotMessage = "手部上行已停，请核实双臂持位。恢复后需重新准备。"
+            return false
+        }
+        return true
+    }
+
+    func prepareHands() {
+        guard canCheckHands else { return }
+        if !isConnected && connectionText != "连接中…" && controlAvailable && !robotRecording {
+            // Restore the transport only. A separate fresh press is required
+            // after opening the socket, even if both hands are already visible.
+            reconnect()
+            checkedHands = true
+            return
+        }
+        guard canPrepare, preparationIssue == nil, motion.handsFresh,
+              gate.prepare(now: now, generation: motion.trackingGeneration) else {
+            checkedHands = true
+            return
+        }
+        checkedHands = false
+        restartNotice = nil
+        motion.clearAnchorIssue()
+        captureNotice = nil
+        uplinkInterruption = nil
+        robotMessage = ""
+    }
+
+    // Only an explicit button press can create a start request. No wait for
+    // tracking, reconnection, or background retries. Polls only observe state.
+    func startFollow() {
+        let pressed = now
+        guard canStart, startTask == nil, checkHandStream(),
+              let command = gate.requestOnce(now: pressed, hands: motion.handsFresh,
+                               generation: motion.trackingGeneration) else { return }
+        followDetailsExpanded = false
+        let revision = actionRevision
+        startTask = Task { @MainActor [weak self] in
+            guard let self, revision == self.actionRevision, !Task.isCancelled else { return }
+            guard self.now - pressed < 0.10, self.checkHandStream(), self.gate.stage == .requesting else {
+                self.resetFollowIntent(reason: "开始请求未及时发出")
+                return
+            }
+            let response = await self.robotClient.command(command)
+            guard !Task.isCancelled, revision == self.actionRevision else { return }
+            self.startTask = nil
+            if response?.ok != true {
+                self.resetFollowIntent(reason: "开始请求未获确认")
+                self.robotMessage = "开始请求未获确认，请核实机器人状态"
+            }
+        }
+    }
+
+    // This POST uses a separate session. It does not wait for a recent tracking
+    // pair, a controller lease, a dataset command or a running return.
+    func emergencyStop() {
+        if isImmersive { panelVisible = true }
+        let address = robotClient
+        let endpoint = endpointRevision
+        stopSequence &+= 1
+        let sequence = stopSequence
+        resetFollowIntent()
+        gate = VisionGate()
+        pendingResume = nil
+        resumeTicket = nil
+        restartTicket = nil
+        homeTicket = nil
+        pendingHome = nil
+        captureNotice = nil
+        uplinkInterruption = nil
+        robotMessage = ""
+        stopPressedAt = now
+        stopNotice = "正在发送急停，运动意图已清除。"
+        Task(priority: .high) { @MainActor [weak self] in
+            let reply = await address.emergencyStop()
+            guard let self, self.endpointRevision == endpoint,
+                  self.stopSequence == sequence, self.stopping else { return }
+            self.stopNotice = reply?.ok == true
+                ? "PC2 已接收急停，等待锁定状态。"
+                : "未收到急停确认，请立即核对现场。"
+            await self.refreshRobot()
+        }
+    }
+
+    // A successful HTTP response acknowledges acceptance only. The durable
+    // revision must then be observed in the same PC2 runtime.
+    func captureHome(_ pressed: RuntimeIdentity) {
+        guard homeIdentity == pressed, let ticket = homeTicket else { return }
+        let address = robotClient
+        pendingHome = (ticket, nil, now)
+        captureNotice = nil
+        Task { @MainActor [weak self] in
+            guard let self, self.pendingHome?.ticket == ticket else { return }
+            let response = await address.captureHome(ticket, pressed: pressed)
+            guard self.pendingHome?.ticket == ticket else { return }
+            if response?.ok == true, let revision = response?.homeRevision, revision > ticket.previousRevision {
+                self.pendingHome = (ticket, revision, self.now)
+            } else {
+                self.pendingHome = nil
+                self.captureNotice = response?.ok == false
+                    ? "PC2 未接受姿态，请保持双臂静止。"
+                    : "未确认本次保存，请核对 PC2 的回位目标。"
+            }
+            await self.refreshRobot()
+        }
+    }
+
+    // A fresh pair is required at the button press. Once submitted, a
+    // compatible server accepts only the scoped, live headset stream.
+    func pauseAndReturn() {
+        let pressed = now
+        // Ignore a second tap on the disappearing blue button. Only the
+        // dedicated stop action may cancel an accepted return.
+        guard returnTask == nil, !robotReturning, !pausePending else { return }
+        guard canPauseHome,
+              let command = gate.requestReturnOnce(now: pressed, hands: motion.handsFresh,
+                                                   generation: motion.trackingGeneration) else {
+            pauseInsteadOfReturn("回位未发出，当前条件已变化。")
+            return
+        }
+        returnReplyMissing = false
+        startTask?.cancel()
+        startTask = nil
+        robotMessage = ""
+        let revision = actionRevision
+        let address = robotClient
+        returnTask = Task { @MainActor [weak self] in
+            guard let self, revision == self.actionRevision, !Task.isCancelled else { return }
+            guard self.now - pressed < 0.10, self.gate.canSendReturn(self.now),
+                  !self.robotRecording, !self.recordingPending, self.checkHandStream(),
+                  self.gate.beginReturnUpload(now: self.now, connection: self.client.connectionRevision) else {
+                self.pauseInsteadOfReturn("回位未发出，追踪或机载状态已变化。")
+                return
+            }
+            let response = await address.command(command)
+            guard !Task.isCancelled, revision == self.actionRevision else { return }
+            self.returnTask = nil
+            // IPC may have already stopped following or begun moving. A
+            // failed HTTP reply is never a reason to send another command.
+            if self.gate.stage == .requestingReturn { self.returnReplyMissing = response?.ok != true }
+        }
+    }
+
+    private func pauseAfterReturnTimeout() {
+        pauseInsteadOfReturn("回位确认超时，PC2 仍报告跟随。")
+    }
+
+    private func pauseInsteadOfReturn(_ reason: String) {
+        guard !gate.returning(now), canPause, robotFollowing else {
+            robotMessage = reason + "请核实机器人状态。"
+            return
+        }
+        pauseFollow(explanation: reason)
+    }
+
+    func pauseFollow(explanation: String? = nil) {
+        guard canPause else { return }
+        let send = robotReturning || (controlAvailable && (gate.stage == .requesting || robotFollowing))
+        resetFollowIntent()
+        robotMessage = explanation.map { $0 + "已请求原位暂停，请核实持位。" } ?? "手部上行已停，请核实双臂持位"
+        guard send else { return }
+        pausePending = true
+        let address = robotClient
+        Task { @MainActor [weak self] in
+            let response = await address.command(.pause)
+            self?.pausePending = false
+            if response?.ok != true { self?.robotMessage = (explanation ?? "") + "暂停请求未获确认，请核实机器人状态" }
+        }
+    }
+
+    // Reconnecting the uplink alone never authorizes hand data or control.
+    func reconnect() {
+        resetFollowIntent(reason: "重新连接动捕")
+        client.disconnect()
+        isConnected = false
+        connectionText = "连接中…"
+        connect()
+    }
+
+    // Single explicit tap. A fresh poll after the POST must show the next
+    // generation in standby. No retries, hand preparation or follow request.
+    func resumeStandby(_ pressed: RuntimeIdentity) async {
+        guard !Task.isCancelled, resumeIdentity == pressed, let ticket = resumeTicket else { return }
+        pendingResume = (ticket, nil)
+        resumeTicket = nil
+        resetFollowIntent()
+        uplinkInterruption = nil
+        robotMessage = ""
+        let reply = await robotClient.resume(ticket, pressed: pressed)
+        guard pendingResume?.ticket == ticket, pressed.endpointRevision == endpointRevision else { return }
+        if reply?.ok == true {
+            pendingResume = (ticket, now)
+        } else {
+            pendingResume = nil
+            robotMessage = reply?.ok == false
+                ? "PC2 未接受恢复待命，请核对机载状态。"
+                : "未收到恢复待命回执，请核对机载状态。没有重试。"
+        }
+        await refreshRobot()
+    }
+
+    // The confirmation captures the previous runtime and epoch. Read the
+    // sample only at confirmation, once, without any implicit retries.
+    func confirmRestart(_ identity: RuntimeRestart.Identity) async {
+        guard !Task.isCancelled, restartIdentity == identity, let ticket = restartTicket else { return }
+        let attempt = RuntimeRestart.Attempt(identity: identity, startedAt: now)
+        restartAttempt = attempt
+        restartTicket = nil
+        restartNotice = nil
+        checkedHands = false
+        let reply = await robotClient.restart(ticket, confirmed: identity)
+        // Status polling continues concurrently and may already have verified the new process.
+        guard restartAttempt == attempt else { return }
+        if reply?.ok == false {
+            restartAttempt = nil
+            restartNotice = "PC2 拒绝重启，请核实遥操状态。"
+        } else if reply?.ok != true {
+            restartNotice = "未收到重启回执，正在核对机载进程。不会重试。"
+        }
+    }
+
+    private func apply(_ snap: RobotSnapshot, startedAt: Double) {
+        let panel = RobotPanelStatus(snap, startedAt: startedAt, now: now)
+        if panel.emergencyStopped(at: now) && !emergencyStopped {
+            if isImmersive { panelVisible = true }
+            robotMessage = ""
+        }
+        panelStatus = panel
+        if now < panel.expires {
+            supportsEmergencyStop = snap.hb?.CAN_ESTOP == true
+            supportsHomeCapture = snap.hb?.CAN_SET_HOME != nil
+            if snap.hb?.RUNTIME_ID != loadedHomeRuntime || snap.hb?.HOME_SAVE_ERROR == true {
+                captureNotice = nil
+            }
+            loadedHomeRuntime = snap.hb?.RUNTIME_ID
+            homeStorageError = snap.hb?.HOME_SAVE_ERROR == true
+            if panel.emergencyStopped(at: now), startedAt >= (stopPressedAt ?? -.infinity) {
+                stopPressedAt = nil
+                stopNotice = nil
+            }
+        }
+        homeTicket = HomeCapture(snap, panel: panel, revision: endpointRevision, now: now)
+        serverSavingHome = now < panel.expires && snap.hb?.HOME_SAVING == true
+        if let capture = pendingHome, let accepted = capture.accepted, startedAt >= capture.after {
+            switch capture.ticket.outcome(snap, panel: panel, revision: endpointRevision, now: now,
+                                          acceptedRevision: accepted) {
+            case .pending: break
+            case .saved:
+                pendingHome = nil
+                captureNotice = "已保存双臂和手腕姿态，重新开机后仍有效。"
+            case .failed:
+                pendingHome = nil
+                captureNotice = "保存失败，请核对 PC2 的回位目标。"
+            case .unknown:
+                pendingHome = nil
+                captureNotice = "未确认本次保存，请核对 PC2 的回位目标。"
+            }
+        }
+        resumeTicket = StandbyResume(snap, panel: panel, revision: endpointRevision, now: now)
+        if let attempt = pendingResume, let acceptedAt = attempt.acceptedAt, startedAt >= acceptedAt,
+           attempt.ticket.completed(snap, panel: panel, revision: endpointRevision, now: now) {
+            pendingResume = nil
+            robotMessage = snap.hb?.HOLD_CONFIRMED == true && snap.hb?.HOME_AVAILABLE == true
+                ? "已恢复待命。点「准备双手」，然后选择「开始跟随」或「回位」。"
+                : "已恢复待命。点「准备双手」，然后手动开始跟随。"
+        }
+        restartTicket = RuntimeRestart(snap, panel: panel, revision: endpointRevision, now: now)
+        if let attempt = restartAttempt, attempt.completed(
+            snap, panel: panel, revision: endpointRevision, pollStarted: startedAt, now: now
+        ) {
+            restartAttempt = nil
+            restartNotice = "遥操服务已重启，已确认新进程处于维护状态。"
+        }
+        let wasArmed = gate.armed
+        let wasReturning = gate.returnRequested
+        let wasPrepared = gate.stage == .prepared
+        let previousOutcome = gate.returnOutcome
+        let observedAt = now
+        let expiredEpoch = gate.unconfirmedReturnEpoch(at: observedAt)
+        let expired = observedAt >= gate.supervisorFreshUntil
+        gate.observe(snap.hb, age: snap.hbAge,
+                     running: snap.proc == "running" && snap.teleopPort,
+                     following: snap.following, ready: snap.ready, recording: snap.recording,
+                     startedAt: startedAt, now: observedAt)
+        if let expiredEpoch, snap.hb?.CONTROL_EPOCH == expiredEpoch, gate.following(observedAt) {
+            pauseAfterReturnTimeout()
+        } else if wasPrepared && !gate.armed && gate.available(observedAt) {
+            resetFollowIntent()
+            robotMessage = "机载控制状态已变化，请重新准备双手。"
+        } else if wasArmed && !gate.armed {
+            if !wasReturning || (gate.returnOutcome == nil && snap.hb?.HOLD_CONFIRMED != true) {
+                noteInterruption(UplinkObservation.status(snap, expired: expired))
+            }
+            resetFollowIntent()
+            robotMessage = wasReturning ? (gate.returnOutcome ?? "回位上行已停，请核实双臂持位。") : "跟随会话已中断，请核实机器人状态"
+        } else if !gate.armed, let outcome = gate.returnOutcome, previousOutcome != outcome {
+            // An explicit stop clears local intent before its acknowledgement.
+            // Also update the displayed message if hold was confirmed later.
+            robotMessage = outcome
+        }
+        expiryTask?.cancel()
+        // A locked robot still has a fresh battery and an actionable reason.
+        // Schedule its invalidation even when there is no follow permission.
+        let lifetime = max(gate.supervisorFreshUntil, panelStatus?.expires ?? -.infinity) - now
+        if lifetime > 0 {
+            expiryTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(lifetime * 1_000_000_000))
+                guard !Task.isCancelled, let self else { return }
+                self.panelStatus = nil
+                self.homeTicket = nil
+                self.serverSavingHome = false
+                self.resumeTicket = nil
+                self.restartTicket = nil
+                self.resetFollowIntent(reason: "PC2 状态已过期")
+                self.gate = VisionGate()
+                self.robotReady = false
+                self.robotRecording = false
+            }
+        }
+        robotProc = snap.proc
+        teleopPortOpen = snap.teleopPort
+        robotVersion = snap.version
+        robotReady = controlAvailable
+        // Emergency stop revokes following, but the operator can still end a recording.
+        robotRecording = snap.recording && now < panel.expires
+        rawDir = snap.rawDir
+        datasetDir = snap.datasetDir
+        rawEpisodes = snap.rawEpisodes
+        lerobotEpisodes = snap.lerobotEpisodes
+    }
+
+    func startRecording() async {
+        if canStartRecording {
+            recordingPending = true
+            defer { recordingPending = false }
+            if let reply = await robotClient.post("/record/start") {
+                if reply.ok == false { robotMessage = reply.msg ?? "开始录制失败" }
+                else { robotMessage = "" }
+            }
+            await refreshRobot()
+        }
+    }
+
+    func stopRecording() async {
+        if canStopRecording && !recordingPending {
+            recordingPending = true
+            defer { recordingPending = false }
+            if let reply = await robotClient.post("/record/stop") {
+                if reply.ok == false { robotMessage = reply.msg ?? "停止录制失败" }
+                else {
+                    #if targetEnvironment(simulator)
+                    robotMessage = "模拟录制已结束，未写入数据。"
+                    #else
+                    robotMessage = "已保存，正在转成 LeRobot 数据集…"
+                    #endif
+                }
+            }
+            await refreshRobot()
+        }
+    }
+}

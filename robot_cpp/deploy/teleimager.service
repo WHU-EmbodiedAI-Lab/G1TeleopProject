@@ -1,0 +1,16 @@
+# Example for local RGB and depth publication. Adapt endpoints to the existing installation.
+[Unit]
+Description=G1 C++ RealSense image publisher
+After=network-online.target
+
+[Service]
+Type=simple
+User=unitree
+UMask=0077
+ExecStart=/opt/g1/robot_cpp/bin/g1_teleimager --rgb-bind tcp://127.0.0.1:55555 --depth-bind tcp://127.0.0.1:55556
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

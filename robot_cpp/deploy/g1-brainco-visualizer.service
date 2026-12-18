@@ -1,0 +1,23 @@
+[Unit]
+Description=G1 BrainCo Visualizer bridge (read-only startup)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=unitree
+SupplementaryGroups=dialout
+RuntimeDirectory=g1-brainco
+RuntimeDirectoryMode=0755
+WorkingDirectory=/home/unitree/g1_visualizer_hand_bridge
+ExecStart=/home/unitree/g1_visualizer_hand_bridge/build/g1_brainco_visualizer --network_interface br0
+Environment=LD_LIBRARY_PATH=/home/unitree/brainco_hand_service/lib/aarch64:/usr/local/lib
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=5
+NoNewPrivileges=true
+ProtectSystem=full
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,19 @@
+{
+  "dds_interface": "br0",
+  "dds_domain": 0,
+  "stale_seconds": 3,
+  "body_max_hz": 50,
+  "hand_identity_dir": "/run/g1-brainco",
+  "hardware": {
+    "robot_model": "Unitree G1 29-DOF",
+    "robot_serial": null,
+    "hands_model": "BrainCo Revo",
+    "lidar_model": null
+  },
+  "body": {"topic": "rt/lowstate"},
+  "left_hand": {"topic": "rt/brainco/left/state"},
+  "right_hand": {"topic": "rt/brainco/right/state"},
+  "rgb": {"endpoint": "tcp://127.0.0.1:55555"},
+  "depth": {"endpoint": "tcp://192.168.123.164:55556"},
+  "lidar": {"transport": "dds", "topic": "rt/utlidar/cloud_livox_mid360"}
+}

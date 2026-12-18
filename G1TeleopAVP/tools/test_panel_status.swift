@@ -1,0 +1,419 @@
+// Compile with RobotLauncher.swift. Only in-memory snapshots, no network or hardware.
+import Foundation
+
+@main
+struct PanelStatusCheck {
+    static func snapshot(_ changes: [String: Any], state: [String: Any] = [:]) throws -> RobotSnapshot {
+        // Start with an older heartbeat that omits both display-only fields.
+        var hb: [String: Any] = [
+            "G1_SUPERVISED": true, "MAC_ONLINE": true, "LOCKED": false, "STOP": false,
+            "HOLD_CONFIRMED": false, "CONTROL_PHASE": "vision", "READY": true,
+            "START": false, "INITIALIZING": false, "TRACKING_FRESH": false,
+            "CONTROL_EPOCH": 11, "CONTROL_SAMPLE": 3
+        ]
+        hb.merge(changes) { _, value in value }
+        var reply: [String: Any] = [
+            "proc": "running", "teleop_port": true, "hb": hb, "hb_age": 0.1,
+            "ready": true, "following": false, "paused": false, "recording": false
+        ]
+        reply.merge(state) { _, value in value }
+        let data = try JSONSerialization.data(withJSONObject: reply)
+        return try JSONDecoder().decode(RobotSnapshot.self, from: data)
+    }
+
+    static func observe(_ gate: inout VisionGate, _ s: RobotSnapshot) {
+        gate.observe(s.hb, age: s.hbAge, running: s.proc == "running" && s.teleopPort,
+                     following: s.following, ready: s.ready, recording: s.recording,
+                     startedAt: 1, now: 1.05)
+    }
+
+    static func checkRestart() throws {
+        let idle: [String: Any] = [
+            "CAN_RESTART": true, "RESTART_PENDING": false, "RUNTIME_ID": 8,
+            "RECORD_RUNNING": false, "RETURNING": false, "RUNTIME_READY": false
+        ]
+        func ticket(_ changes: [String: Any] = [:], state: [String: Any] = [:],
+                    revision: Int = 2) throws -> RuntimeRestart? {
+            let s = try snapshot(idle.merging(changes) { _, value in value }, state: state)
+            let panel = RobotPanelStatus(s, startedAt: 1, now: 1.05)
+            return RuntimeRestart(s, panel: panel, revision: revision, now: 1.05)
+        }
+        let denials: [[String: Any]] = [
+            ["CAN_RESTART": false], ["CAN_RESTART": NSNull()], ["RESTART_PENDING": true],
+            ["RESTART_PENDING": NSNull()], ["RUNTIME_ID": 0], ["RUNTIME_ID": VisionGate.maxID + 1],
+            ["MAC_ONLINE": false], ["CONTROL_PHASE": "api"], ["CONTROL_PHASE": "hold"],
+            ["LOCKED": true], ["STOP": true], ["MAINTENANCE_LOCK": true], ["HOLD_CONFIRMED": true],
+            ["RETURNING": true], ["TRACKING_FRESH": true], ["TRACKING_HOLD": true],
+            ["TRACKING_RECOVERY": true], ["INITIALIZING": true], ["RUNTIME_READY": true],
+            ["RECORD_RUNNING": true], ["START": true], ["CONTROL_SAMPLE": 0], ["CONTROL_EPOCH": 0]
+        ]
+        for change in denials {
+            let result = try ticket(change)
+            precondition(result == nil, "Unexpected restart permission for \(change)")
+        }
+        let conflicts: [[String: Any]] = [
+            ["hb_age": 0.7], ["teleop_port": false], ["recording": true], ["following": true]
+        ]
+        for state in conflicts {
+            let result = try ticket(state: state)
+            precondition(result == nil)
+        }
+
+        let standalone = try ticket(["MAC_ONLINE": false, "VISION_INDEPENDENT": true])
+        precondition(standalone != nil)
+        for phase in ["hold", "api", "stopped"] {
+            let denied = try ticket(["MAC_ONLINE": false, "VISION_INDEPENDENT": true, "CONTROL_PHASE": phase])
+            precondition(denied == nil)
+        }
+        for (key, value) in ["LOCKED": true, "STOP": true, "CAN_RESTART": false, "G1_SUPERVISED": false] {
+            let denied = try ticket(["MAC_ONLINE": false, "VISION_INDEPENDENT": true, key: value])
+            precondition(denied == nil)
+        }
+
+        let consent = try ticket()!.identity
+        let latest = try ticket(["CONTROL_SAMPLE": 9])!
+        let path = latest.path(confirmed: consent, now: 1.1)!
+        precondition(path == "/cmd?c=CMD_RESTART.11.9")
+        let req = try RobotClient(host: "192.0.2.1", port: 8099).makeRequest(path, method: "POST", timeout: 2)
+        precondition(req.httpMethod == "POST" && req.httpBody == nil)
+        precondition(req.url?.query == "c=CMD_RESTART.11.9")
+        precondition(latest.path(confirmed: consent, now: 1.7) == nil)
+        for changed in [try ticket(["RUNTIME_ID": 9]), try ticket(["CONTROL_EPOCH": 12]),
+                        try ticket(revision: 3)] {
+            precondition(changed?.path(confirmed: consent, now: 1.1) == nil)
+        }
+
+        let attempt = RuntimeRestart.Attempt(identity: consent, startedAt: 2)
+        let restarted: [String: Any] = [
+            "RUNTIME_ID": 9, "LOCKED": true, "MAINTENANCE_LOCK": true, "CONTROL_PHASE": "stopped",
+            "MAC_ONLINE": false, "READY": false, "RESTART_PENDING": false, "RETURNING": false
+        ]
+        func completed(_ changes: [String: Any], at t: Double = 4, revision: Int = 2) throws -> Bool {
+            let s = try snapshot(restarted.merging(changes) { _, value in value })
+            let panel = RobotPanelStatus(s, startedAt: t, now: t + 0.1)
+            return attempt.completed(s, panel: panel, revision: revision, pollStarted: t, now: t + 0.1)
+        }
+        let accepted = try completed([:])
+        precondition(accepted && !attempt.expired(at: 61.9) && attempt.expired(at: 62))
+        let incomplete: [[String: Any]] = [
+            ["RUNTIME_ID": 8], ["RUNTIME_ID": 0], ["RUNTIME_ID": NSNull()],
+            ["MAINTENANCE_LOCK": false], ["LOCKED": false], ["RESTART_PENDING": true],
+            ["CONTROL_PHASE": "vision"], ["INITIALIZING": true], ["START": true]
+        ]
+        for change in incomplete {
+            let result = try completed(change)
+            precondition(!result)
+        }
+        let oldPoll = try completed([:], at: 1.95)
+        let late = try completed([:], at: 62)
+        let other = try completed([:], revision: 3)
+        precondition(!oldPoll && !late && !other)
+    }
+
+    static func checkStandbyResume() throws {
+        let stop: [String: Any] = [
+            "CONTROL_PHASE": "stopped", "MAC_STOP_ONLY": true, "MAC_ONLINE": false, "MAC_ESTOP": true,
+            "VISION_INDEPENDENT": true, "LOCKED": true, "CAN_RESUME": true, "MAINTENANCE_LOCK": false,
+            "RESTART_PENDING": false, "RECORD_RUNNING": false, "RETURNING": false, "RUNTIME_ID": 8
+        ]
+        func ticket(_ changes: [String: Any] = [:], state: [String: Any] = [:],
+                    revision: Int = 2) throws -> StandbyResume? {
+            let s = try snapshot(stop.merging(changes) { _, value in value }, state: state)
+            let panel = RobotPanelStatus(s, startedAt: 1, now: 1.05)
+            return StandbyResume(s, panel: panel, revision: revision, now: 1.05)
+        }
+        let denials: [[String: Any]] = [
+            ["MAC_STOP_ONLY": false], ["MAC_ESTOP": false], ["VISION_INDEPENDENT": false],
+            ["LOCKED": false], ["CONTROL_PHASE": "api"], ["CONTROL_PHASE": "vision"],
+            ["CAN_RESUME": false], ["CAN_RESUME": NSNull()], ["MAINTENANCE_LOCK": true],
+            ["READY": false], ["FATAL": true],
+            ["STOP": true], ["RESTART_PENDING": true], ["RECORD_RUNNING": true],
+            ["START": true], ["RETURNING": true], ["INITIALIZING": true], ["RUNTIME_ID": 0],
+            ["CONTROL_SAMPLE": 0], ["CONTROL_EPOCH": 0], ["G1_SUPERVISED": false]
+        ]
+        for change in denials {
+            let result = try ticket(change)
+            precondition(result == nil, "Unexpected resume for \(change)")
+        }
+        for state: [String: Any] in [["ready": false], ["hb_age": 0.7], ["teleop_port": false], ["recording": true], ["following": true]] {
+            let result = try ticket(state: state)
+            precondition(result == nil)
+        }
+
+        let pressed = try ticket()!.identity
+        for source in ["vision", "mac"] {
+            let cold = try snapshot(stop.merging(["ESTOP_SOURCE": source, "RUNTIME_READY": false]) { _, v in v })
+            let coldPanel = RobotPanelStatus(cold, startedAt: 1, now: 1.05)
+            precondition(coldPanel.reason(at: 1.05)?.contains("双臂未启动") == true)
+            precondition(StandbyResume(cold, panel: coldPanel, revision: 2, now: 1.05) != nil)
+        }
+        let recent = try ticket(["CONTROL_SAMPLE": 4])!
+        let path = recent.path(pressed: pressed, now: 1.1)!
+        precondition(path == "/cmd?c=CMD_RESUME.11.4")
+        let req = try RobotClient(host: "192.0.2.1", port: 8099).makeRequest(path, method: "POST", timeout: 2)
+        precondition(req.httpMethod == "POST" && req.httpBody == nil)
+        precondition(recent.path(pressed: pressed, now: 1.5) == nil)
+        for changed in [try ticket(["RUNTIME_ID": 9]), try ticket(["CONTROL_EPOCH": 12]), try ticket(revision: 3)] {
+            precondition(changed?.path(pressed: pressed, now: 1.1) == nil)
+        }
+
+        let next = stop.merging(["CONTROL_PHASE": "vision", "MAC_ESTOP": false, "CONTROL_EPOCH": 12,
+                                 "CAN_RESUME": false, "LOCKED": false]) { _, new in new }
+        func verify(_ changes: [String: Any] = [:], revision: Int = 2, now: Double = 2.1) throws -> Bool {
+            let s = try snapshot(next.merging(changes) { _, new in new })
+            let panel = RobotPanelStatus(s, startedAt: 2, now: 2.05)
+            return recent.completed(s, panel: panel, revision: revision, now: now)
+        }
+        let success = try verify()
+        let expired = try verify(now: 2.7)
+        let wrongDevice = try verify(revision: 3)
+        precondition(success && !expired && !wrongDevice)
+        // An accepted resume neither arms the stream nor reuses the old hand sample.
+        // With a confirmed hold, one new prepared pair lets the operator choose either path.
+        var gate = VisionGate()
+        func apply(_ values: [String: Any], _ time: Double) throws {
+            let snapshot = try snapshot(values)
+            gate.observe(snapshot.hb, age: snapshot.hbAge, running: true, following: snapshot.following,
+                         ready: snapshot.ready, recording: false, startedAt: time - 0.01, now: time)
+        }
+        try apply(stop.merging(["ESTOP_SOURCE": "vision"]) { _, v in v }, 2)
+        precondition(!gate.armed && !gate.prepare(now: 2, generation: 6))
+        var held = next.merging(["HOLD_CONFIRMED": true, "RUNTIME_READY": true, "HOME_AVAILABLE": true,
+                                 "CAN_SET_HOME": false, "CAN_PAUSE_HOME": false]) { _, v in v }
+        try apply(held, 2.1)
+        precondition(!gate.armed && !gate.startable(2.1) && !gate.canReturn(2.1))
+        precondition(gate.prepare(now: 2.11, generation: 6) && !gate.canReturn(2.11))
+        held["CONTROL_SAMPLE"] = 6
+        held["TRACKING_FRESH"] = true
+        held["CAN_PAUSE_HOME"] = true
+        try apply(held, 2.2)
+        var directHome = gate
+        precondition(gate.requestOnce(now: 2.2, hands: true, generation: 6) == .start(epoch: 12, sample: 6))
+        precondition(directHome.requestReturnOnce(now: 2.2, hands: true, generation: 6) == .pauseHome(epoch: 12, sample: 6))
+        precondition(directHome.canSendReturn(2.21))
+        for change: [String: Any] in [["RUNTIME_ID": 9], ["CONTROL_EPOCH": 11], ["CONTROL_EPOCH": 13],
+                                       ["MAC_ESTOP": true], ["CONTROL_PHASE": "api"], ["LOCKED": true],
+                                       ["RETURNING": true], ["RECORD_RUNNING": true], ["START": true]] {
+            let result = try verify(change)
+            precondition(!result)
+        }
+    }
+
+    static func checkBriefOcclusion() throws {
+        precondition(VisionGate.continuousAnchor(removed: false, stamp: 1.14, previous: 1))
+        precondition(!VisionGate.continuousAnchor(removed: false, stamp: 1.16, previous: 1))
+        precondition(!VisionGate.continuousAnchor(removed: true, stamp: 1.01, previous: 1))
+        precondition(!VisionGate.continuousAnchor(removed: false, stamp: 0.99, previous: 1))
+        precondition(!VisionGate.continuousAnchor(removed: false, stamp: .nan, previous: 1))
+        for upgraded in [true, false] {
+            var gate = VisionGate()
+            observe(&gate, try snapshot([:]))
+            precondition(gate.prepare(now: 1.05, generation: 2))
+            observe(&gate, try snapshot(["CONTROL_SAMPLE": 4, "TRACKING_FRESH": true]))
+            precondition(!gate.canWaitForHands(now: 1.05, generation: 2))
+            precondition(gate.requestOnce(now: 1.05, hands: true, generation: 2) != nil)
+            var hb: [String:Any] = ["START": true, "CONTROL_EPOCH": 12, "TRACKING_FRESH": true]
+            if upgraded { hb["TRACKING_HOLD"] = true; hb["TRACKING_RECOVERY"] = false }
+            observe(&gate, try snapshot(hb, state: ["following": true]))
+            precondition(gate.stage == .active)
+            precondition(gate.canWaitForHands(now: 1.09, generation: 2) == upgraded)
+            precondition(!gate.canWaitForHands(now: 1.09, generation: 3))
+            precondition(!gate.canWaitForHands(now: 1.71, generation: 2))
+            precondition(gate.permitFrames(now: 1.15, hands: true, generation: 2))
+            hb["INITIALIZING"] = true
+            observe(&gate, try snapshot(hb, state: ["following": true]))
+            precondition(!gate.canWaitForHands(now: 1.16, generation: 2))
+        }
+    }
+
+    static func checkOperatorControls() throws {
+        let active: [String: Any] = [
+            "CAN_SET_HOME": true, "HOME_REVISION": 8, "HOME_CUSTOM": true, "HOME_AVAILABLE": true,
+            "HOME_SAVING": false, "HOME_SAVE_ERROR": false, "START": true, "TRACKING_FRESH": true,
+            "RUNTIME_ID": 7, "RECORD_RUNNING": false, "RETURNING": false, "CAN_ESTOP": true
+        ]
+        func frame(_ updates: [String: Any] = [:]) throws -> RobotSnapshot {
+            try snapshot(active.merging(updates) { _, v in v }, state: ["following": true])
+        }
+        func ticket(_ updates: [String: Any] = [:]) throws -> HomeCapture? {
+            let snap = try frame(updates)
+            return HomeCapture(snap, panel: RobotPanelStatus(snap, startedAt: 1, now: 1.1), revision: 5, now: 1.1)
+        }
+        let item = try ticket()!
+        precondition(item.path(pressed: item.identity, now: 1.1) == "/cmd?c=CMD_SET_HOME.11.3")
+        precondition(item.path(pressed: item.identity, now: 1.65) == nil)
+        let stale = RuntimeIdentity(endpointRevision: 4, runtimeID: 7, epoch: 11)
+        precondition(item.path(pressed: stale, now: 1.1) == nil)
+        let blocked: [[String: Any]] = [
+            ["HOME_SAVING": true], ["CAN_SET_HOME": false], ["LOCKED": true],
+            ["RETURNING": true], ["RECORD_RUNNING": true], ["CONTROL_PHASE": "api"],
+            ["RUNTIME_ID": 0], ["HOME_REVISION": -1], ["TRACKING_FRESH": false],
+            ["INITIALIZING": true], ["CAN_SET_HOME": NSNull()]
+        ]
+        for update in blocked {
+            let denied = try ticket(update)
+            precondition(denied == nil)
+        }
+        let reply = try JSONDecoder().decode(RobotReply.self, from: Data(#"{"ok":true,"home_revision":9}"#.utf8))
+        precondition(reply.homeRevision == 9)
+        let cases: [([String: Any], HomeCapture.Outcome)] = [
+            ([:], .pending), (["HOME_SAVING": true], .pending), (["HOME_REVISION": 9], .saved),
+            (["HOME_SAVE_ERROR": true], .failed), (["RUNTIME_ID": 11, "HOME_REVISION": 9], .unknown),
+            (["HOME_REVISION": 10], .unknown), (["HOME_REVISION": 9, "HOME_CUSTOM": false], .unknown)
+        ]
+        for (change, expected) in cases {
+            let next = try frame(change)
+            let panel = RobotPanelStatus(next, startedAt: 1, now: 1.1)
+            precondition(item.outcome(next, panel: panel, revision: 5, now: 1.1,
+                                      acceptedRevision: 9) == expected)
+        }
+        let client = RobotClient(host: "192.0.2.1", port: 8099)
+        let stop = try client.makeRequest(RobotClient.emergencyPath, method: "POST", timeout: 0.7)
+        precondition(stop.url?.query == "c=CMD_ESTOP" && stop.httpMethod == "POST" && stop.httpBody == nil)
+        for held in [true, false] {
+            let snap = try snapshot(["CONTROL_PHASE": "stopped", "LOCKED": true,
+                                     "CAN_ESTOP": true, "ESTOP_SOURCE": "vision",
+                                     "MAC_ESTOP": true, "HOLD_CONFIRMED": held])
+            let panel = RobotPanelStatus(snap, startedAt: 1, now: 1.1)
+            precondition(panel.emergencyStopped(at: 1.1))
+            precondition(panel.reason(at: 1.1)?.contains("头显") == true)
+            precondition(panel.reason(at: 1.1)?.contains(held ? "已确认" : "未确认") == true)
+        }
+    }
+
+    static func main() throws {
+        try checkOperatorControls()
+        try checkBriefOcclusion()
+        @discardableResult
+        func check(_ changes: [String: Any], state: [String: Any] = [:], battery: Int? = nil,
+                   reason: String? = nil, file: StaticString = #file, line: UInt = #line) throws -> RobotPanelStatus {
+            let s = try snapshot(changes, state: state)
+            let panel = RobotPanelStatus(s, startedAt: 1, now: 1.05)
+            precondition(panel.batteryPercent(at: 1.05) == battery, file: file, line: line)
+            precondition(panel.reason(at: 1.05) == reason, file: file, line: line)
+            var gate = VisionGate()
+            observe(&gate, s)
+            precondition(!gate.armed && !gate.startable(1.05), file: file, line: line)
+            precondition(gate.prepare(now: 1.05, generation: 4) == (reason == nil && !s.following),
+                         file: file, line: line)
+            return panel
+        }
+
+        try check([:])
+        try checkRestart()
+        try checkStandbyResume()
+        try check(["RESTART_PENDING": true], reason: "PC2 正在重启遥操服务")
+        let lost = try check(["TRACKING_HOLD": true])
+        let held = try check(["TRACKING_HOLD": true, "START": true, "TRACKING_FRESH": true],
+                             state: ["following": true])
+        let recovery = try check(["TRACKING_RECOVERY": true])
+        let interrupted = try check(["RETURN_STATE": "interrupted", "HOLD_CONFIRMED": true])
+        precondition(interrupted.trackingNotice(at: 1.1)?.contains("回位已取消") == true)
+        try check(["RETURN_STATE": "interrupted", "HOLD_CONFIRMED": false],
+                  reason: "追踪中断，回位已取消。双臂持位未确认，请核对现场。")
+        precondition(lost.trackingNotice(at: 1.1)?.contains("手动重新准备") == true)
+        precondition(held.trackingNotice(at: 1.1)?.contains("上一帧") == true)
+        precondition(recovery.trackingNotice(at: 1.1)?.contains("恢复") == true)
+        precondition(recovery.trackingNotice(at: recovery.expires) == nil)
+        for (raw, percent) in [(0.0, 0), (27.6, 28), (100.0, 100)] {
+            try check(["G1_BATTERY": raw], battery: percent)
+        }
+        let malformed: [Any] = [-0.1, 100.1, "29", true, NSNull(), [29]]
+        for value in malformed { try check(["G1_BATTERY": value]) }
+
+        var lock: [String: Any] = [
+            "CONTROL_PHASE": "stopped", "LOCKED": true, "MAC_ONLINE": false,
+            "MAINTENANCE_LOCK": true, "G1_BATTERY": 29, "READY": false
+        ]
+        let locked = try check(lock, battery: 29, reason: "PC2 处于维护状态，请现场复核")
+        // Permission is denied immediately. The battery has its own freshness deadline.
+        precondition(locked.batteryPercent(at: 1.59) == 29)
+        precondition(locked.batteryPercent(at: locked.expires) == nil)
+        precondition(locked.reason(at: locked.expires) == "PC2 状态已过期")
+        lock["MAC_ONLINE"] = true
+        try check(lock, battery: 29, reason: "PC2 处于维护状态，请现场复核")
+        lock["STOP"] = true
+        try check(lock, battery: 29, reason: "PC2 正在停机，请核实机器人状态")
+        try check(["LOCKED": true, "MAC_ONLINE": false], reason: "G1 已停止，请现场核查机载状态")
+        try check(["MAC_ONLINE": false], reason: "PC2 未启用头显独立遥操，请核对机载配置")
+        let solo = try check(["MAC_ONLINE": false, "VISION_INDEPENDENT": true, "G1_BATTERY": 80], battery: 80)
+        precondition(solo.independentVision)
+        let stopOnly: [String: Any] = ["MAC_STOP_ONLY": true, "VISION_INDEPENDENT": true, "MAC_ONLINE": false]
+        for (key, value) in ["MAC_ONLINE": NSNull(), "MAC_ESTOP": false] as [String: Any] {
+            let result = try check(stopOnly.merging([key: value]) { _, new in new })
+            precondition(result.independentVision)
+        }
+        try check(["MAC_STOP_ONLY": true, "MAC_ONLINE": true],
+                  reason: "PC2 未启用头显独立遥操，请核对机载配置")
+        try check(["MAC_STOP_ONLY": true, "MAC_ONLINE": true, "VISION_INDEPENDENT": false],
+                  reason: "PC2 未启用头显独立遥操，请核对机载配置")
+        let api = stopOnly.merging(["AUTO_API": true, "CONTROL_PHASE": "api"]) { _, new in new }
+        let priority = try check(api)
+        precondition(priority.canTakeOverAPI(at: 1.05) && !priority.canTakeOverAPI(at: priority.expires))
+        for field in ["AUTO_API", "MAC_STOP_ONLY", "VISION_INDEPENDENT"] {
+            var legacy = api
+            legacy.removeValue(forKey: field)
+            try check(legacy, reason: "API 正在控制，头显跟随不可用")
+        }
+        var stopped = stopOnly
+        stopped["MAC_ESTOP"] = true
+        try check(stopped, reason: "Mac 已急停，双臂持位未确认")
+        stopped["LOCKED"] = true
+        stopped["CONTROL_PHASE"] = "stopped"
+        stopped["HOLD_CONFIRMED"] = true
+        let stopPanel = try check(stopped, reason: "Mac 已急停，双臂持位已确认")
+        precondition(stopPanel.emergencyStopped(at: 1.05) && !stopPanel.emergencyStopped(at: stopPanel.expires))
+        precondition(!stopPanel.independentVision)
+        try check(stopped.merging(["FATAL": true]) { _, new in new }, reason: "PC2 报告故障，请现场核查")
+        stopped["RESTART_PENDING"] = true
+        try check(stopped, reason: "Mac 已急停，双臂持位已确认")
+        stopped["RECORD_RUNNING"] = true
+        try check(stopped, state: ["recording": true], reason: "Mac 已急停，双臂持位已确认")
+        try check(["MAC_ONLINE": false, "VISION_INDEPENDENT": false],
+                  reason: "PC2 未启用头显独立遥操，请核对机载配置")
+        try check(["MAC_ONLINE": false, "VISION_INDEPENDENT": NSNull()],
+                  reason: "PC2 未启用头显独立遥操，请核对机载配置")
+        try check(["MAC_ONLINE": false, "VISION_INDEPENDENT": true, "CONTROL_PHASE": "api"],
+                  reason: "API 正在控制，头显跟随不可用")
+        try check(["MAC_ONLINE": false, "VISION_INDEPENDENT": true, "CONTROL_PHASE": "hold"],
+                  reason: "原位保持中，头显跟随不可用")
+        try check(["MAC_ONLINE": false, "VISION_INDEPENDENT": true, "LOCKED": true],
+                  reason: "G1 已停止，请现场核查机载状态")
+        try check(["MAC_ONLINE": false, "VISION_INDEPENDENT": true, "G1_SUPERVISED": false],
+                  reason: "缺少机载状态，请核对头显 IP 和机载配置")
+        try check(["CONTROL_PHASE": "hold"], reason: "原位保持中，头显跟随不可用")
+        try check(["CONTROL_PHASE": "api"], reason: "API 正在控制，头显跟随不可用")
+        try check(["INITIALIZING": true], reason: "PC2 正在初始化")
+        try check(["READY": false], reason: "PC2 尚未准备好，请核对机载反馈")
+        try check(["START": true], reason: "跟随状态正在同步")
+        try check(["START": true], state: ["following": true], reason: "PC2 未收到有效双手追踪")
+        try check(["START": true, "TRACKING_FRESH": true, "G1_BATTERY": 28],
+                  state: ["following": true], battery: 28)
+
+        for age in [0.66, -0.01] {
+            try check(["G1_BATTERY": 28], state: ["hb_age": age], reason: "PC2 状态已过期或不完整")
+        }
+        try check(["CONTROL_SAMPLE": 0, "G1_BATTERY": 28], reason: "PC2 状态已过期或不完整")
+        try check([:], state: ["hb": NSNull()], reason: "缺少机载状态，请核对头显 IP 和机载配置")
+        try check(["G1_BATTERY": 28], state: ["teleop_port": false], reason: "PC2 遥操服务未就绪")
+
+        // Neither a fresh battery nor a change in its value can replace a new tracking sample.
+        var gate = VisionGate()
+        observe(&gate, try snapshot(["G1_BATTERY": 29]))
+        precondition(gate.prepare(now: 1.05, generation: 4))
+        observe(&gate, try snapshot(["G1_BATTERY": 28, "TRACKING_FRESH": true]))
+        precondition(!gate.startable(1.05))
+        observe(&gate, try snapshot(["CONTROL_SAMPLE": 4, "TRACKING_FRESH": true]))
+        precondition(gate.startable(1.05))
+        observe(&gate, try snapshot(lock))
+        precondition(!gate.armed && !gate.startable(1.05))
+        var clock = HandPairClock()
+        precondition(clock.take(left: 1, right: 1, now: 1))
+        precondition(!clock.take(left: 1, right: 1, now: 1.02))
+        precondition(!clock.take(left: 1.04, right: 1, now: 1.04))
+        precondition(clock.take(left: 1.04, right: 1.03, now: 1.04))
+        precondition(!clock.take(left: 1.05, right: 1.04, now: 1.30))
+        precondition(clock.take(left: 1.31, right: 1.31, now: 1.32))
+        print("Panel status passed")
+    }
+}

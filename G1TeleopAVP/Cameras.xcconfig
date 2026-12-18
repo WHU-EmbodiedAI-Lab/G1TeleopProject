@@ -1,0 +1,4 @@
+// Only a device build paired with a PC2 receives the preview configuration.
+G1_USB_TOKEN =
+G1_USB_PIN =
+#include? "build-device/usb-cameras.xcconfig"

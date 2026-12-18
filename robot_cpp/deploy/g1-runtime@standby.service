@@ -1,0 +1,21 @@
+# Example only. Replaces the existing standby service after acceptance, never run in parallel.
+[Unit]
+Description=G1 C++ supervised teleoperation and camera gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=unitree
+WorkingDirectory=/opt/g1/robot_cpp
+UMask=0077
+ExecStartPre=/opt/g1/robot_cpp/bin/g1_server --check /home/unitree/.config/g1-controller/server.json
+ExecStart=/opt/g1/robot_cpp/bin/g1_server --serve /home/unitree/.config/g1-controller/server.json
+Restart=always
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=30
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

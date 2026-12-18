@@ -1,0 +1,282 @@
+{
+  "schema": "g1-usb-handeye-v1",
+  "session": "20261214-194200-handeye",
+  "verification": "review",
+  "motion_validated": false,
+  "translation_unit": "m",
+  "image_size": [
+    1920,
+    1080
+  ],
+  "convention": "p_parent_h = T_parent_camera @ [x_camera, y_camera, z_camera, 1]. Column vectors. Matrices stored by row.",
+  "optical_axes": [
+    "right",
+    "down",
+    "forward"
+  ],
+  "body_reference": "torso_link",
+  "mounts": {
+    "front": {
+      "parent": "torso_link",
+      "optical_frame": "front_usb_optical",
+      "port": "3.4",
+      "intrinsics_file": "front-1920x1080.json",
+      "intrinsics_sha256": "08e04d5086590d6a65efa83881b49f0b8d82278188f1f180cf9d2a60d7b6f534",
+      "T_parent_camera": [
+        [
+          0.006788818363243742,
+          -0.8086088464189229,
+          0.5883074412569413,
+          0.08897807370759982
+        ],
+        [
+          -0.9998662712568076,
+          -0.014242193035738187,
+          -0.008037383936373805,
+          0.00023506025579647497
+        ],
+        [
+          0.01487788789575985,
+          -0.5881742033025512,
+          -0.8085973998357712,
+          0.41151632937113963
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "T_camera_parent": [
+        [
+          0.006788818363243642,
+          -0.9998662712568078,
+          0.014877887895759775,
+          -0.006491520974886678
+        ],
+        [
+          -0.8086088464189233,
+          -0.014242193035738327,
+          -0.5881742033025519,
+          0.3139950944846789
+        ],
+        [
+          0.588307441256941,
+          -0.008037383936373816,
+          -0.8085973998357713,
+          0.28040646031809885
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ]
+    },
+    "left": {
+      "parent": "left_wrist_yaw_link",
+      "optical_frame": "left_usb_optical",
+      "port": "2.1.2",
+      "intrinsics_file": "left-1920x1080.json",
+      "intrinsics_sha256": "8d88be4f93fe7c0a042dc4f44c46927a38f3d6eca99e8e095af5a6df8c879ef4",
+      "T_parent_camera": [
+        [
+          -0.4067289058504404,
+          -0.33758717319056925,
+          0.8488854443580149,
+          0.0523576198415539
+        ],
+        [
+          -0.9131657034010968,
+          0.12332582358072836,
+          -0.388483126236025,
+          -0.011422768866115443
+        ],
+        [
+          0.026457423867110162,
+          -0.9331803907794763,
+          -0.35843320575384796,
+          0.06276011184639342
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "T_camera_parent": [
+        [
+          -0.4067289058504402,
+          -0.9131657034010967,
+          0.026457423867109996,
+          0.009204005783606799
+        ],
+        [
+          -0.337587173190569,
+          0.12332582358072812,
+          -0.9331803907794759,
+          0.07765048895346364
+        ],
+        [
+          0.8488854443580147,
+          -0.38848312623602504,
+          -0.358433205753848,
+          -0.026387866261532705
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ]
+    },
+    "right": {
+      "parent": "right_wrist_yaw_link",
+      "optical_frame": "right_usb_optical",
+      "port": "2.1.4",
+      "intrinsics_file": "right-1920x1080.json",
+      "intrinsics_sha256": "649aa3f42148a136b2da453af46b2ee65a2990b72b6ce86369984613ff97ba76",
+      "T_parent_camera": [
+        [
+          0.3332495502384001,
+          -0.3002221764103489,
+          0.8937624863784209,
+          0.05345427145717473
+        ],
+        [
+          -0.9428234360636603,
+          -0.10072603737130033,
+          0.31770778052258625,
+          0.0066538696207618635
+        ],
+        [
+          -0.0053577677269732865,
+          -0.9485361933984962,
+          -0.31662341059699767,
+          0.059013964516500234
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "T_camera_parent": [
+        [
+          0.3332495502384007,
+          -0.942823436063661,
+          -0.00535776772697316,
+          -0.011224004587931302
+        ],
+        [
+          -0.3002221764103488,
+          -0.10072603737130006,
+          -0.9485361933984957,
+          0.07269525689522223
+        ],
+        [
+          0.8937624863784212,
+          0.317707780522586,
+          -0.3166234105969977,
+          -0.03120420599614596
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ]
+    }
+  },
+  "dynamic": "T_base_camera(q) = T_base_parent(q) @ T_parent_camera. Use simultaneous measured q for moving links.",
+  "kinematics": {
+    "urdf": "g1_29dof_mode_15_brainco_hand.urdf",
+    "urdf_sha256": "6ae8280de78808fe6105524785d5e904763caa1c012747cd072844e4b856e879",
+    "mode_pr": 0,
+    "q_source": "rt/lowstate.motor_state[0:29].q",
+    "q_unit": "rad",
+    "joint_names": [
+      "left_hip_pitch_joint",
+      "left_hip_roll_joint",
+      "left_hip_yaw_joint",
+      "left_knee_joint",
+      "left_ankle_pitch_joint",
+      "left_ankle_roll_joint",
+      "right_hip_pitch_joint",
+      "right_hip_roll_joint",
+      "right_hip_yaw_joint",
+      "right_knee_joint",
+      "right_ankle_pitch_joint",
+      "right_ankle_roll_joint",
+      "waist_yaw_joint",
+      "waist_roll_joint",
+      "waist_pitch_joint",
+      "left_shoulder_pitch_joint",
+      "left_shoulder_roll_joint",
+      "left_shoulder_yaw_joint",
+      "left_elbow_joint",
+      "left_wrist_roll_joint",
+      "left_wrist_pitch_joint",
+      "left_wrist_yaw_joint",
+      "right_shoulder_pitch_joint",
+      "right_shoulder_roll_joint",
+      "right_shoulder_yaw_joint",
+      "right_elbow_joint",
+      "right_wrist_roll_joint",
+      "right_wrist_pitch_joint",
+      "right_wrist_yaw_joint"
+    ]
+  },
+  "source": "USB MJPEG + read-only rt/lowstate, PC2 receive timestamps",
+  "hardware_synchronized": false,
+  "board": {
+    "squares": [
+      9,
+      7
+    ],
+    "square_px": 225,
+    "marker_px": 162,
+    "square_m": 0.022411764705882353,
+    "marker_m": 0.016136470588235294,
+    "dictionary": "DICT_5X5_100",
+    "nominal_ppi": 255,
+    "measured": false,
+    "width_m": 0.20170588235294118,
+    "scale_source": "nominal display pixel pitch"
+  },
+  "sample_pairs": {
+    "left": 18,
+    "right": 26
+  },
+  "folds": 4,
+  "heldout_board_center_mm": {
+    "n": 44,
+    "rms": 6.30174077691199,
+    "median": 5.46946048574558,
+    "p95": 10.666474453062845,
+    "max": 11.233801182232503
+  },
+  "independent_front_difference": {
+    "rotation_deg": 2.2051533484883308,
+    "translation_mm": 11.033888710792748
+  },
+  "scale_sensitivity_width_mm": 197.25097801765406,
+  "excluded_from_joint_fit": {
+    "left": [],
+    "right": []
+  },
+  "validation_file": "handeye-validation.json",
+  "limitations": [
+    "两侧单独估算的前向相机位姿相差超过 10 mm 或 1°，请核对公共坐标系及配对。",
+    "屏幕格长未经实测。",
+    "未用独立实物基准验证绝对误差。",
+    "仅限离线估算，尚未验证抓取位置、手指接触点和执行精度。",
+    "部分关节读数在本地 URDF 标称范围之外，保留原值。详见复核记录。"
+  ]
+}

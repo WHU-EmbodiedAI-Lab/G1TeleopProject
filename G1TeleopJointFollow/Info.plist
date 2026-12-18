@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- 机器人是自签名证书（televuer 里自己生成的那套），
+	     网页版靠点 “Proceed to ... (unsafe)” 绕过，
+	     原生端靠 URLSessionDelegate 接受 serverTrust，
+	     这里放开 ATS，避免 wss 与 http://<PC2>:8090 被拦。 -->
+	<key>NSBonjourServices</key>
+	<array><string>_g1-avp._tcp</string></array>
+	<key>NSMainCameraUsageDescription</key>
+	<string>同步录制时保存佩戴者左眼主相机的现场画面，并上传到配对机器人。</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>允许将本次录制的位置以及可获取的地点名称写入机器人会话元数据。</string>
+	<key>G1MainCameraEnabled</key>
+	<string>$(G1_MAIN_CAMERA_ENABLED)</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+</dict>
+</plist>

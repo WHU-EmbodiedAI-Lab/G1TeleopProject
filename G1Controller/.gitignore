@@ -1,0 +1,12 @@
+.local/
+.build/
+.DS_Store
+*.app/
+*.zip
+*.token
+__pycache__/
+*.pyc
+.swiftpm/
+DerivedData/
+
+.local-preview.png

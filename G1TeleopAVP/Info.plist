@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_g1teleop._tcp</string>
+	</array>
+	<key>G1USBCameraToken</key>
+	<string>$(G1_USB_TOKEN)</string>
+	<key>G1USBCameraCertSHA256</key>
+	<string>$(G1_USB_PIN)</string>
+	<key>G1WiFiAccess</key>
+	<string>$(G1_WIFI_ACCESS)</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>用于读取当前 Wi-Fi 名称，核对是否为已配置的 G1 网络。应用不记录位置。</string>
+	<!-- 机器人是自签名证书（televuer 里自己生成的那套），
+	     网页版靠点 “Proceed to ... (unsafe)” 绕过，
+	     原生端靠 URLSessionDelegate 接受 serverTrust，
+	     这里放开 ATS，避免 wss 与 http://<PC2>:8090 被拦。 -->
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+</dict>
+</plist>

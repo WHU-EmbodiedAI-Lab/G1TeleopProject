@@ -1,0 +1,23 @@
+{
+  "keys": "/home/unitree/.config/g1-controller",
+  "assets": "/opt/g1/robot_cpp/assets",
+  "bind": "192.0.2.20",
+  "interface": "br0",
+  "mac_stop_only": true,
+  "vision_independent": true,
+  "vuer_cert": "/home/unitree/.config/g1-vuer/cert.pem",
+  "vuer_key": "/home/unitree/.config/g1-vuer/key.pem",
+  "usb_dir": "/home/unitree/.config/g1-usb-cameras",
+  "devices": {
+    "front": "auto"
+  },
+  "tactile_dir": "/run/g1-brainco/tactile",
+  "ipc": true,
+  "raw_dir": "/home/unitree/datasets/g1/raw",
+  "dataset_dir": "/home/unitree/datasets/g1/lerobot",
+  "task": "G1 teleoperation",
+  "converter": "",
+  "n17_enabled": false,
+  "n17_stats": "/opt/g1/robot_cpp/config/n17_stats.json",
+  "n17_targets": false
+}

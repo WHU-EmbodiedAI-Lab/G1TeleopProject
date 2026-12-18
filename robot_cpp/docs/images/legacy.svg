@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="480" viewBox="0 0 1100 480" role="img" aria-labelledby="title desc">
+<title id="title">关节跟随兼容服务</title><desc id="desc">兼容组件独立构建，不直接发布电机指令。G1TeleopAVP 使用主服务的追踪、状态与预览接口。</desc>
+<rect x="0" y="0" width="1100" height="480" rx="24" fill="#0d192b" stroke="none"/>
+<g font-family="system-ui, PingFang SC, Microsoft YaHei, sans-serif">
+<rect x="34" y="30" width="6" height="32" rx="3" fill="#67efd0" stroke="none"/>
+<text x="56" y="56" font-size="30" fill="#f4f8ff" font-weight="650" text-anchor="start">关节跟随兼容服务</text>
+<text x="1064" y="54" font-size="18" fill="#67efd0" font-weight="650" text-anchor="end">PC2   /   LEGACY</text>
+<text x="34" y="107" font-size="18" fill="#8ac4ff" font-weight="650" text-anchor="start">客户端需求</text>
+<text x="394" y="107" font-size="18" fill="#67efd0" font-weight="650" text-anchor="start">g1-legacy 子命令</text>
+<text x="754" y="107" font-size="18" fill="#ffcb7e" font-weight="650" text-anchor="start">对接方式</text>
+<rect x="34" y="123" width="312" height="84" rx="16" fill="#192e48" stroke="none"/>
+<text x="52" y="157" font-size="22" fill="#8ac4ff" font-weight="650" text-anchor="start">设备发现</text>
+<text x="52" y="188" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">G1TeleopJointFollow</text>
+<path d="M356 165h28m-9 -7 9 7 -9 7" stroke="#c1d1e2" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="394" y="123" width="312" height="84" rx="16" fill="#10393b" stroke="none"/>
+<text x="412" y="157" font-size="22" fill="#67efd0" font-weight="650" text-anchor="start">discovery</text>
+<text x="412" y="188" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">Avahi 与 TCP</text>
+<path d="M716 165h28m-9 -7 9 7 -9 7" stroke="#c1d1e2" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="754" y="123" width="312" height="84" rx="16" fill="#332e2b" stroke="none"/>
+<text x="772" y="157" font-size="22" fill="#ffcb7e" font-weight="650" text-anchor="start">配对校验</text>
+<text x="772" y="188" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">双方验证凭据</text>
+<rect x="34" y="223" width="312" height="84" rx="16" fill="#192e48" stroke="none"/>
+<text x="52" y="257" font-size="22" fill="#8ac4ff" font-weight="650" text-anchor="start">状态与控制面板</text>
+<text x="52" y="288" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">HTTP 8090</text>
+<path d="M356 265h28m-9 -7 9 7 -9 7" stroke="#c1d1e2" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="394" y="223" width="312" height="84" rx="16" fill="#10393b" stroke="none"/>
+<text x="412" y="257" font-size="22" fill="#67efd0" font-weight="650" text-anchor="start">panel</text>
+<text x="412" y="288" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">查询状态与转发允许的命令</text>
+<path d="M716 265h28m-9 -7 9 7 -9 7" stroke="#c1d1e2" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="754" y="223" width="312" height="84" rx="16" fill="#332e2b" stroke="none"/>
+<text x="772" y="257" font-size="22" fill="#ffcb7e" font-weight="650" text-anchor="start">主服务</text>
+<text x="772" y="288" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">按当前控制授权处理</text>
+<rect x="34" y="323" width="312" height="84" rx="16" fill="#192e48" stroke="none"/>
+<text x="52" y="357" font-size="22" fill="#8ac4ff" font-weight="650" text-anchor="start">同步采集</text>
+<text x="52" y="388" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">HTTP 8091</text>
+<path d="M356 365h28m-9 -7 9 7 -9 7" stroke="#c1d1e2" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="394" y="323" width="312" height="84" rx="16" fill="#10393b" stroke="none"/>
+<text x="412" y="357" font-size="22" fill="#67efd0" font-weight="650" text-anchor="start">capture</text>
+<text x="412" y="388" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">传感器与头显文件续传</text>
+<path d="M716 365h28m-9 -7 9 7 -9 7" stroke="#c1d1e2" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="754" y="323" width="312" height="84" rx="16" fill="#332e2b" stroke="none"/>
+<text x="772" y="357" font-size="22" fill="#ffcb7e" font-weight="650" text-anchor="start">会话归档</text>
+<text x="772" y="388" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">校验文件并保存清单</text>
+<text x="34" y="457" font-size="18" fill="#c1d1e2" font-weight="400" text-anchor="start">兼容组件独立构建，不直接发布电机指令。G1TeleopAVP 使用主服务的追踪、状态与预览接口。</text>
+</g></svg>

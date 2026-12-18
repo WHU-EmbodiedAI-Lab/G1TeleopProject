@@ -1,0 +1,12 @@
+{
+  "listen": "0.0.0.0",
+  "port": 8091,
+  "state_dir": "/home/unitree/.local/state/g1-capture",
+  "allowed_roots": ["/home/unitree/recordings"],
+  "default_root": "/home/unitree/recordings",
+  "token_file": "/etc/g1-teleop/capture.token",
+  "min_free_bytes": 268435456,
+  "lease_seconds": 45,
+  "robot_metadata": {},
+  "sensors_file": "sensors.example.json"
+}

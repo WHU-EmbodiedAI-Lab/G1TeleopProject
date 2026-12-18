@@ -1,0 +1,13 @@
+[Unit]
+Description=Advertise G1 PC2 launcher via local Bonjour
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/avahi-publish-service "G1 PC2 %H" _g1teleop._tcp 8099 path=/state
+Restart=always
+RestartSec=10
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
