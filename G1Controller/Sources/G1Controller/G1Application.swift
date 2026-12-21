@@ -144,8 +144,19 @@ struct MenuContent: View {
         Button("退出 G1 Controller") { NSApp.terminate(nil) }
     }
 }
+private struct RecordingContext: Equatable {
+    let linkID: UUID?
+    let runtime: Int?
+    let browsing: Bool
+}
+
 struct ContentView: View {
     @StateObject private var recordingSync = RobotRecordingSync()
+    private var recordingContext: RecordingContext {
+        RecordingContext(linkID: app.snapshot?.recorder == nil ? nil : app.recordingLink?.connectionID,
+                         runtime: app.snapshot?.validRuntime,
+                         browsing: app.page == .library && app.browsingRobotRecordings)
+    }
     @EnvironmentObject var cameras: CameraHub
     @EnvironmentObject var archive: RecordingLibrary
     @EnvironmentObject var app: Console
@@ -182,8 +193,9 @@ struct ContentView: View {
                 if let issue=app.issue {
                     banner(issue,color:.orange)
                 }
-                if app.page == .cameras || app.page == .library || app.page == .hands || archive.recording { CaptureBar() }
-                if app.page == .library || (app.page == .dashboard && recordingSync.busy) {
+                if app.page == .cameras || (app.page == .library && !app.browsingRobotRecordings)
+                    || app.page == .hands || archive.recording { CaptureBar() }
+                if (app.page == .dashboard || app.page == .library) && !recordingContext.browsing && recordingSync.activeID != nil {
                     RobotRecordingSyncStatus(sync: recordingSync)
                 }
                 switch app.page ?? .dashboard {
@@ -192,7 +204,7 @@ struct ContentView: View {
                 case .hands: HandPanel()
                 case .cameras: CameraPanel()
                 case .calibration: CameraCalibrationPanel()
-                case .library: LibraryPanel()
+                case .library: RecordingBrowser(sync: recordingSync)
                 case .links: Connections()
                 case .log: EventLog()
                 case .traffic: TrafficPanel(demo: app.preview, simulation: app.simulated)
@@ -218,10 +230,19 @@ struct ContentView: View {
                 }
             }
         }
-        .task(id: app.snapshot?.recorder == nil ? nil : app.recordingLink?.connectionID) {
-            guard app.snapshot?.recorder != nil, let link = app.recordingLink else { return }
-            await recordingSync.run(link: link, archive: archive)
+        .onChange(of: recordingContext, initial: true) { previous, current in
+            guard let link = app.recordingLink, current.linkID == link.connectionID else {
+                recordingSync.disconnect()
+                return
+            }
+            if previous.linkID != current.linkID || previous.runtime != current.runtime || !recordingSync.connected {
+                recordingSync.connect { action, body in
+                    try await link.recordingData(action, body: body)
+                }
+            }
+            if current.browsing { recordingSync.refresh(archive: archive) }
         }
+        .onDisappear { recordingSync.disconnect() }
         .onChange(of:app.host) { _, host in
             if !cameras.running { cameras.host=host }
         }

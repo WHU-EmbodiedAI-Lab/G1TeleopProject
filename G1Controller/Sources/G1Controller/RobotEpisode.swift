@@ -54,7 +54,9 @@ struct RobotEpisode: Codable, Equatable, Sendable {
         return value
     }
 
-    var origin: String {
+    var origin: String { Self.origin(for: source) }
+
+    static func origin(for source: String) -> String {
         switch source {
         case "vision", "vision_estop", "headset": return "Vision Pro"
         case "mac", "mac_estop": return "Mac"

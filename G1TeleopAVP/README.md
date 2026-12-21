@@ -288,7 +288,7 @@ C++ 版本的动捕、机载状态和 USB 预览在同一主进程内，重启�
 - PC2 在配置的 `raw_dir` 下创建 `episode_NNNN`。三路原图按各自的时间戳写入 `colors/`，索引保存在 `images.jsonl`。编号 0、1、2 分别对应头部广角、左腕和右腕。
 - `sensors.jsonl` 以约 30 Hz 记录 29 轴反馈、IMU、双手 12 路电机、指尖触觉和动作。录制结束后核对 `ready.json` 的缺失与丢弃统计。
 - 服务收到头显或 Mac 的软件急停后，另存最近最多 30 秒的缓存到 `emergency_<UUID>`。实际时长受启动时间和缓存容量影响。断电不会触发软件急停保存。
-- Mac 连接后可在[录制资料库](../G1Controller/docs/Library.md)查看同步结果、回放示教或搜索「急停保存」。原始记录与可选的 LeRobot v2.1 转换见[机载录制说明](../robot_cpp/docs/EPISODES.md)。
+- 在 Mac 的[录制资料库](../G1Controller/docs/Library.md#下载机载录制)切换到「机器人」，勾选一条或多条录制并点「下载所选」。下载后在「本机」回放示教或搜索「急停保存」。原始记录与可选的 LeRobot v2.1 转换见[机载录制说明](../robot_cpp/docs/EPISODES.md)。
 
 ## 5. 现场排障清单
 

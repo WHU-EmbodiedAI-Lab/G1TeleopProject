@@ -83,6 +83,10 @@ import SwiftUI
         return try await Task.detached(priority:.userInitiated) { try TapeStore.playback(path,recover:tape.interrupted) }.value
     }
 
+    var robotRecordingIDs: Set<UUID> {
+        Set(tapes.compactMap { $0.id == $0.robot?.id ? $0.id : nil })
+    }
+
     func hasRobotRecording(_ id: UUID) -> Bool {
         tapes.contains { $0.id == id && $0.robot?.id == id }
     }

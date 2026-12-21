@@ -1,23 +1,29 @@
 import Darwin
-import SwiftUI
+import Foundation
+import Combine
 
 // Only the list/read endpoints are exposed here. The server announces a
 // recording after its files close. Downloads never touch control authority.
 typealias RobotRecordingFetch = @Sendable (String, Data) async throws -> Data
 
-struct RobotRecordingItem: Decodable, Sendable {
+struct RobotRecordingItem: Decodable, Identifiable, Sendable {
     let id: UUID
     let kind: String
     let created: Double
+    let source: String
+    let duration: Double
     let frames: [String: Int]
     let samples: Int
     let complete: Bool
     var emergency: Bool { kind == "emergency" }
     var label: String { emergency ? "急停保存" : "机载录制" }
+    var origin: String { RobotEpisode.origin(for: source) }
+    var hasData: Bool { samples > 0 || fileCount > 3 }
     var fileCount: Int { 3 + frames.values.reduce(0, +) }
 
     func validate() throws {
-        guard ["manual", "emergency"].contains(kind), created.isFinite,
+        guard ["manual", "emergency"].contains(kind), (0..<1e11).contains(created),
+              (0..<1e8).contains(duration), source.count <= 128,
               samples >= 0, samples <= 100_000_000,
               frames.count == TapeStore.cameras.count,
               TapeStore.cameras.allSatisfy({ (0..<100_000_000).contains(frames[$0] ?? -1) }) else {
@@ -69,26 +75,15 @@ struct RecordingCursor: Codable, Sendable {
 // can therefore be replayed from the previous cursor, truncating its suffix.
 actor RobotRecordingCache {
     private let root: URL
-    private var receipts: Set<UUID>?
     private var reserveCheck = 0
 
     init(root: URL) { self.root = root }
 
-    private var received: URL { root.appending(path: "received") }
     private func folder(_ id: UUID) -> URL { root.appending(path: id.uuidString) }
 
-    private func loadReceipts() throws {
-        if receipts != nil { return }
-        try TapeStore.directory(root)
-        try TapeStore.directory(received)
-        let names = try FileManager.default.contentsOfDirectory(atPath: received.path)
-        receipts = Set(names.compactMap(UUID.init(uuidString:)))
-    }
-
     func catalog(_ fetch: RobotRecordingFetch) async throws -> [RobotRecordingItem] {
-        try loadReceipts()
         var seen = Set<UUID>()
-        var pending = [RobotRecordingItem]()
+        var rows = [RobotRecordingItem]()
         var page = 0
         while true {
             try Task.checkCancellation()
@@ -98,32 +93,26 @@ actor RobotRecordingCache {
             guard response.items.count <= 40, !response.more || !response.items.isEmpty else { throw TapeError.invalid }
             for item in response.items {
                 try item.validate()
-                guard seen.insert(item.id).inserted, receipts?.contains(item.id) != true else { continue }
-                pending.append(item)
+                guard seen.insert(item.id).inserted else { continue }
+                rows.append(item)
             }
             if !response.more { break }
             page += 1
             guard page < 2500 else { throw TapeError.tooLarge }
             try await Task.sleep(for: .milliseconds(20))
         }
-        return pending.sorted {
-            $0.emergency == $1.emergency ? $0.created > $1.created : $0.emergency
-        }
+        return rows.sorted { $0.created > $1.created }
     }
 
-    func acknowledge(_ id: UUID) throws {
-        try loadReceipts()
-        try TapeStore.checkFolder(received)
-        // A receipt outlives a deleted library entry. Reconnecting must not
-        // restore a recording the operator intentionally removed.
-        try Data().write(to: received.appending(path: id.uuidString), options: .atomic)
-        receipts?.insert(id)
+    // The actual local library determines which recordings are present.
+    // Old automatic-sync receipts must not hide PC2 entries.
+    func finish(_ id: UUID) {
         try? FileManager.default.removeItem(at: folder(id))
     }
 
     func prepare(_ item: RobotRecordingItem) throws -> RecordingCursor {
         try item.validate()
-        try loadReceipts()
+        try TapeStore.directory(root)
         let dir = folder(item.id)
         try TapeStore.directory(dir)
         try TapeStore.directory(dir.appending(path: "colors"))
@@ -204,142 +193,182 @@ actor RobotRecordingCache {
         try TapeStore.checkFolder(dir)
         let manifest = try TapeStore.read(RobotRecordingItem.self, dir.appending(path: "ready.json"))
         guard manifest.id == item.id, manifest.kind == item.kind, manifest.frames == item.frames,
+              manifest.created == item.created, manifest.source == item.source, manifest.duration == item.duration,
               manifest.samples == item.samples, manifest.complete == item.complete else { throw TapeError.invalid }
         return dir
     }
 }
 
+// Browsing is metadata-only. A user action freezes a batch of IDs from the
+// current session, and only that batch can issue file requests.
 @MainActor final class RobotRecordingSync: ObservableObject {
+    @Published private(set) var items = [RobotRecordingItem]()
+    @Published var selection = Set<UUID>()
+    @Published private(set) var loading = false
+    @Published private(set) var activeID: UUID?
     @Published private(set) var status: String?
-    @Published private(set) var busy = false
-    @Published private(set) var failed = false
+    @Published private(set) var progress = 0.0
+    @Published private(set) var listError: String?
+    @Published private(set) var failures = [UUID: String]()
+    var connected: Bool { fetch != nil }
+    var busy: Bool { loading || activeID != nil }
+    var failed: Bool { listError != nil || !failures.isEmpty }
+
     private let cache: RobotRecordingCache
-    private var connection: UUID?
+    @Published private var fetch: RobotRecordingFetch?
+    private var operation: Task<Void, Never>?
+    private var session = UUID()
 
     init(root: URL = TapeStore.root.deletingLastPathComponent().appending(path: "RobotSync")) {
         cache = RobotRecordingCache(root: root)
     }
 
-    func run(link: RobotLink, archive: RecordingLibrary) async {
-        await run(archive: archive) { action, body in
-            try await link.recordingData(action, body: body)
-        }
+    func connect(fetch: @escaping RobotRecordingFetch) {
+        disconnect()
+        self.fetch = fetch
     }
 
-    func run(archive: RecordingLibrary, fetch: @escaping RobotRecordingFetch) async {
-        let session = UUID()
-        connection = session
+    func disconnect() {
+        session = UUID()
+        operation?.cancel()
+        operation = nil
+        fetch = nil
+        loading = false
+        activeID = nil
+        items = []
+        selection = []
+        failures = [:]
+        listError = nil
         status = nil
-        failed = false
-        busy = false
-        defer {
-            if connection == session {
-                connection = nil
-                busy = false
-                if Task.isCancelled { status = nil }
-            }
-        }
-        func check() throws {
-            try Task.checkCancellation()
-            if connection != session { throw CancellationError() }
-        }
-        var retryAfter = [UUID: ContinuousClock.Instant]()
-        while connection == session && !Task.isCancelled {
-            var current: RobotRecordingItem?
-            do {
-                let items = try await cache.catalog(fetch)
-                try check()
-                var selected: RobotRecordingItem?
-                for item in items {
-                    if archive.hasRobotRecording(item.id) {
-                        try await cache.acknowledge(item.id)
-                    } else if (retryAfter[item.id] ?? .now) <= .now {
-                        selected = item
-                        break
-                    }
-                }
-                try check()
-                guard let item = selected else {
-                    busy = false
-                    if items.isEmpty && failed { failed = false; status = nil }
-                    try await Task.sleep(for: .seconds(4))
-                    continue
-                }
-                current = item
-                failed = false
-                busy = true
-                status = "PC2 已保存 · " + item.label + "正在同步"
-                var cursor = try await cache.prepare(item)
-                // Rescan periodically so a newly saved emergency can preempt a
-                // long manual transfer without losing its checkpoint.
-                let refresh = ContinuousClock.now.advanced(by: .seconds(4))
-                var nextUpdate = ContinuousClock.now
-                while cursor.file < item.fileCount {
-                    try check()
-                    cursor = try await cache.advance(item, from: cursor, fetch: fetch)
-                    try check()
-                    if ContinuousClock.now >= nextUpdate {
-                        let frames = max(0, cursor.file - 3), total = item.fileCount - 3
-                        let bytes = ByteCountFormatter.string(fromByteCount: Int64(cursor.bytes), countStyle: .file)
-                        status = "\(item.label)同步中 · \(frames)/\(total) 帧 · \(bytes)"
-                        nextUpdate = .now.advanced(by: .milliseconds(250))
-                    }
-                    // Never pipeline downloads. Give control/status requests
-                    // headroom in the shared SSH tunnel between every block.
-                    try await Task.sleep(for: .milliseconds(24))
-                    if ContinuousClock.now >= refresh { break }
-                }
-                guard cursor.file == item.fileCount else { continue }
-                let folder = try await cache.verifiedFolder(item)
-                try check()
-                status = item.label + "已下载，正在导入资料库"
-                while archive.importing {
-                    try await Task.sleep(for: .milliseconds(300))
-                    try check()
-                }
-                let imported = try await archive.ingestRobot(folder)
-                try await cache.acknowledge(item.id)
-                try check()
-                retryAfter.removeValue(forKey: item.id)
-                busy = false
-                let warning = imported.robot?.referenceLabels.isEmpty == false ? " · 触觉异常，原始包已保存" : ""
-                status = item.label + "已同步到资料库" + (item.complete ? warning : " · 部分数据缺失")
-            } catch {
-                if connection != session || Task.isCancelled { return }
-                busy = false
-                failed = true
-                if case LinkError.refused(let code) = error, code == "not_found" && current == nil {
-                    status = "机载服务暂不支持录制同步，请更新 PC2。"
-                    return
-                }
-                if let current { retryAfter[current.id] = .now.advanced(by: .seconds(30)) }
-                let label = current?.label ?? "录制列表"
-                let detail: String
-                if let error = error as? TapeError { detail = error.localizedDescription }
-                else if error is DecodingError { detail = "机载数据格式不匹配。" }
-                else { detail = "请检查连接或剩余磁盘空间。" }
-                status = label + "同步中断，将自动重试。" + detail
-                try? await Task.sleep(for: .seconds(3))
-            }
-        }
+        progress = 0
     }
-}
 
-struct RobotRecordingSyncStatus: View {
-    @ObservedObject var sync: RobotRecordingSync
-    var body: some View {
-        if let status = sync.status {
-            HStack(spacing: 8) {
-                if sync.busy {
-                    ProgressView().controlSize(.small)
-                } else {
-                    Image(systemName: sync.failed ? "exclamationmark.triangle" : "checkmark.circle")
-                        .foregroundStyle(sync.failed ? Color.orange : Color.green)
-                }
-                Text(status).font(.callout).lineLimit(2).fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
+    @discardableResult
+    func refresh(archive: RecordingLibrary) -> Task<Void, Never>? {
+        guard let fetch, !busy else { return nil }
+        let generation = session
+        loading = true
+        listError = nil
+        status = nil
+        operation = Task {
+            do {
+                let rows = try await cache.catalog(fetch)
+                guard generation == session else { return }
+                let available = Set(rows.filter(\.hasData).map(\.id)).subtracting(archive.robotRecordingIDs)
+                selection.formIntersection(available)
+                failures = failures.filter { available.contains($0.key) }
+                items = rows
+            } catch {
+                guard generation == session else { return }
+                listError = Self.message(error)
             }
-            .padding(.horizontal, 14).padding(.vertical, 7)
+            loading = false
+            operation = nil
+        }
+        return operation
+    }
+
+    @discardableResult
+    func download(archive: RecordingLibrary) -> Task<Void, Never>? {
+        guard let fetch, !busy, listError == nil else { return nil }
+        let wanted = selection.subtracting(archive.robotRecordingIDs)
+        let batch = items.filter { wanted.contains($0.id) && $0.hasData }
+        selection = Set(batch.map(\.id))
+        guard let first = batch.first else { return nil }
+        let generation = session
+        activeID = first.id
+        progress = 0
+        failures = [:]
+        status = "正在准备下载 \(batch.count) 条录制…"
+        operation = Task {
+            var saved = 0, warnings = 0
+            for (index, item) in batch.enumerated() {
+                guard generation == session, !Task.isCancelled else { break }
+                activeID = item.id
+                progress = 0
+                let position = "\(index + 1)/\(batch.count) · \(item.label)"
+                status = "\(position) · 正在准备…"
+                do {
+                    if !archive.hasRobotRecording(item.id) {
+                        let tape = try await receive(item, position: position, archive: archive, fetch: fetch)
+                        saved += 1
+                        if !item.complete || tape.robot?.referenceLabels.isEmpty == false { warnings += 1 }
+                    }
+                    guard generation == session else { return }
+                    selection.remove(item.id)
+                } catch {
+                    guard generation == session, !Task.isCancelled else { break }
+                    failures[item.id] = Self.message(error)
+                    // A full disk or lost transport affects the entire queue.
+                    if case TapeError.space = error { break }
+                    if case LinkError.denied = error { break }
+                    if error is URLError { break }
+                }
+            }
+            guard generation == session else { return }
+            activeID = nil
+            operation = nil
+            if Task.isCancelled && !selection.isEmpty {
+                status = "已暂停，保留下载进度。点击「下载所选」继续。"
+            } else if !failures.isEmpty {
+                status = "已下载 \(saved) 条，\(failures.count) 条失败。"
+                    + (selection.count > failures.count ? "其余下载已暂停。" : "")
+                    + (failures.values.first ?? "")
+            } else {
+                status = "已下载 \(saved) 条录制，可在「本机」回放。"
+                    + (warnings > 0 ? "\(warnings) 条存在数据缺失或触觉异常，请查看详情。" : "")
+            }
+        }
+        return operation
+    }
+
+    func pause() {
+        guard activeID != nil else { return }
+        operation?.cancel()
+    }
+
+    private func receive(_ item: RobotRecordingItem, position: String,
+                         archive: RecordingLibrary, fetch: RobotRecordingFetch) async throws -> Tape {
+        var cursor = try await cache.prepare(item)
+        var nextUpdate = ContinuousClock.now
+        while cursor.file < item.fileCount {
+            try Task.checkCancellation()
+            cursor = try await cache.advance(item, from: cursor, fetch: fetch)
+            try Task.checkCancellation()
+            if ContinuousClock.now >= nextUpdate {
+                let bytes = ByteCountFormatter.string(fromByteCount: Int64(cursor.bytes), countStyle: .file)
+                progress = Double(cursor.file) / Double(item.fileCount)
+                status = "\(position) · \(max(0, cursor.file - 3))/\(item.fileCount - 3) 帧 · \(bytes)"
+                nextUpdate = .now.advanced(by: .milliseconds(250))
+            }
+            // Give control and status requests headroom on the shared SSH tunnel.
+            try await Task.sleep(for: .milliseconds(24))
+        }
+        let folder = try await cache.verifiedFolder(item)
+        try Task.checkCancellation()
+        progress = 1
+        status = "\(position) · 正在保存到本机…"
+        while archive.importing {
+            try await Task.sleep(for: .milliseconds(300))
+            try Task.checkCancellation()
+        }
+        // Once the local import starts, finish that atomic write even if the
+        // operator pauses the remaining network transfers.
+        let tape = try await archive.ingestRobot(folder)
+        await cache.finish(item.id)
+        return tape
+    }
+
+    private static func message(_ error: Error) -> String {
+        switch error {
+        case LinkError.refused("not_found"): "请更新 PC2 以使用机载录制。"
+        case LinkError.refused("recording_busy"): "PC2 正忙，请稍后重试。"
+        case LinkError.refused("recording_not_found"), LinkError.refused("recording_changed"):
+            "机载录制已变更，请刷新清单。"
+        case LinkError.refused("recording_unavailable"): "无法读取机载文件。"
+        case is TapeError, is LinkError: error.localizedDescription
+        case is DecodingError: "机载数据格式不匹配。"
+        default: "请检查 PC2 连接和本机剩余空间。"
         }
     }
 }

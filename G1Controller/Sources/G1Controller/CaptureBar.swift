@@ -11,7 +11,12 @@ struct CaptureBar: View {
                     Image(systemName:"info.circle").foregroundStyle(Color.accentColor)
                     Text(notice).lineLimit(2).help(notice)
                     Spacer()
-                    if app.page != .library { Button("打开资料库") { app.page = .library }.buttonStyle(.link) }
+                    if app.page != .library || app.browsingRobotRecordings {
+                        Button("打开资料库") {
+                            app.browsingRobotRecordings = false
+                            app.page = .library
+                        }.buttonStyle(.link)
+                    }
                     Button { archive.notice=nil } label: { Image(systemName:"xmark.circle.fill") }
                         .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("关闭提示")
                 }.font(.callout).padding(.horizontal,16).padding(.vertical,7)

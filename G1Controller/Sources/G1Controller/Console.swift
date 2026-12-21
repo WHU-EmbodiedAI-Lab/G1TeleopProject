@@ -69,6 +69,7 @@ struct VlaLogLine: Identifiable {
 
 @MainActor final class Console: ObservableObject {
     @Published var page: Page? = .dashboard
+    @Published var browsingRobotRecordings = false
     @Published private(set) var snapshot: Snapshot?
     @Published private(set) var events = [Event]()
     @Published private(set) var live = false
@@ -178,7 +179,7 @@ struct VlaLogLine: Identifiable {
             guard generation == g, revision == stopRevision, snapshot?.runtimeId == runtime else { return }
             guard result.recorder?.recording == start else { throw LinkError.invalid }
             accept(result, started: started)
-            record(start ? "PC2 已开始同步录制。" : "PC2 已停止录制，保存完成后将同步到资料库。")
+            record(start ? "PC2 已开始机载录制。" : "PC2 已停止录制，保存后可在「录制资料库 → 机器人」选择下载。")
         } catch {
             guard generation == g else { return }
             let notice = "机载录制请求未确认，请核对当前状态。"

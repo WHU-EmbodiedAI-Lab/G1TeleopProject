@@ -233,7 +233,7 @@ private struct OnboardRecordPanel: View {
                     }
                     .buttonStyle(.borderedProminent).tint(recording ? Color.red : Color.accentColor)
                     .disabled(!canToggle)
-                    .help("与 Vision Pro 共用机载录制，保存到录制资料库")
+                    .help("与 Vision Pro 共用机载录制，保存到 PC2")
                 }
                 Text("29 轴关节 · 双手电机与触觉 · 三路原始视频")
                     .font(.callout).foregroundStyle(.secondary)
@@ -263,6 +263,12 @@ private struct OnboardRecordPanel: View {
                     Text(app.online ? "当前服务未提供机载录制。" : "连接后可查看急停缓存。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+                Button("查看机载录制", systemImage: "arrow.down.to.line.circle") {
+                    app.browsingRobotRecordings = true
+                    app.page = .library
+                }
+                .buttonStyle(.link)
+                .help("查看机器人上的录制，选择需要下载到本机的记录")
                 if let notice = app.recorderNotice { Text(notice).font(.callout).foregroundStyle(.orange) }
             }
         }

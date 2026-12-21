@@ -11,13 +11,14 @@ final class RobotRecordingSyncTests: XCTestCase {
 
     private func fixture(_ kind: String = "emergency") -> RobotRecordingItem {
         RobotRecordingItem(id: UUID(), kind: kind, created: kind == "manual" ? 1798000100 : 1798000000,
+                           source: kind == "manual" ? "vision" : "mac_estop", duration: 1,
                            frames: ["front": 1, "left": 1, "right": 1], samples: 1, complete: true)
     }
 
     private static func ready(_ item: RobotRecordingItem) -> [String: Any] {
         ["id": item.id.uuidString.lowercased(), "created": item.created, "kind": item.kind,
-         "source": "mac", "frames": item.frames, "samples": item.samples,
-         "complete": item.complete, "missing": [String](), "duration": 1, "dropped": 0]
+         "source": item.source, "frames": item.frames, "samples": item.samples,
+         "complete": item.complete, "missing": [String](), "duration": item.duration, "dropped": 0]
     }
 
     private static func page(_ rows: [RobotRecordingItem], more: Bool = false) throws -> Data {
@@ -36,7 +37,7 @@ final class RobotRecordingSyncTests: XCTestCase {
             "next_file": next, "next_offset": offset, "done": done])
     }
 
-    func testResumeTruncatesUncheckpointedBytesAndRecordsReceipt() async throws {
+    func testResumeTruncatesUncheckpointedBytesAndKeepsFinishedItemVisible() async throws {
         let root = try workspace(), item = fixture()
         let cache = RobotRecordingCache(root: root)
         let start = try await cache.prepare(item)
@@ -57,11 +58,15 @@ final class RobotRecordingSyncTests: XCTestCase {
         }
         XCTAssertEqual(cursor.file, 1)
         XCTAssertEqual(try Data(contentsOf: file), Data([1, 2, 3, 4]))
-        try await again.acknowledge(item.id)
+        await again.finish(item.id)
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        // A receipt from an older app must not hide an item removed locally.
+        let received = root.appending(path: "received")
+        try TapeStore.directory(received)
+        try Data().write(to: received.appending(path: item.id.uuidString))
         let reconnected = RobotRecordingCache(root: root)
         let rows = try await reconnected.catalog { _, _ in try Self.page([item]) }
-        XCTAssertTrue(rows.isEmpty)
+        XCTAssertEqual(rows.map(\.id), [item.id])
     }
 
     func testRejectsTamperingWithoutAdvancingCheckpoint() async throws {
@@ -100,23 +105,22 @@ final class RobotRecordingSyncTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: original), Data([42]))
     }
 
-    func testPaginationAndEmergencyPriority() async throws {
+    func testPaginationDeduplicatesAndSortsByDate() async throws {
         let cache = RobotRecordingCache(root: try workspace())
         let manual = fixture("manual"), stop = fixture()
         let rows = try await cache.catalog { action, body in
             XCTAssertEqual(action, "list")
             let request = try JSONDecoder().decode([String: Int].self, from: body)
-            if request["page"] == 0 { return try Self.page([manual], more: true) }
+            if request["page"] == 0 { return try Self.page([stop], more: true) }
             XCTAssertEqual(request["page"], 1)
             return try Self.page([manual, stop])
         }
-        XCTAssertEqual(rows.map(\.id), [stop.id, manual.id])
+        XCTAssertEqual(rows.map(\.id), [manual.id, stop.id])
+        XCTAssertEqual(rows.first?.source, manual.source)
+        XCTAssertEqual(rows.first?.duration, manual.duration)
     }
 
-    @MainActor func testAutomaticSyncPopulatesEmergencyRecordingAndAllCameras() async throws {
-        let root = try workspace(), item = fixture()
-        let archive = RecordingLibrary(root: root.appending(path: "library"))
-        let sync = RobotRecordingSync(root: root.appending(path: "sync"))
+    @MainActor private static func fullBlock(_ item: RobotRecordingItem) throws -> Data {
         let sample = try JSONEncoder().encode(TapePoint(t: 0, joints: Snapshot.neutral))
         var parts = [
             Self.part(0, "ready.json", try JSONSerialization.data(withJSONObject: Self.ready(item))),
@@ -130,24 +134,117 @@ final class RobotRecordingSyncTests: XCTestCase {
             parts.append(Self.part(i + 3, path, try CameraTestCard.jpeg(camera, tick: 0)))
         }
         parts.insert(Self.part(2, "images.jsonl", images), at: 2)
-        let listing = try Self.page([item])
-        let block = try Self.block(item.id, parts, next: 6, done: true)
-        let task = Task {
-            await sync.run(archive: archive) { action, _ in action == "list" ? listing : block }
+        return try Self.block(item.id, parts, next: 6, done: true)
+    }
+
+    @MainActor private final class Remote {
+        var listing: Data
+        var blocks = [UUID: Data]()
+        var lists = 0
+        var reads = [UUID]()
+
+        init(_ items: [RobotRecordingItem]) throws {
+            listing = try RobotRecordingSyncTests.page(items)
         }
-        for _ in 0..<100 {
-            if sync.failed || (!sync.busy && archive.hasRobotRecording(item.id)) { break }
-            try await Task.sleep(for: .milliseconds(30))
+
+        func fetch(_ action: String, _ body: Data) throws -> Data {
+            if action == "list" { lists += 1; return listing }
+            XCTAssertEqual(action, "read")
+            struct Request: Decodable { let id: UUID }
+            let id = try JSONDecoder().decode(Request.self, from: body).id
+            reads.append(id)
+            guard let block = blocks[id] else { throw LinkError.refused("recording_not_found") }
+            return block
         }
-        let status = sync.status
-        task.cancel()
-        await task.value
-        XCTAssertTrue(status?.contains("急停保存") == true, status ?? "No status")
-        XCTAssertEqual(archive.tapes.count, 1)
-        let tape = try XCTUnwrap(archive.tapes.first)
+    }
+
+    @MainActor func testOnlySelectedRowsDownloadAndExistingTapesStayListed() async throws {
+        let root = try workspace(), stop = fixture(), manual = fixture("manual")
+        let other = fixture("manual"), unselected = fixture()
+        let archive = RecordingLibrary(root: root.appending(path: "library"))
+        let sync = RobotRecordingSync(root: root.appending(path: "sync"))
+        let remote = try Remote([stop, manual, other, unselected])
+        for item in [manual, stop, other] { remote.blocks[item.id] = try Self.fullBlock(item) }
+        sync.connect { try await remote.fetch($0, $1) }
+        XCTAssertEqual(remote.lists, 0)
+        await sync.refresh(archive: archive)?.value
+        XCTAssertEqual(remote.lists, 1)
+        XCTAssertEqual(sync.items.count, 4)
+        XCTAssertTrue(sync.selection.isEmpty)
+        await sync.download(archive: archive)?.value
+        XCTAssertTrue(remote.reads.isEmpty)
+
+        sync.selection = [manual.id]
+        await sync.download(archive: archive)?.value
+        XCTAssertEqual(remote.reads, [manual.id])
+        XCTAssertEqual(archive.tapes.map(\.id), [manual.id])
+        await sync.refresh(archive: archive)?.value
+        XCTAssertTrue(sync.items.contains { $0.id == manual.id })
+
+        sync.selection = [manual.id, stop.id, other.id]
+        await sync.download(archive: archive)?.value
+        XCTAssertEqual(remote.reads.count, 3)
+        XCTAssertEqual(Set(remote.reads), [manual.id, stop.id, other.id])
+        XCTAssertEqual(archive.tapes.count, 3)
+        let tape = try XCTUnwrap(archive.tapes.first { $0.id == stop.id })
         XCTAssertEqual(tape.robot?.kind, .emergency)
-        XCTAssertEqual(tape.cameraCounts, item.frames)
+        XCTAssertEqual(tape.cameraCounts, stop.frames)
         XCTAssertEqual(tape.jointCount, 1)
         XCTAssertFalse(sync.busy)
+    }
+
+    @MainActor func testFailureAndReconnectRequireAnotherExplicitDownload() async throws {
+        let root = try workspace(), item = fixture()
+        let archive = RecordingLibrary(root: root.appending(path: "library"))
+        let sync = RobotRecordingSync(root: root.appending(path: "sync"))
+        let remote = try Remote([item])
+        let fetch: RobotRecordingFetch = { try await remote.fetch($0, $1) }
+        sync.connect(fetch: fetch)
+        await sync.refresh(archive: archive)?.value
+        sync.selection = [item.id]
+        await sync.download(archive: archive)?.value
+        XCTAssertTrue(sync.failed)
+        XCTAssertFalse(sync.busy)
+        XCTAssertEqual(remote.reads, [item.id])
+        XCTAssertTrue(archive.tapes.isEmpty)
+
+        remote.blocks[item.id] = try Self.fullBlock(item)
+        sync.selection = [item.id]
+        await sync.refresh(archive: archive)?.value
+        XCTAssertEqual(remote.reads, [item.id])
+        sync.disconnect()
+        XCTAssertTrue(sync.items.isEmpty)
+        XCTAssertTrue(sync.selection.isEmpty)
+        sync.connect(fetch: fetch)
+        await sync.refresh(archive: archive)?.value
+        XCTAssertTrue(sync.selection.isEmpty)
+        XCTAssertEqual(remote.reads, [item.id])
+        sync.selection = [item.id]
+        await sync.download(archive: archive)?.value
+        XCTAssertEqual(remote.reads, [item.id, item.id])
+        XCTAssertTrue(archive.hasRobotRecording(item.id))
+        XCTAssertFalse(sync.failed)
+    }
+
+    @MainActor func testPauseStopsQueueAndRefreshOnlyKeepsAvailableSelections() async throws {
+        let root = try workspace(), first = fixture("manual"), second = fixture()
+        let archive = RecordingLibrary(root: root.appending(path: "library"))
+        let sync = RobotRecordingSync(root: root.appending(path: "sync"))
+        let remote = try Remote([first, second])
+        sync.connect { try await remote.fetch($0, $1) }
+        await sync.refresh(archive: archive)?.value
+        sync.selection = [first.id, second.id]
+        // Pause on the main actor before the first queued request can run.
+        let batch = try XCTUnwrap(sync.download(archive: archive))
+        XCTAssertNil(sync.download(archive: archive))
+        sync.pause()
+        await batch.value
+        XCTAssertFalse(sync.busy)
+        XCTAssertEqual(sync.selection, [first.id, second.id])
+
+        remote.listing = try Self.page([second, fixture()])
+        await sync.refresh(archive: archive)?.value
+        XCTAssertEqual(sync.selection, [second.id])
+        XCTAssertTrue(remote.reads.isEmpty)
     }
 }

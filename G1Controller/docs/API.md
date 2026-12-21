@@ -177,7 +177,9 @@ Mac 鉴权的状态响应附带 `vision_battery`（0–100）、`vision_power_st
 
 API 角色向 `/v1/api/move` 提交本次 `epoch`、新鲜的 `sample` 和 `preset`。选 `model` 为双臂对称前伸并复位双手，选 `sides` 为垂臂。预设与显式 `q` 互斥。`model_reset_pending` 为真时禁止提交模型动作，须重新完成复位。
 
-Mac 角色通过 `POST /v1/mac/record/start` 和 `stop` 提交当前 `runtime_id`。机载状态的 `recorder` 给出录制、写盘、缓存时长、采样及三路帧数。`POST /v1/mac/record/list` 接收从 0 起的 `page`，`read` 接收 `id`、`file` 与 `offset`。资料同步独立于急停连接，按文件游标续传。
+Mac 角色通过 `POST /v1/mac/record/start` 和 `stop` 提交当前 `runtime_id`。机载状态的 `recorder` 给出录制、写盘、缓存时长、采样及三路帧数。
+
+`POST /v1/mac/record/list` 接收从 0 起的 `page`，仅返回已保存录制的清单。用户点「下载所选」后，Mac 才对所选记录调用 `POST /v1/mac/record/read`，提交 `id`、`file` 与 `offset`。下载独立于急停连接。中断后再次选择同一记录并发起下载，可按文件游标续传。
 
 ## 本机采集栏与手部反馈
 
