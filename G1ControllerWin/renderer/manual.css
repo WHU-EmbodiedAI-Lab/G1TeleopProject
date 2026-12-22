@@ -1,0 +1,153 @@
+.man-page,
+.man-move {
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+}
+.man-page [hidden],
+.man-move [hidden] { display: none !important; }
+.man-page .segmented { display: flex; flex-wrap: wrap; }
+.man-page .segmented > button { flex: 1; padding-inline: 9px; white-space: nowrap; }
+.man-group { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.man-split { height: 1px; background: var(--line); margin-block: 2px; }
+.man-confirm {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--warn) 9%, var(--card));
+}
+.man-confirm input { margin: .2em 0 0; flex: none; }
+.man-alert {
+  padding: 9px 12px;
+  border-left: 3px solid;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--warn) 8%, var(--card));
+}
+.man-columns {
+  display: grid;
+  grid-template-columns: minmax(495px,1.8fr) minmax(268px,1fr);
+  gap: 14px;
+  align-items: start;
+}
+.man-columns > *,
+.man-drives > * { min-width: 0; }
+.man-empty { min-height: 213px; display: grid; place-items: center; }
+.man-axis,
+.man-labels,
+.man-choose {
+  display: grid;
+  gap: 6px;
+  align-items: center;
+}
+.man-axis {
+  grid-template-columns: minmax(0,1fr) repeat(2,32px);
+  min-height: 40px;
+  padding: 4px 6px;
+  border-radius: 8px;
+}
+.man-axis:hover { background: var(--soft); }
+.man-axis.selected { background: color-mix(in srgb, var(--accent) 13%, var(--card)); }
+.man-axis.selected .man-choose span:nth-child(2) { color: var(--accent); font-weight: 650; }
+.man-labels {
+  grid-template-columns: minmax(0,1fr) 64px 64px 70px;
+  text-align: right;
+  padding: 4px 6px 8px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 4px;
+}
+.man-labels > :first-child { text-align: left; }
+.man-labels > :last-child { text-align: center; }
+.man-axis button.man-choose {
+  background: transparent;
+  box-shadow: none;
+  border: 0;
+  display: grid;
+  grid-template-columns: 22px minmax(0,1fr) 64px 64px;
+  padding: 5px 0;
+  color: var(--ink);
+  text-align: left;
+  white-space: normal;
+}
+.man-choose span:nth-last-child(-n + 2) { text-align: right; white-space: nowrap; }
+.man-nudge { padding: 0; font-size: 17px; height: 30px; }
+.man-degree { color: var(--accent); font-weight: 650; font-size: 22px; }
+.man-api { overflow-wrap: anywhere; user-select: text; line-height: 1.6; }
+.man-page [data-el="key"],
+.man-page [data-el="message"] { user-select: text; overflow-wrap: anywhere; }
+.man-speeds,
+.man-drives {
+  display: grid;
+  grid-template-columns: repeat(2,minmax(0,1fr));
+  gap: 28px;
+}
+.man-speeds {
+  padding: 12px 0;
+  border-block: 1px solid var(--line);
+}
+.man-speeds label {
+  display: grid;
+  grid-template-columns: auto minmax(74px,1fr) 74px;
+  align-items: center;
+  gap: 10px;
+}
+.man-speeds output { text-align: right; white-space: nowrap; }
+.man-page input[type=range] {
+  min-width: 0;
+  width: 100%;
+  padding: 0;
+  cursor: pointer;
+  accent-color: var(--accent);
+  touch-action: none;
+}
+.man-page input[type=range]:disabled { cursor: default; }
+.man-pad {
+  display: grid;
+  grid-template-columns: repeat(3,minmax(0,1fr));
+  gap: 7px;
+}
+.man-pad label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.man-pad input { width: 100%; min-width: 0; }
+.man-pad button {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 6px;
+  padding-inline: 5px;
+  min-height: 38px;
+  touch-action: none;
+  user-select: none;
+}
+.man-pad kbd {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, currentColor 9%, transparent);
+  font: 650 11px/1.4 Consolas, monospace;
+}
+.man-pad button[aria-pressed=true] {
+  color: white;
+  border-color: var(--accent);
+  background: var(--accent);
+}
+.man-compact .man-pad { gap: 5px; }
+.man-compact .man-pad button { font-size: 12px; padding: 4px; gap: 4px; }
+.man-page, .man-compact { container-type: inline-size; }
+@container (max-width: 810px) {
+  .man-columns,
+  .man-speeds,
+  .man-drives { grid-template-columns: minmax(0,1fr); gap: 14px; }
+}
+@container (max-width: 475px) {
+  .man-axis button.man-choose { grid-template-columns: 19px minmax(0,1fr) 53px 53px; font-size: 12px; }
+  .man-labels { grid-template-columns: minmax(0,1fr) 53px 53px 70px; }
+}
+@container (max-width: 270px) {
+  .man-compact .man-pad button { flex-direction: column; }
+}

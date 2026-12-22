@@ -1,0 +1,93 @@
+.traffic-panel {
+  --traffic-up: var(--accent);
+  --traffic-down: #08796e;
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+}
+@media (prefers-color-scheme: dark) {
+  .traffic-panel { --traffic-down: #59d3c4; }
+}
+.traffic-scroll { overflow-x: auto; }
+.traffic-grid {
+  display: grid;
+  grid-template-columns: minmax(164px, 1.8fr) repeat(5, minmax(94px, 1fr));
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  min-width: 691px;
+  padding: 10px;
+  text-align: right;
+  white-space: nowrap;
+}
+.traffic-grid > :first-child { text-align: left; }
+.traffic-grid > :last-child { font-weight: 600; }
+.traffic-labels { padding-block: 4px 9px; }
+.traffic-peer {
+  color: var(--ink);
+  background: transparent;
+  box-shadow: none;
+  border: none;
+  border-radius: 9px;
+  min-height: 42px;
+  margin-block: 2px;
+  font-size: inherit;
+  font-weight: normal;
+}
+.traffic-peer:hover { background: var(--soft); }
+.traffic-peer[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 13%, transparent); }
+.traffic-peer > :first-child {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-weight: 600;
+}
+.traffic-peer svg {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.traffic-channel { border-top: 1px solid var(--line); }
+.traffic-grid > :is(:nth-child(2), :nth-child(3)) { color: var(--muted); }
+.traffic-up, .traffic-grid.traffic-fresh > :nth-child(2) { color: var(--traffic-up); }
+.traffic-down, .traffic-grid.traffic-fresh > :nth-child(3) { color: var(--traffic-down); }
+.traffic-title { font-size: 1.15em; }
+.traffic-chart {
+  position: relative;
+  height: clamp(155px, 21vh, 255px);
+  margin: 9px 0;
+}
+.traffic-empty:not([hidden]) {
+  height: 100%;
+  display: grid;
+  place-items: center;
+}
+.traffic-plot {
+  position: absolute;
+  inset: 15px 26px 35px 84px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.traffic-plot svg {
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+.traffic-plot path, .traffic-plot polyline {
+  fill: none;
+  stroke: var(--line);
+  vector-effect: non-scaling-stroke;
+}
+.traffic-plot polyline {
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linejoin: round;
+}
+.traffic-x, .traffic-y {
+  position: absolute;
+  white-space: nowrap;
+}
+.traffic-x { top: calc(100% + 7px); transform: translateX(-50%); }
+.traffic-y { right: calc(100% + 9px); transform: translateY(-50%); }
+.traffic-notes { padding-inline: 3px; line-height: 1.8; }

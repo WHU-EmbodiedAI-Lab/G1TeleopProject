@@ -1,0 +1,111 @@
+.card.g1-pose {
+  display: flex;
+  flex-direction: column;
+  height: var(--robot-height, clamp(420px, 56vh, 660px));
+  min-height: 300px;
+  min-width: 0;
+  overflow: hidden;
+  padding: 16px 18px 13px;
+  background: linear-gradient(142deg,
+    color-mix(in srgb, var(--card), #438edb 7%),
+    color-mix(in srgb, var(--card), #4780c5 18%));
+  user-select: none;
+}
+.g1-pose > header strong { font-size: 20px; letter-spacing: -0.02em }
+.g1-pose-status { margin-top: 2px }
+.g1-pose .g1-pose-reset {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: 50%;
+}
+.g1-pose-view { position: relative; min-height: 0; flex: 1 }
+.g1-pose-view canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  cursor: grab;
+  touch-action: none;
+  outline-offset: -2px;
+  border-radius: 8px;
+}
+.g1-pose-view canvas:active { cursor: grabbing }
+.g1-pose-message {
+  position: absolute;
+  inset: 50% 0 auto;
+  transform: translateY(-50%);
+  text-align: center;
+  pointer-events: none;
+}
+.g1-pose > .small { text-align: center; margin: 2px 0 8px }
+.g1-pose-focus { align-self: center; margin-bottom: 13px }
+.g1-pose .g1-pose-focus > button { min-width: 76px }
+.g1-rpy {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border-top: 1px solid var(--line);
+  padding-top: 11px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.g1-rpy > div + div { border-left: 1px solid var(--line) }
+.g1-rpy span { color: var(--muted); font-size: 12px }
+.g1-rpy strong { font-weight: 600; display: block; font-size: 17px; line-height: 1.4 }
+
+.g1-joints { container-type: inline-size }
+.g1-joints .segmented button { min-width: 60px }
+.g1-joints-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.g1-joints-section[data-group="腰部"] { grid-column: 1 / -1 }
+.g1-joints-section[hidden], .g1-pose-message[hidden] { display: none }
+.g1-joints-section > strong { display: block; margin-bottom: 8px; font-size: 16px }
+.g1-joint-row {
+  --joint-color: var(--accent);
+  display: grid;
+  grid-template-columns: 2.4ch 4.5em 7ch minmax(34px, 1fr) 7ch 8ch;
+  align-items: center;
+  gap: 9px;
+  font-size: 13px;
+  min-height: 37px;
+  white-space: nowrap;
+}
+.g1-joint-row + .g1-joint-row { border-top: 1px solid var(--line) }
+.g1-joint-row > :nth-child(3), .g1-joint-row > b { text-align: right }
+.g1-joint-row > b { font-size: 14px; font-weight: 600 }
+.g1-joint-track {
+  position: relative;
+  height: 6px;
+  background: color-mix(in srgb, var(--muted) 20%, transparent);
+  border-radius: 5px;
+}
+.g1-joint-track::after {
+  content: "";
+  position: absolute;
+  top: -2px;
+  left: var(--zero, 50%);
+  width: 1px;
+  height: 10px;
+  background: var(--muted);
+  opacity: 0.6;
+}
+.g1-joint-track i { display: block; height: 100%; width: 0; background: var(--joint-color); border-radius: inherit }
+.g1-joint-track.g1-missing { opacity: 0.45 }
+.g1-joint-track.g1-missing i { display: none }
+.g1-outside { --joint-color: var(--warn) }
+.g1-outside > b { color: var(--warn) }
+.g1-no-limits .g1-joint-track { visibility: hidden }
+
+@container (max-width: 900px) {
+  .g1-joints-list { grid-template-columns: minmax(0, 1fr) }
+}
+@container (max-width: 440px) {
+  .g1-joint-row { grid-template-columns: 2ch 4em 7ch minmax(12px, 1fr) 7ch 7ch; gap: 4px; font-size: 12px }
+  .g1-joint-row > b { font-size: 12px }
+}

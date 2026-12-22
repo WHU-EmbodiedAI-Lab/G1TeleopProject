@@ -1,0 +1,126 @@
+.pb-root {
+  container: playback / inline-size;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+.pb-root [hidden] { display: none !important; }
+.pb-root .pb-block { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.pb-root .pb-player { gap: 7px; padding: 12px 14px; }
+@media (min-height: 760px) {
+  .pb-root .pb-player { position: sticky; top: 0; z-index: 2; }
+}
+.pb-grid {
+  display: grid;
+  gap: 6px;
+  grid-template-columns: repeat(var(--pb-count), minmax(0, 1fr));
+  height: clamp(114px, calc(55cqw / var(--pb-count) + 24px), min(27dvh, 300px));
+}
+.pb-grid.pb-focus {
+  grid-template-columns: 2fr 1fr;
+  grid-template-rows: 1fr 1fr;
+  height: clamp(200px, calc(36cqw + 26px), min(32dvh, 365px));
+}
+.pb-grid.pb-focus .pb-large { grid-row: 1 / 3; grid-column: 1; }
+.pb-grid.pb-focus:has(> :nth-child(2):last-child) { grid-template-rows: 1fr; }
+.pb-grid.pb-focus:has(> :nth-child(2):last-child) .pb-large { grid-row: 1; }
+.pb-grid .pb-tile {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) 24px;
+  grid-template-columns: minmax(0, 1fr);
+  padding: 0;
+  min-width: 0;
+  min-height: 0;
+  gap: 0;
+  border: 0;
+  border-radius: 10px;
+  color: white;
+  background: #0d141e;
+  overflow: hidden;
+}
+.pb-grid button.pb-tile:hover { outline: 2px solid var(--accent); }
+.pb-view { position: relative; display: grid; place-items: center; width: 100%; height: 100%; }
+.pb-view canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.pb-rate {
+  position: absolute;
+  top: 5px;
+  left: 5px;
+  background: #000a;
+  font-size: 10px;
+  padding: 2px 5px;
+  border-radius: 4px;
+}
+.pb-caption {
+  font-size: 12px;
+  background: #ffffff12;
+  display: flex;
+  gap: 4px;
+  align-items: center;
+  justify-content: space-between;
+  padding-inline: 8px;
+  white-space: nowrap;
+}
+.pb-caption .mono, .pb-missing { font-size: 11px; color: #ffffffbf; }
+.pb-caption .mono { overflow: hidden; text-overflow: ellipsis; }
+.pb-missing { font-weight: 400; white-space: normal; padding: 7px; }
+.pb-root input.pb-track {
+  display: block;
+  border: none;
+  box-shadow: none;
+  width: 100%;
+  height: 24px;
+  margin: 0;
+  padding: 0;
+  cursor: pointer;
+  accent-color: var(--accent);
+  background: repeating-linear-gradient(to right, var(--line) 0 1px, transparent 1px 13px)
+              left 8px bottom / calc(100% - 16px) 4px no-repeat;
+}
+.pb-player .pb-controls { gap: 6px; }
+.pb-controls button { min-width: 34px; font-family: "Segoe UI Symbol", sans-serif; font-size: 15px; padding: 5px; }
+.pb-controls button.primary { width: 36px; height: 36px; border-radius: 50%; }
+.pb-controls .mono { text-align: center; font-size: 13px; white-space: nowrap; }
+.pb-controls .mono span:first-child { color: var(--accent); }
+.pb-controls select { width: 80px; padding-block: 4px; }
+.pb-motors, .pb-pairs, .pb-waist, .pb-table {
+  display: grid;
+  align-items: center;
+  font-size: 13px;
+  gap: 7px;
+  user-select: text;
+}
+.pb-motors {
+  grid-template-columns: 38px repeat(6, minmax(0, 1fr));
+  text-align: center;
+  overflow-x: auto;
+}
+.pb-motors > .muted { font-size: 12px; }
+.pb-pairs { grid-template-columns: 1fr 1fr; gap: 24px; align-items: start; }
+.pb-table { grid-template-columns: auto 1fr 1fr; text-align: end; }
+.pb-table > :nth-child(3n + 1) { text-align: start; }
+.pb-waist { grid-template-columns: repeat(3, auto 1fr); gap: 10px; border-top: 1px solid var(--line); padding-top: 9px; }
+.pb-angle { display: flex; align-items: center; gap: 5px; justify-content: end; white-space: nowrap; }
+.pb-angle > :last-child { min-width: 54px; text-align: end; }
+.pb-rail {
+  max-width: 36px;
+  height: 3px;
+  flex: 1;
+  position: relative;
+  background: color-mix(in srgb, currentColor 15%, transparent);
+  color: var(--accent);
+  border-radius: 2px;
+}
+.pb-angle.warn .pb-rail { color: var(--warn); }
+.pb-rail > span { position: absolute; top: -3px; margin-left: -1px; height: 9px; width: 3px; background: currentColor; border-radius: 2px; }
+.pb-extras summary { cursor: pointer; font-weight: 600; }
+.pb-extras > div { margin-top: 7px; user-select: text; }
+.pb-root .pb-summary { display: grid; gap: 4px; line-height: 1.55; user-select: text; }
+@container playback (width < 540px) {
+  .pb-root .pb-block { padding: 12px; }
+  .pb-caption { font-size: 11px; padding-inline: 4px; }
+  .pb-caption .mono { font-size: 10px; }
+  .pb-caption > :last-child { display: none; }
+  .pb-pairs { grid-template-columns: 1fr; gap: 14px; }
+  .pb-waist { grid-template-columns: auto 1fr; }
+  .pb-motors { grid-template-columns: 30px repeat(6, minmax(44px, 1fr)); gap: 4px; }
+  .pb-controls .mono { font-size: 12px; }
+}

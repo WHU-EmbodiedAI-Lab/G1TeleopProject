@@ -2,11 +2,11 @@
 
 **WHU Embodied AI Lab · Unitree G1 双臂遥操与示教采集**
 
-操作员用 Apple Vision Pro 驱动 G1 双臂和 BrainCo 灵巧手。机器人上的 PC2 负责运动控制、三路相机采集和数据保存。Mac 可以查看实时反馈、回放示教数据，也可以运行 GR00T N1.7 模型。使用头显独立遥操时，无需打开 Mac。
+操作员用 Apple Vision Pro 驱动 G1 双臂和 BrainCo 灵巧手。机器人上的 PC2 负责运动控制、三路相机采集和数据保存。Mac 和 Windows 控制台可以查看实时反馈、回放示教数据，也可以运行 GR00T N1.7 模型。使用头显独立遥操时，无需打开电脑控制台。
 
 ## 硬件配置
 
-**完整示教采集**使用一台 G1、机载 PC2、一对灵巧手、三台 USB 相机和一台 Vision Pro。**模型抓放**可在 PC2 或 Mac 上推理，当前模型只读取头部广角图像和双臂、双手状态，无需佩戴头显。
+**完整示教采集**使用一台 G1、机载 PC2、一对灵巧手、三台 USB 相机和一台 Vision Pro。**模型抓放**可在 PC2、Mac 或 Windows 上推理。单图模型读取头部广角，三图模型还读取左右腕相机。模型同时使用双臂与双手状态，无需佩戴头显。
 
 ### 机器人与遥操设备
 
@@ -38,7 +38,8 @@ PC2 需同时接入三路相机和两路手部串口。若使用 USB 集线器�
 | 用途 | 设备与配置 |
 | --- | --- |
 | 构建应用、监测与回放 | 1 台 Mac。控制台要求 macOS 14 或更高版本，构建头显应用还需带 visionOS SDK 的 Xcode。已部署的头显可独立遥操 |
-| 本机 VLA | 使用支持 Metal 的 Apple Silicon Mac 和 LibTorch MPS。本项目实测配置为 Apple M5、24 GB 统一内存。左右手模型文件各约 9.4 GiB，权重需另行部署 |
+| Windows 控制台 | 1 台 Windows x64 电脑，建议使用支持 WebGL 2 的显卡驱动。使用 [G1ControllerWin](G1ControllerWin/) 时可选 PC2 推理或 Windows 本机 CUDA / CPU 推理 |
+| Mac 本机 VLA | 使用支持 Metal 的 Apple Silicon Mac 和 LibTorch MPS。本项目实测配置为 Apple M5、24 GB 统一内存。左右手模型文件各约 9.4 GiB，权重需另行部署 |
 | 机载 VLA | 复用 PC2 的 Jetson GPU，实测环境为 CUDA 11.4 和 LibTorch。[启动程序](robot_cpp/tools/native_n17/jetson_run.py)要求启动时至少有 **8 GiB 可用内存**。两种推理位置任选其一 |
 | 深度与点云采集（可选） | 1 台 Intel RealSense D435 或 D435i，供[独立采集进程](robot_cpp/docs/VISION.md#realsense-发布进程)采集彩色和深度数据。它独立于上述三路 USB 相机 |
 | 激光雷达采集（可选） | 1 台能发布兼容点云的激光雷达。[兼容采集配置](robot_cpp/legacy/sensors.example.json)示例使用 Livox MID-360 的 DDS 话题，按实际设备核对发布源。常规遥操和 N1.7 推理均无需雷达 |
@@ -51,7 +52,7 @@ PC2 需同时接入三路相机和两路手部串口。若使用 USB 集线器�
 | --- | --- |
 | 用双手遥操机器人 | [Vision Pro 客户端](G1TeleopAVP/README.md) |
 | 手动调节关节、切换模式或控制移动 | [G1Controller 手动面板与 Mac、PC2 API](G1Controller/docs/ManualControl.md) |
-| 查看关节、触觉和相机画面 | [Mac 控制台](G1Controller/README.md) · [相机标定](G1Controller/docs/Cameras.md) |
+| 查看关节、触觉和相机画面 | [Windows 控制台](G1ControllerWin/) · [Mac 控制台](G1Controller/README.md) · [相机标定](G1Controller/docs/Cameras.md) |
 | 配置机器人、排查动作未执行的原因 | [PC2 机载服务](robot_cpp/README.md) · [运动控制](robot_cpp/docs/MOTION.md) |
 | 录制示教、查看急停片段或导出数据 | [录制资料库](G1Controller/docs/Library.md) · [机载数据格式](robot_cpp/docs/EPISODES.md) |
 | 运行抓放模型 | [模型部署与操作](G1Controller/docs/N1.7-DUAL-VLA.md) · [原生推理程序](robot_cpp/tools/native_n17/README.md) |
@@ -88,6 +89,12 @@ cd G1Controller
 ./scripts/build.sh
 open ./G1Controller.app
 ```
+
+## Windows · G1ControllerWin
+
+[G1ControllerWin](G1ControllerWin/README.md) 提供手动控制、三维姿态、三相机预览与标定、机载和本机 VLA、录制下载与回放，以及本机手动控制 API。参见 [Windows x64 便携包构建与安装](G1ControllerWin/README.md#从源码构建)。
+
+![G1ControllerWin 在开发环境中的未连接概览](G1ControllerWin/docs/Overview.png)
 
 ## PC2 · C++ 机载控制
 

@@ -1,0 +1,74 @@
+.camera-tile {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  overflow: hidden;
+  font-variant-numeric: tabular-nums;
+}
+.camera-tile .camera-tile-header {
+  gap: 8px;
+  padding: 10px 14px;
+}
+.camera-rate { white-space: nowrap; }
+.camera-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+.camera-dot[data-state="opening"] { background: var(--warn); }
+.camera-dot[data-state="failed"] { background: var(--bad); }
+.camera-dot[data-state="live"] { background: var(--good); }
+.camera-image {
+  background: #0d141d;
+  aspect-ratio: 848 / 480;
+  position: relative;
+  max-height: 68vh;
+}
+.camera-image canvas, .camera-empty {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.camera-image canvas { object-fit: contain; }
+.camera-empty:not([hidden]) {
+  color: #d7dce4;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  text-align: center;
+  padding: 12px;
+  overflow-wrap: anywhere;
+}
+.camera-empty button { color: #fff; border-color: #647286; background: #29394c; }
+.camera-empty button:hover { background: #394f68; }
+.camera-config { container-type: inline-size; }
+.camera-grid {
+  display: grid;
+  align-items: start;
+  grid-template-columns: minmax(0, 1fr) clamp(315px, 36%, 380px);
+  gap: 16px;
+}
+.camera-grid > *, .camera-page input { min-width: 0; }
+.camera-profile {
+  user-select: text;
+  font-variant-numeric: tabular-nums;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--line);
+}
+.camera-config .small, .camera-page .small { overflow-wrap: anywhere; line-height: 1.55; }
+.camera-metric {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 5px;
+}
+.camera-metric span:last-child { margin-left: auto; overflow-wrap: anywhere; }
+.camera-profile summary { color: var(--accent); cursor: pointer; }
+.camera-profile details .camera-metric { margin: 8px 0 0 12px; }
+.camera-grid .segmented { flex: 1; }
+.camera-grid .segmented button { flex: 1; }
+.camera-tile [hidden], .camera-config [hidden], .camera-page [hidden] { display: none; }
+@container (max-width: 785px) {
+  .camera-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
+.segmented.camera-tabs button { flex: 1 0 auto; white-space: nowrap; }

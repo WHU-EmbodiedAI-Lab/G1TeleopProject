@@ -1,0 +1,24 @@
+{
+  "name": "g1controllerwin",
+  "productName": "G1ControllerWin",
+  "description": "Windows control and recording console for G1TeleopProject",
+  "version": "1.10.5",
+  "private": true,
+  "type": "module",
+  "main": "main/index.cjs",
+  "engines": { "node": ">=22.12.0" },
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test test/*.test.cjs",
+    "pack:win": "node scripts/package.cjs",
+    "check:ui": "electron . --check-ui"
+  },
+  "dependencies": {
+    "ssh2": "^1.17.0",
+    "three": "0.188.0",
+    "ws": "^8.18.3"
+  },
+  "devDependencies": {
+    "electron": "45.8.2"
+  }
+}

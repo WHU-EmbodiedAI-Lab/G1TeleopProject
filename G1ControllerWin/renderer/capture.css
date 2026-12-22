@@ -1,0 +1,35 @@
+.capture-bar.card {
+  padding: 10px 16px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.capture-bar [hidden] { display: none; }
+.capture-bar > .row { gap: 10px 16px; }
+.capture-bar .capture-buttons { margin-inline-start: auto; gap: 8px; }
+.capture-bar .capture-label {
+  border-inline-end: 1px solid var(--line);
+  padding-inline-end: 16px;
+  white-space: nowrap;
+}
+.capture-bar .capture-running { color: var(--bad); }
+.capture-bar .capture-dot,
+.capture-bar .capture-running { display: inline-flex; align-items: center; gap: 7px; }
+.capture-bar .capture-dot::before,
+.capture-bar .capture-running::before {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  background: var(--muted);
+  border-radius: 50%;
+}
+.capture-bar .capture-online::before { background: var(--good); }
+.capture-bar .capture-warning::before { background: var(--warn); }
+.capture-bar .capture-running::before { background: var(--bad); }
+.capture-bar .capture-notice {
+  padding-bottom: 9px;
+  margin-bottom: 9px;
+  border-bottom: 1px solid var(--line);
+}
+.capture-bar .capture-notice span { min-width: 220px; line-height: 1.6; }
+.capture-bar .capture-notice button { color: var(--accent); }

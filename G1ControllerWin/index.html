@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>G1ControllerWin</title>
+  <link rel="icon" href="./icon.png">
+  <link rel="stylesheet" href="./renderer/app.css">
+  <link rel="stylesheet" href="./renderer/robot.css">
+  <link rel="stylesheet" href="./renderer/manual.css">
+  <link rel="stylesheet" href="./renderer/hands.css">
+  <link rel="stylesheet" href="./renderer/vla.css">
+  <link rel="stylesheet" href="./renderer/cameras.css">
+  <link rel="stylesheet" href="./renderer/capture.css">
+  <link rel="stylesheet" href="./renderer/library.css">
+  <link rel="stylesheet" href="./renderer/playback.css">
+  <link rel="stylesheet" href="./renderer/traffic.css">
+  <link rel="stylesheet" href="./renderer/settings.css">
+  <script type="module" src="./renderer/app.js"></script>
+</head>
+<body>
+  <aside class="rail">
+    <div class="brand"><img src="icon.png" width="39" alt=""><strong>G1 Controller<small>Windows</small></strong></div>
+    <nav id="nav" aria-label="控制面板"></nav>
+    <section id="device">
+      <button id="link" class="ghost"><i class="led"></i><span>未连接</span></button>
+      <div>G1 <b id="power">—</b></div>
+      <div>Vision Pro <b id="vision">—</b></div>
+      <div>状态延迟 <b id="latency">—</b></div>
+      <div id="version" class="muted small">G1ControllerWin 1.10.5</div>
+    </section>
+  </aside>
+  <div id="workspace">
+    <header id="toolbar">
+      <h1 id="heading">概览</h1>
+      <span class="spacer"></span>
+      <button id="retake" disabled>重新接管</button>
+      <button id="exit" hidden>退出接管</button>
+      <button class="remote" id="record" disabled>录制数据</button>
+      <button class="live" id="live" disabled>30sLive 保存</button>
+      <button id="resume" hidden>解除急停</button>
+      <button id="estop" disabled title="Ctrl+. 或连续两次空格">■　急停</button>
+    </header>
+    <div id="notice" role="alert" hidden></div>
+    <main>
+      <div id="capture" hidden></div>
+      <div id="content"></div>
+    </main>
+    <button id="status"><i class="led"></i><span>未连接机器人</span><b>事件记录　›</b></button>
+  </div>
+  <div id="toast" role="status" hidden></div>
+  <dialog id="confirm" aria-labelledby="prompt"><form method="dialog" class="stack">
+    <h2 id="prompt"></h2><div id="description"></div>
+    <div class="row"><button class="danger" type="button" id="promptStop" hidden>■ 急停</button><div class="spacer"></div><button value="cancel" autofocus>取消</button>
+      <button id="proceed" value="ok" class="primary">确认</button></div>
+  </form></dialog>
+</body>
+</html>
