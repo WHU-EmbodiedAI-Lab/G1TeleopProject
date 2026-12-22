@@ -28,43 +28,97 @@ double now(){return std::chrono::duration<double>(std::chrono::steady_clock::now
 using Commands=unitree_go::msg::dds_::MotorCmds_;
 using States=unitree_go::msg::dds_::MotorStates_;
 
+// Revo2 position+speed writes require speed >= 1. Only the velocity API
+// defines zero as stop. Never send a suspect encoder value back as a target,
+// even in the timeout/shutdown hold. Finger IDs in the SDK are one-based.
+static void apply_hand_write(DeviceHandler* handle,uint8_t id,const CommandGate::Write& write,
+                             CommandGate::Mask& issued){
+ bool isolated=false;
+ for(int i=0;i<6;++i)if(write.stopped[i]){
+  isolated=true;
+  if(!issued[i] || write.action!=CommandGate::None){
+   stark_set_finger_speed(handle,id,static_cast<StarkFingerId>(i+1),0);
+   issued[i]=true;
+  }
+ }
+ if(write.action==CommandGate::None)return;
+ uint16_t positions[6]{},speeds[6]{};
+ for(int i=0;i<6;++i)if(!write.stopped[i]){
+  positions[i]=uint16_t(std::lround(write.q[i]*1000));
+  speeds[i]=uint16_t(std::lround(write.speed[i]*1000));
+  if(speeds[i]==0)isolated=true;
+ }
+ if(!isolated){
+  stark_set_finger_positions_and_speeds(handle,id,positions,speeds,6);
+  return;
+ }
+ for(int i=0;i<6;++i)if(!write.stopped[i]){
+  const auto axis=static_cast<StarkFingerId>(i+1);
+  if(speeds[i])stark_set_finger_position_with_speed(handle,id,axis,positions[i],speeds[i]);
+  else stark_set_finger_speed(handle,id,axis,0);
+ }
+}
+
 void worker(DeviceHandler* handle,uint8_t id,const std::string side,unsigned hw){
  g1_touch::Reader touch(handle,id,side,hw);
- std::mutex mutex;CommandGate gate;
+ std::mutex mutex;CommandGate gate;CommandGate::Mask issued{};
  unitree::robot::ChannelSubscriber<Commands> subscriber("rt/brainco/"+side+"/cmd");
  subscriber.InitChannel([&](const void* value){
   const auto& message=*static_cast<const Commands*>(value);std::lock_guard<std::mutex> lock(mutex);
   if(message.cmds().size()!=6){gate.received=false;return;}
-  CommandGate::Values q,speed;for(int i=0;i<6;++i){q[i]=message.cmds()[i].q();speed[i]=message.cmds()[i].dq();}
-  gate.submit(q,speed,now());
+  CommandGate::Values q,speed;CommandGate::Mask stop{};
+  for(int i=0;i<6;++i){
+   const auto& cmd=message.cmds()[i];
+   if(cmd.mode()!=0 && cmd.mode()!=0x53){gate.received=false;return;}
+   stop[i]=cmd.mode()==0x53;q[i]=cmd.q();speed[i]=cmd.dq();
+  }
+  gate.submit(q,speed,now(),stop);
  });
  unitree::robot::ChannelPublisher<States> publisher("rt/brainco/"+side+"/state");publisher.InitChannel();
  States message;message.states().resize(6);bool announced=false;unsigned long commands=0,holds=0;
  std::cout<<side<<": connected, read-only until a fresh valid command arrives"<<std::endl;
  while(running){
   auto started=std::chrono::steady_clock::now();auto status=stark_get_motor_status(handle,id);
+  CommandGate::Values actual{};bool valid=status!=nullptr;
   if(status){
-   CommandGate::Values actual;bool valid=true;
    for(int i=0;i<6;++i){actual[i]=status->positions[i]/1000.;valid=valid&&status->positions[i]<=1000;message.states()[i].q()=actual[i];message.states()[i].dq()=status->speeds[i]/1000.;message.states()[i].tau_est()=status->currents[i]/1000.;}
    if(valid){
+    for(int i=0;i<6;++i){
+     message.states()[i].reserve()[0]=0x47314631u;
+     message.states()[i].reserve()[1]=issued[i]?1u:0u;
+    }
     publisher.Write(message);
     if(!announced){announced=true;std::cout<<side<<": state publishing, motion writes="<<commands<<std::endl;}
-    CommandGate::Write write;{std::lock_guard<std::mutex> lock(mutex);write=gate.poll(now(),actual,true);}
-    if(write.action!=CommandGate::None){
-     uint16_t positions[6],speeds[6];for(int i=0;i<6;++i){positions[i]=uint16_t(std::lround(write.q[i]*1000));speeds[i]=uint16_t(std::lround(write.speed[i]*1000));}
-     stark_set_finger_positions_and_speeds(handle,id,positions,speeds,6);
-     if(write.action==CommandGate::Hold){++holds;std::cout<<side<<": command timeout/invalid, holding feedback once; writes="<<commands<<", holds="<<holds<<std::endl;}else ++commands;
-    }
    }
    free_motor_status_data(status);
-   if(valid && running) touch.poll(started+std::chrono::milliseconds(40));
   }
+  // Serialize the final decision with submit so no earlier target can
+  // follow an accepted stop. Missing feedback still permits a new stop.
+  CommandGate::Write write;
+  {
+   std::lock_guard<std::mutex> lock(mutex);
+   if(!running)gate.received=false;
+   write=gate.poll(now(),actual,valid);
+   apply_hand_write(handle,id,write,issued);
+  }
+  if(write.action==CommandGate::Hold){++holds;std::cout<<side<<": command timeout/invalid, holding feedback once; writes="<<commands<<", holds="<<holds<<std::endl;}
+  else if(write.action==CommandGate::Target)++commands;
+  if(valid && running) touch.poll(started+std::chrono::milliseconds(40));
   std::this_thread::sleep_until(started+std::chrono::milliseconds(40));
  }
  subscriber.CloseChannel();
  // A requested shutdown may hold measured positions only after this process accepted control.
  {std::lock_guard<std::mutex> lock(mutex);gate.received=false;}
- if(gate.active){auto status=stark_get_motor_status(handle,id);if(status){CommandGate::Values actual;for(int i=0;i<6;++i)actual[i]=status->positions[i]/1000.;auto write=gate.poll(now(),actual,true);if(write.action==CommandGate::Hold){uint16_t positions[6],speeds[6];for(int i=0;i<6;++i){positions[i]=uint16_t(std::lround(write.q[i]*1000));speeds[i]=50;}stark_set_finger_positions_and_speeds(handle,id,positions,speeds,6);++holds;}free_motor_status_data(status);}}
+ CommandGate::Values actual{};bool fresh=false;
+ if(gate.active){
+  if(auto status=stark_get_motor_status(handle,id)){
+   for(int i=0;i<6;++i)actual[i]=status->positions[i]/1000.;
+   fresh=true;free_motor_status_data(status);
+  }
+ }
+ const auto final_write=gate.poll(now(),actual,fresh);
+ apply_hand_write(handle,id,final_write,issued);
+ if(final_write.action==CommandGate::Hold)++holds;
  modbus_close(handle);
  std::cout<<side<<": stopped; motion writes="<<commands<<", holds="<<holds<<std::endl;
 }

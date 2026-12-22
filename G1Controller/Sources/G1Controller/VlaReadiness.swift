@@ -30,6 +30,22 @@ extension Snapshot {
         return "等待双臂持位确认。"
     }
 
+    // In regular gait PC2 writes through the arm SDK. The low-level
+    // controller and the ordinary API hold must stay disengaged here.
+    // Ownership, waist hold and all 12 fingers are checked by ManualController.
+    func mobileVlaStartIssue(age: TimeInterval) -> String? {
+        if simulation || locked || fatal == true || restartPending == true { return authorityHint }
+        guard mode == .manual, active == true, !visionFollowing, !isReturning, !apiOnline,
+              activationPending != true, moving != true else {
+            return "请先在「手动控制」接管移动 + 上肢，等摆位完成后再操作。"
+        }
+        guard (0..<0.9).contains(age), validRuntime != nil, (1..<(1 << 53)).contains(epoch),
+              sample > 0, ready, q?.count == 14, let ms = feedbackAgeMs, (0..<150).contains(ms) else {
+            return "关节反馈或机载状态已过期，等待刷新。"
+        }
+        return nil
+    }
+
     // Reused by both buttons and the last read immediately before a launch.
     func vlaStartIssue(age: TimeInterval) -> String? {
         if simulation { return "模拟状态不能启动实机 VLA。" }
@@ -50,6 +66,23 @@ extension Snapshot {
             return "机载端暂未允许 API 接管。"
         }
         return nil
+    }
+}
+
+/// Only the warm model for this exact controller session can unlock dispatch.
+struct VlaReady: Decodable {
+    let mode, side: String
+    let epoch, runtimeId: Int
+    let controlProfile: String?
+    let prompt: String?
+    let instructionActive: Bool?
+
+    static func parse(_ line: String, side: String, epoch: Int, runtime: Int) -> VlaReady? {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        guard let row = try? decoder.decode(Self.self, from: Data(line.utf8)),
+              row.mode == "ready", row.side == side, row.epoch == epoch, row.runtimeId == runtime else { return nil }
+        return row
     }
 }
 
@@ -92,7 +125,12 @@ struct VlaResponse: Decodable {
         if let message = FrontCalibration.message(for: code) { return message }
         switch code {
         case "api_unavailable":
+            if state?.mode == .manual { return "移动模式的上肢控制授权不可用，请检查手动会话和腰部持位。" }
             return state?.vlaStartIssue(age: 0) ?? "机载端拒绝 API 接管，请复核双臂持位和控制权。"
+        case "vla_disabled", "vla_not_enabled", "vla_not_authorized":
+            return "上肢 VLA 授权已撤销，请检查手动控制状态。"
+        case "vla_profile_mismatch": return "模型与本次授权不匹配，请核对模型目录。"
+        case "finger_fault": return ManualStatus.explain(code)
         case "invalid_finger": return "手指目标超出标定范围，请检查手指标定与模型输出。"
         case "target_too_far":
             if let value = response.selectedDeltaRad, let limit = response.limitRad, abs(value) > limit {
@@ -109,7 +147,17 @@ struct VlaResponse: Decodable {
         case "inference_busy": return "PC2 已有推理任务在运行，请等待该任务结束。"
         case "insufficient_memory": return "PC2 可用内存不足，启动模型需要至少 8 GiB 可用内存。"
         case "supervisor_unavailable": return "无法建立机载推理进程的断线保护，已取消启动。请检查 SSH 连接和机载启动程序。"
-        case "model_unavailable", "initialization_failed": return "无法初始化模型，请核对部署文件和推理环境。"
+        case "invalid_model_path": return "模型目录无效，请在「VLA 任务」中填写绝对路径或以 ~/ 开头的路径。"
+        case "invalid_instruction": return "模型指令编码无效，请检查指令内容和分词器。"
+        case "instruction_table_unavailable": return "当前推理设备缺少与模型匹配的语言词向量表，请先安装语言资源。"
+        case "instruction_incompatible": return "此模型不支持自定义指令，请改用兼容的 N1.7 模型，或留空使用模型默认指令。"
+        case "model_unavailable": return "无法读取所选目录下的 manifest.json 或 stage_c.pt，请检查模型路径及权限。"
+        case "model_incompatible": return "所选模型与推理设备或格式不匹配。Mac 需要 MPS 版本，PC2 需要 CUDA 版本。"
+        case "model_side_mismatch": return "模型与任务选择的左右手不一致，请检查模型目录。"
+        case "model_stats_invalid": return "模型统计参数 n17_stats.json 无效，请核对模型导出文件。"
+        case "dispatch_failed", "invalid_dispatch": return "执行器未接收指令，请重新启动模型。"
+        case "invalid_expectation", "invalid_arguments": return "启动参数不匹配，请检查两端执行器的版本。"
+        case "initialization_failed": return "无法初始化模型，请核对部署文件和推理环境。"
         case "inference_failed": return "模型推理失败，请核对设备状态和执行器日志。"
         case "invalid_ack": return "机载端未确认接收目标。"
         case "request_failed": return "请求机载接口失败，请检查连接。"
@@ -118,7 +166,9 @@ struct VlaResponse: Decodable {
         case "horizon_elapsed": return "此预测已过期，未执行该动作。"
         case "stale_sample": return "模型观测已过期。"
         case "hand_feedback_expired": return "灵巧手反馈已过期。"
-        case "camera_unavailable": return "前向相机尚未就绪。"
+        case "camera_unavailable": return "模型所需的相机尚未就绪。"
+        case "camera_unsynchronized", "camera_sync_failed", "wrist_camera_unavailable":
+            return "未取得同步的头部和双腕图像，请核对三路相机。"
         default:
             guard code.range(of: "^[a-z_]{1,48}$", options: .regularExpression) != nil else {
                 return "模型执行失败，请展开底部日志查看详情。"

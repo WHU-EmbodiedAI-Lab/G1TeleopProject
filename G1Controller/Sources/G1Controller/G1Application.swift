@@ -58,7 +58,7 @@ import Carbon.HIToolbox
         }
         guard let c=console, c.requiresExitConfirmation else { console?.endSession(); return .terminateNow }
         let alert = NSAlert()
-        alert.messageText = "急停尚未确认，仍要退出吗？"
+        alert.messageText = c.awaitingStop ? "急停尚未确认，仍要退出吗？" : "机器人仍在接管中，仍要退出吗？"
         alert.informativeText = c.exitWarning
         alert.addButton(withTitle:"取消")
         alert.addButton(withTitle:"断开并退出")
@@ -107,8 +107,10 @@ import Carbon.HIToolbox
                 Button("急停并保持") { app.stop() }.keyboardShortcut(".",modifiers:.command)
                     .disabled(!app.monitoring)
                 Divider()
-                ForEach(Array(Page.allCases.enumerated()),id:\.offset) { idx,p in
-                    Button(p.rawValue) { app.page = p }.keyboardShortcut(KeyEquivalent(Character("\(idx+1)")))
+                Button(Page.manual.rawValue) { app.page = .manual }.keyboardShortcut("j", modifiers: .command)
+                ForEach(Array(Page.allCases.prefix(10).enumerated()),id:\.offset) { idx,p in
+                    Button(p.rawValue) { app.page = p }
+                        .keyboardShortcut(KeyEquivalent(Character("\((idx + 1) % 10)")))
                 }
             }
         }
@@ -150,6 +152,53 @@ private struct RecordingContext: Equatable {
     let browsing: Bool
 }
 
+private struct FingerFaultBanner: View {
+    @EnvironmentObject private var app: Console
+    @ObservedObject var manual: ManualController
+
+    var body: some View {
+        if let state = app.snapshot, state.mode == .manual, !state.locked, !app.awaitingStop,
+           manual.connected, let s = manual.status, s.runtimeId == state.validRuntime,
+           Int(exactly: s.epoch) == state.epoch, let warning = s.fingerWarning {
+            Label {
+                Text(warning).font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+            } icon: {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 18).padding(.vertical, 9)
+            .background(Color.orange.opacity(0.14))
+        }
+    }
+}
+
+private struct ManualSessionBanner: View {
+    @EnvironmentObject var app: Console
+    @ObservedObject var manual: ManualController
+    private var text: String {
+        guard let s = manual.status, s.runtimeId == app.snapshot?.validRuntime,
+              Int(exactly: s.epoch) == app.snapshot?.epoch else { return "等待手动控制状态" }
+        if let note = s.releaseNote { return note }
+        if s.switching { return "控制权交接中" }
+        if manual.externalOwner { return "外部会话正在控制机器人" }
+        guard manual.owns(s), s.ready else { return "正在核对手动接管状态" }
+        if s.modelPositioning == true { return "手动接管中 · 正在摆位" }
+        if s.moving { return "手动接管中 · 机器人正在移动" }
+        if s.vlaEnabled == true || manual.releasingVla { return "手动接管中 · 正在确认 VLA 停止" }
+        if s.mode == "full" { return "全身控制已接管 · 无步态平衡" }
+        return s.waistHold == true ? "移动 + 上肢仍在接管 · 腰部持位" : "手动控制仍在接管"
+    }
+    var body: some View {
+        HStack(spacing: 10) {
+            Label(text, systemImage: "hand.raised.fill")
+            Spacer()
+            Button("查看手动控制") { app.page = .manual }.buttonStyle(.link)
+        }
+        .font(.callout).padding(.horizontal, 18).padding(.vertical, 8)
+        .background(Color.accentColor.opacity(0.09))
+    }
+}
+
 struct ContentView: View {
     @StateObject private var recordingSync = RobotRecordingSync()
     private var recordingContext: RecordingContext {
@@ -164,7 +213,7 @@ struct ContentView: View {
         NavigationSplitView {
             List(selection:$app.page) {
                 Section("机器人") {
-                    ForEach([Page.dashboard,.joints,.hands]) { p in Label(p.rawValue,systemImage:p.icon).tag(p) }
+                    ForEach([Page.dashboard,.manual,.joints,.hands,.vlaTasks]) { p in Label(p.rawValue,systemImage:p.icon).tag(p) }
                 }
                 Section("采集") {
                     ForEach([Page.cameras,.calibration,.library]) { p in Label(p.rawValue,systemImage:p.icon).tag(p) }
@@ -184,14 +233,41 @@ struct ContentView: View {
                 } else if let state = app.snapshot, state.locked {
                     let message = state.stopAcknowledgement ??
                         (state.reason == "maintenance_lock" ? "机载维护中" : "机载已停止接收动作")
-                    banner(message + " · " + app.armActivity,color:.red)
+                    if let stop = app.resumeConfirmation {
+                        resumePrompt(stop)
+                    } else {
+                        let note = app.resumeIssue ?? (state.stopAcknowledgement != nil ? app.resumeBlocker : nil)
+                        banner(message + " · " + (note ?? app.armActivity),color:.red)
+                    }
                 } else if let state = app.snapshot, state.isReturning {
                     Label(state.armActivity,systemImage:"arrow.uturn.backward.circle")
                         .fontWeight(.medium).frame(maxWidth:.infinity,alignment:.leading)
                         .padding(.horizontal,18).padding(.vertical,9).background(Color.orange.opacity(0.12))
                 }
+                FingerFaultBanner(manual: app.manual)
                 if let issue=app.issue {
                     banner(issue,color:.orange)
+                }
+                if let note = app.liveNotice {
+                    Text(note).font(.callout).frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 18).padding(.vertical, 7).background(Color.accentColor.opacity(0.09))
+                }
+                if let request = app.exitControl {
+                    HStack(spacing: 12) {
+                        Label(request.external ? "退出会终止外部控制，手臂可能下落。请确认已有支撑并已清场。" :
+                            app.manual.status?.smoothExitSupported == true && app.manual.status?.lowLevel == false
+                            ? "双臂将缓慢回到接管前的姿态，再逐步交还原厂控制。请确认双手空载、已有支撑且回程路径畅通。"
+                            : "退出会交还控制权，手臂可能下落。请确认已有支撑并已清场。",
+                            systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Button("取消") { app.exitControl = nil }
+                        Button("确认退出接管", role: .destructive) { app.confirmManualExit() }
+                    }.padding(.horizontal, 18).padding(.vertical, 10).background(Color.orange.opacity(0.1))
+                } else if (!(app.page ?? .dashboard).hostsMobileControl ||
+                           ((app.page ?? .dashboard) == .dashboard && app.manual.status?.releaseNote != nil)),
+                          app.snapshot?.mode == .manual, !app.awaitingStop {
+                    ManualSessionBanner(manual: app.manual)
                 }
                 if app.page == .cameras || (app.page == .library && !app.browsingRobotRecordings)
                     || app.page == .hands || archive.recording { CaptureBar() }
@@ -200,8 +276,10 @@ struct ContentView: View {
                 }
                 switch app.page ?? .dashboard {
                 case .dashboard: Dashboard()
+                case .manual: ManualControlPanel(manual: app.manual)
                 case .joints: JointList(joints: app.snapshot?.joints)
                 case .hands: HandPanel()
+                case .vlaTasks: VlaTasksPanel()
                 case .cameras: CameraPanel()
                 case .calibration: CameraCalibrationPanel()
                 case .library: RecordingBrowser(sync: recordingSync)
@@ -221,14 +299,49 @@ struct ContentView: View {
                         StatusDot(app.linkTitle,app.awaitingStop ? .red : app.simulated ? .orange : app.online ? .green : .secondary)
                     }.help("管理连接")
                 }
+                if app.snapshot?.locked == true && !app.simulated {
+                    ToolbarItem(placement:.primaryAction) {
+                        Button { app.requestResume() } label: {
+                            Label(app.resuming ? "解除中…" : "解除急停", systemImage: "lock.open")
+                                .labelStyle(.titleAndIcon)
+                        }
+                        .disabled(app.resumeBlocker != nil || app.resumeConfirmation != nil)
+                        .help(app.resumeBlocker ?? "解除本次软件急停并恢复待命，之前的动作不会继续。")
+                    }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    let recording = app.snapshot?.recorder?.recording == true
+                    Button { Task { await app.toggleOnboardRecording() } } label: {
+                        Label(recording ? "停止录制" : "录制数据",
+                              systemImage: recording ? "stop.circle.fill" : "record.circle")
+                            .labelStyle(.titleAndIcon).foregroundStyle(recording ? Color.red : .primary)
+                    }
+                    .help("与概览和 Vision Pro 共用机载录制")
+                    .disabled(!app.canToggleRecording)
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    let saving = app.livePending || app.snapshot?.recorder?.liveFlushing == true
+                    let seconds = Int(min(30, max(0, app.snapshot?.recorder?.bufferSeconds ?? 0)).rounded())
+                    Button { Task { await app.saveRecentRecording() } } label: {
+                        Label(saving ? "保存中…" : "30sLive保存", systemImage: "gobackward.30")
+                            .labelStyle(.titleAndIcon)
+                    }
+                    .help("将过去最多 30 秒保存到机器人资料库。当前缓存约 \(seconds) 秒，不中断普通录制。")
+                    .disabled(!app.canSaveLive)
+                }
                 ToolbarItem(placement:.primaryAction) {
                     Button { app.stop() } label: {
                         Label("急停",systemImage:"stop.fill").labelStyle(.titleAndIcon)
                             .foregroundStyle(Color.red).fontWeight(.semibold)
                     }.disabled(!app.monitoring).help(app.spaceStopActive
-                        ? "双臂软件急停 · 前台 0.5 秒内连按两次空格，或按 ⌘ ." : "双臂软件急停 · ⌘ .")
+                        ? "软件急停 · 前台 0.5 秒内连按两次空格，或按 ⌘ ." : "软件急停 · ⌘ .")
                 }
             }
+        }
+        .onChange(of: app.page ?? .dashboard, initial: true) { previous, current in
+            app.exitControl = nil
+            if !current.hostsMobileControl { app.leaveControlPage() }
+            app.manual.showPage(current, from: previous)
         }
         .onChange(of: recordingContext, initial: true) { previous, current in
             guard let link = app.recordingLink, current.linkID == link.connectionID else {
@@ -242,7 +355,12 @@ struct ContentView: View {
             }
             if current.browsing { recordingSync.refresh(archive: archive) }
         }
-        .onDisappear { recordingSync.disconnect() }
+        .onDisappear {
+            app.leaveControlPage()
+            app.manual.disappear()
+            recordingSync.disconnect()
+            if app.resumeConfirmation != nil { app.cancelResume() }
+        }
         .onChange(of:app.host) { _, host in
             if !cameras.running { cameras.host=host }
         }
@@ -261,7 +379,7 @@ struct ContentView: View {
                 if cameras.simulated != app.simulated { cameras.stop() }
             }
         }
-        .alert("急停尚未确认，仍要断开？",isPresented:$app.showDisconnect) {
+        .alert(app.awaitingStop ? "急停尚未确认，仍要断开？" : "机器人仍在接管中，仍要断开？",isPresented:$app.showDisconnect) {
             Button("取消",role:.cancel) {}
             Button("断开连接",role:.destructive) { app.endSession() }
         } message: { Text(app.exitWarning) }
@@ -269,5 +387,22 @@ struct ContentView: View {
     private func banner(_ text:String,color:Color) -> some View {
         Label(text,systemImage:"exclamationmark.triangle.fill").frame(maxWidth:.infinity,alignment:.leading)
             .padding(.horizontal,18).padding(.vertical,9).background(color.opacity(0.11))
+    }
+
+    // Keep the priority stop and its shortcuts available during confirmation.
+    private func resumePrompt(_ stop: StopToResume) -> some View {
+        HStack(spacing: 14) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("确认现场安全，解除本次软件急停？").fontWeight(.semibold)
+                Text("仅恢复待命，不会继续移动、跟随或执行 VLA。硬件急停需在现场解除。")
+                    .font(.callout).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+            Button("取消") { app.cancelResume() }
+            Button("确认解除急停") { app.confirmResume(stop) }
+                .disabled(app.resumeBlocker != nil)
+        }
+        .padding(.horizontal, 18).padding(.vertical, 9).background(Color.orange.opacity(0.11))
     }
 }

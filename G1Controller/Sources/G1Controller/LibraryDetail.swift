@@ -4,6 +4,7 @@ struct LibraryDetail: View {
     let tape: Tape
     let editing: Bool
     let edit: () -> Void
+    let trash: () -> Void
     @EnvironmentObject private var archive: RecordingLibrary
     @State private var playback: LibraryPlayhead?
     @State private var failure: String?
@@ -36,6 +37,9 @@ struct LibraryDetail: View {
         .padding(.horizontal, 16).padding(.top, 13)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onChange(of: editing) { _, open in if open { playback?.pause() } }
+        .onChange(of: archive.trashing) { _, id in
+            if id == tape.id { playback?.suspend() }
+        }
         .task(id: reload) {
             failure = nil
             do {
@@ -62,7 +66,9 @@ struct LibraryDetail: View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 7) {
-                    if tape.isEmergency { tag("急停保存", color: .red) }
+                    if let kind = tape.robot?.kind, kind != .manual {
+                        tag(kind.label, color: tape.isEmergency ? .red : .accentColor)
+                    }
                     Text(tape.name).font(.title3.weight(.semibold)).lineLimit(1).help(tape.name)
                     if tape.simulated { tag("模拟", color: .orange) }
                     if tape.interrupted { tag("录制中断", color: .orange) }
@@ -88,6 +94,15 @@ struct LibraryDetail: View {
                 Image(systemName: "folder").frame(width: 17)
             }
             .help("在访达中显示录制目录").accessibilityLabel("在访达中显示")
+            if archive.trashing == tape.id {
+                ProgressView().controlSize(.small)
+            } else {
+                Button(role: .destructive, action: trash) {
+                    Image(systemName: "trash").frame(width: 17)
+                }
+                .disabled(archive.importing)
+                .help("将本机录制移到废纸篓").accessibilityLabel("删除本机录制")
+            }
         }
     }
 
@@ -151,6 +166,8 @@ struct LibraryDetail: View {
             if let robot = tape.robot {
                 if tape.isEmergency {
                     Text("由 \(robot.origin) 触发急停，保留了急停前 \(LibraryTime.string(tape.duration, precise: true)) 的数据。")
+                } else if robot.kind == .live {
+                    Text("由 \(robot.origin) 手动保存，包含点击前 \(LibraryTime.string(tape.duration, precise: true)) 的缓存数据。")
                 }
                 if !robot.referenceLabels.isEmpty {
                     Text(robot.referenceLabels.joined(separator: "、") + "触觉异常。原始包已保存，异常值仅供参考。")

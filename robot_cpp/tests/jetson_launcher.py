@@ -35,9 +35,23 @@ class LauncherTests(unittest.TestCase):
                            ("--camera-id", CAMERA_ID), ("--port", "8765")]:
             self.assertEqual(cmd[cmd.index(opt) + 1], value)
 
+    def test_prepare_uses_exact_path_and_never_starts_execution(self):
+        for path in ("~/模型/左手 1", "/data/task A/$model; --execute"):
+            cmd = command(["prepare", "left", "24", "35", path])
+            self.assertEqual(cmd.count("--prepare"), 1)
+            self.assertNotIn("--execute", cmd)
+            self.assertNotIn("--allow-live-read-only", cmd)
+            for opt, value in [("--model", str(Path(path).expanduser())), ("--expected-side", "left"),
+                               ("--expected-epoch", "24"), ("--expected-runtime", "35")]:
+                self.assertEqual(cmd[cmd.index(opt) + 1], value)
+
     def test_rejects_extra_or_unbound_arguments(self):
         for args in ([], ["execute", "left"], ["execute", "right", "0", "42"],
                      ["execute", "right", "1", str(2**53)], ["execute", "../right", "1", "2"],
+                     ["prepare", "left", "1", "2"], ["prepare", "right", "1", "0", "/data"],
+                     ["prepare", "left", "1", "2", "/data", "--execute"],
+                     *[["prepare", "left", "1", "2", path] for path in
+                       ("", "relative", "~other/path", "/bad\npath", "/bad\x00path", "--execute")],
                      ["shadow", "right", "--execute"], ["shadow", "left", "1", "--execute"],
                      ["benchmark", "right", "1", "--port", "8765"], ["other", "left", "1"]):
             with self.subTest(args=args), contextlib.redirect_stdout(io.StringIO()) as captured:

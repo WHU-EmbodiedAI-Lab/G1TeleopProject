@@ -5,33 +5,36 @@
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace retina {
 using Bytes = std::vector<unsigned char>;
 
-// The front camera uses the OpenCV fisheye convention. The virtual pinhole camera
+// All three USB cameras use the OpenCV fisheye convention. The virtual pinhole camera
 // has the same optical center and orientation (R = I). No depth is assumed.
 struct FrontRectifier {
     static constexpr int width = 1920, height = 1080;
+    enum class View { legacy_square, training_wide };
 
-    FrontRectifier(const nlohmann::json &intrinsics, const nlohmann::json &extrinsics) {
+    FrontRectifier(const nlohmann::json &intrinsics, const nlohmann::json &extrinsics,
+                   const std::string &camera = "front", View view = View::legacy_square) {
         const char *error = badExtrinsics;
         try {
-            readPose(extrinsics);
+            readPose(extrinsics, camera);
             error = badIntrinsics;
-            buildMap(intrinsics);
+            buildMap(intrinsics, view);
         } catch (const nlohmann::json::exception &) {
             throw std::runtime_error(error);
         }
     }
 
-    // Camera center in torso_link (meters).
+    // Camera center in its parent link (meters).
     std::array<double, 3> origin() const {
         return {pose[0][3], pose[1][3], pose[2][3]};
     }
 
-    // Full-resolution rectified pixel -> unit direction in torso_link.
+    // Full-resolution rectified pixel -> unit direction in its parent link.
     std::array<double, 3> ray(double u, double v) const {
         if (!(u >= 0 && u < width && v >= 0 && v < height))
             throw std::runtime_error("invalid_rectified_pixel");
@@ -46,12 +49,20 @@ struct FrontRectifier {
         return direction;
     }
 
-    // Read the entire source frame, remapping only the central 1080x1080
-    // destination consumed by Stage C. Remapping a pre-cropped source is wrong.
+    // Always read the full source. Legacy models use the central square
+    // while the three-view checkpoint was trained with full-width images.
     Bytes rectifiedSquare(const Bytes &full) const {
-        if (full.size() != width * height * 3 || mapping.size() != height * height)
+        return remap(full, height * height);
+    }
+    Bytes trainingView(const Bytes &full) const {
+        return remap(full, (width / 3) * (height / 3));
+    }
+
+  private:
+    Bytes remap(const Bytes &full, size_t pixels) const {
+        if (full.size() != width * height * 3 || mapping.size() != pixels)
             throw std::runtime_error("invalid_camera_frame");
-        Bytes result(height * height * 3);
+        Bytes result(pixels * 3);
         auto *out = result.data();
         for (auto pos : mapping) {
             const int x = std::min(pos.u / 32, width - 2), y = std::min(pos.v / 32, height - 2);
@@ -67,7 +78,6 @@ struct FrontRectifier {
         return result;
     }
 
-  private:
     using Json = nlohmann::json;
     template <size_t N> using Matrix = std::array<std::array<double, N>, N>;
     static constexpr auto badIntrinsics = "invalid_camera_intrinsics";
@@ -100,14 +110,17 @@ struct FrontRectifier {
         return result;
     }
 
-    void readPose(const Json &config) {
-        const auto &mount = config.at("mounts").at("front");
+    void readPose(const Json &config, const std::string &camera) {
+        if (camera != "front" && camera != "left" && camera != "right")
+            throw std::runtime_error(badExtrinsics);
+        const auto &mount = config.at("mounts").at(camera);
+        const auto parent = camera == "front" ? "torso_link" : camera + "_wrist_yaw_link";
         constexpr auto convention = "p_parent_h = T_parent_camera @ [x_camera, y_camera, z_camera, 1]. "
                                     "Column vectors. Matrices stored by row.";
         if (config.at("translation_unit") != "m" || config.at("body_reference") != "torso_link" ||
             (config.contains("convention") && config.at("convention") != convention) ||
             config.at("optical_axes") != Json::array({"right", "down", "forward"}) ||
-            mount.at("parent") != "torso_link" || mount.at("optical_frame") != "front_usb_optical")
+            mount.at("parent") != parent || mount.at("optical_frame") != camera + "_usb_optical")
             throw std::runtime_error(badExtrinsics);
         pose = matrix<4>(mount.at("T_parent_camera"), badExtrinsics);
         const auto inverse = matrix<4>(mount.at("T_camera_parent"), badExtrinsics);
@@ -152,7 +165,7 @@ struct FrontRectifier {
         return static_cast<uint16_t>(std::lrint(float(value) * 32.f));
     }
 
-    void buildMap(const Json &config) {
+    void buildMap(const Json &config, View view) {
         const auto &preview = config.at("rectified_preview");
         if (config.at("distortion_order") != Json::array({"k1", "k2", "k3", "k4"}) ||
             preview.at("model") != "pinhole" || preview.at("image_size") != Json::array({width, height}) ||
@@ -161,12 +174,17 @@ struct FrontRectifier {
         const auto k = cameraMatrix(config);
         const auto d = row<4>(config.at("D"), badIntrinsics);
         projection = cameraMatrix(preview);
-        mapping.reserve(height * height);
-        constexpr int left = (width - height) / 2;
-        for (int v = 0; v < height; ++v) {
-            const double y = (v - projection[1][2]) / projection[1][1];
-            for (int u = left; u < left + height; ++u) {
-                const double x = (u - projection[0][2]) / projection[0][0];
+        const bool wide = view == View::training_wide;
+        const int cols = wide ? width / 3 : height, rows = wide ? height / 3 : height;
+        mapping.reserve(cols * rows);
+        // Map each 640x360 pixel centre directly into the calibrated source.
+        // The preview principal point (959.5,539.5) becomes (319.5,179.5).
+        for (int v = 0; v < rows; ++v) {
+            const int py = wide ? 3 * v + 1 : v;
+            const double y = (py - projection[1][2]) / projection[1][1];
+            for (int u = 0; u < cols; ++u) {
+                const int px = wide ? 3 * u + 1 : u + (width - height) / 2;
+                const double x = (px - projection[0][2]) / projection[0][0];
                 const double radius = std::sqrt(x * x + y * y);
                 const double theta = std::atan(radius);
                 const double t2 = theta * theta, t4 = t2 * t2, t6 = t4 * t2, t8 = t4 * t4;
@@ -181,9 +199,9 @@ struct FrontRectifier {
         }
         // Positive but degenerate focal lengths can collapse a complete
         // destination axis into a single source pixel after quantization.
-        constexpr int midRow = (height / 2) * height, midColumn = height / 2;
-        if (mapping[midRow + height - 1].u - mapping[midRow].u < 32 ||
-            mapping[midColumn + (height - 1) * height].v - mapping[midColumn].v < 32)
+        const int midRow = (rows / 2) * cols, midColumn = cols / 2;
+        if (mapping[midRow + cols - 1].u - mapping[midRow].u < 32 ||
+            mapping[midColumn + (rows - 1) * cols].v - mapping[midColumn].v < 32)
             throw std::runtime_error(badIntrinsics);
     }
 };

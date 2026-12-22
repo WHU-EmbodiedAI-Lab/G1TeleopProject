@@ -86,6 +86,8 @@ string uuid(View text) {
 }
 
 bool allowed(View folder) {
+    if (folder.substr(0, 5) == "live_")
+        return !uuid(folder.substr(5)).empty();
     if (folder.substr(0, 10) == "emergency_")
         return !uuid(folder.substr(10)).empty();
     return folder.substr(0, 8) == "episode_" && folder.size() > 8 && folder.size() <= 20 &&
@@ -150,8 +152,10 @@ std::optional<Entry> manifest(int dir, const string &folder, string &bytes) {
         row.duration = obj.at("duration").get<double>();
         const auto id = uuid(row.id);
         const bool emergency = folder.compare(0, 10, "emergency_") == 0;
+        const bool live = folder.compare(0, 5, "live_") == 0;
         if (id.empty() || (emergency && uuid(View(folder).substr(10)) != id) ||
-            row.kind != (emergency ? "emergency" : "manual") || row.source.size() > 64 ||
+            (live && (uuid(View(folder).substr(5)) != id || row.source != "mac_live")) ||
+            row.kind != (emergency ? "emergency" : live ? "live" : "manual") || row.source.size() > 64 ||
             row.created < 0 || row.duration < 0 || !count(obj.at("samples")))
             return {};
         row.samples = obj.at("samples").get<Id>();

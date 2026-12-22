@@ -82,7 +82,8 @@ final class PosePresetTests: XCTestCase {
     }
 
     @MainActor private func connected(_ bridge: PoseBridge) async throws -> Console {
-        let app = Console()
+        let task = VlaTask.defaults(for: .right, target: .robot)
+        let app = Console(taskCatalog: .init(tasks: [task], selectedID: task.id))
         let tunnel = RobotTunnel { _ in XCTFail("No external connections") }
         app.beginSession(bridge, commandTunnel: tunnel, poseAPI: bridge)
         try await wait { app.online }
@@ -125,9 +126,9 @@ final class PosePresetTests: XCTestCase {
         defer { app.endSession() }
         XCTAssertNil(app.launchIssue)
         app.startN17()
-        try await wait { !app.vlaStarting }
-        XCTAssertTrue(app.poseIssue?.contains("未完成") == true)
-        XCTAssertFalse(app.n17Running)
+        try await wait { app.vlaPhase != .checking }
+        XCTAssertTrue(app.vlaIssue?.contains("未完成") == true)
+        XCTAssertFalse(app.vlaBusy)
     }
 
     @MainActor func testExplicitConfirmationAndSeparateCompletions() async throws {

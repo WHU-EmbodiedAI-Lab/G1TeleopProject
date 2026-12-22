@@ -8,13 +8,18 @@ import SwiftUI
     @Published private(set) var importing = false
     @Published private(set) var recording = false
     @Published private(set) var saving = false
+    @Published private(set) var trashing: UUID?
     private let root:URL
+    private let recycle: @Sendable (URL) throws -> Void
     private var capture:CaptureSession?
     private var incomingRobotTapes: [UUID: Task<Tape, Error>] = [:]
     var recordingSensorsOnly:Bool { capture?.includeVideo == false }
     var elapsed:Double { capture?.elapsed ?? 0 }
-    init(root:URL = TapeStore.root) {
+    init(root: URL = TapeStore.root, recycle: @escaping @Sendable (URL) throws -> Void = {
+        try FileManager.default.trashItem(at: $0, resultingItemURL: nil)
+    }) {
         self.root=root
+        self.recycle = recycle
         do {
             tapes=try TapeStore.list(root)
             groups=(try? TapeStore.read([String].self,root.appending(path:"groups.json"))) ?? []
@@ -44,6 +49,7 @@ import SwiftUI
         persistGroups()
     }
     func renameGroup(_ old: String, to name: String) {
+        guard trashing == nil else { return }
         let name=name.trimmingCharacters(in:.whitespacesAndNewlines)
         guard let index=groups.firstIndex(of:old), old != name, validGroup(name) else { return }
         let rows=tapes.indices.filter { tapes[$0].group==old }
@@ -62,6 +68,7 @@ import SwiftUI
         }
     }
     func update(_ id: UUID, name: String, group: String, notes: String) {
+        guard trashing != id else { return }
         let name=name.trimmingCharacters(in:.whitespacesAndNewlines)
         guard let index=tapes.firstIndex(where:{$0.id==id}), !name.isEmpty, name.count<=80,
               notes.count<=4096, !group.isEmpty, group.count<=48 else { notice="请检查名称、分组或备注长度。"; return }
@@ -77,6 +84,32 @@ import SwiftUI
         } catch { notice="无法保存该条录制的信息。" }
     }
     func reveal(_ id: UUID) { NSWorkspace.shared.activateFileViewerSelecting([folder(id)]) }
+
+    // Only published tapes are eligible. Never use a source path from an import
+    // or a PC2 manifest, and never fall back to permanent deletion.
+    func moveToTrash(_ tape: Tape, nextSelection: UUID?) async {
+        guard trashing == nil, !importing, tapes.contains(tape) else { return }
+        trashing = tape.id
+        defer { trashing = nil }
+        let directory = folder(tape.id)
+        do {
+            try await Task.detached(priority: .userInitiated) { [root, recycle] in
+                try TapeStore.checkFolder(root)
+                try TapeStore.checkFolder(directory)
+                let stored = try TapeStore.read(Tape.self, directory.appending(path: "tape.json"))
+                guard stored == tape else { throw TapeError.invalid }
+                try recycle(directory)
+            }.value
+            tapes.removeAll { $0.id == tape.id }
+            if selection == tape.id {
+                selection = tapes.first { $0.id == nextSelection }?.id
+            }
+            notice = "「\(tape.name)」已移到本机废纸篓。"
+        } catch {
+            notice = "无法将「\(tape.name)」移到废纸篓，请检查录制目录和访问权限。"
+        }
+    }
+
     func playback(_ id: UUID) async throws -> TapePlayback {
         guard let tape=tapes.first(where:{$0.id==id}) else { throw TapeError.invalid }
         let path=folder(id)

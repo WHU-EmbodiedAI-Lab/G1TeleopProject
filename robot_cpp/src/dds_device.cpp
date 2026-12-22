@@ -1,6 +1,7 @@
 // Use the Unitree SDK2 IDL with Cyclone's typed reader. SDK channel callbacks
 // expose only the payload, so they cannot validate the DDS source timestamp.
 #include "g1/device.hpp"
+#include "g1/manual_joints.hpp"
 #include <dds/dds.hpp>
 #include <linux/sched.h>
 #include <unitree/robot/channel/channel_factory.hpp>
@@ -11,6 +12,7 @@
 #include <unitree/idl/hg/BmsState_.hpp>
 #include <unitree/idl/go2/MotorStates_.hpp>
 #include <unitree/idl/go2/MotorCmds_.hpp>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <cstdlib>
@@ -64,6 +66,31 @@ double source_stamp(int64_t stamp) {
         return -INFINITY;
     return now - std::max<int64_t>(0, age) * 1.e-9;
 }
+// Recheck the wire value using the most recent 250 Hz observation, including
+// repeats of a 30 Hz target. On exit capture the measured pose once, then
+// leave those positions untouched by subsequent upper-body writes.
+bool set_lower(LowCmd_ &packet, const Frame &frame, const Output &out) {
+    if (!frame.joints || (out.lower && out.source != "manual"))
+        return false;
+    for (int i = 0; i < 15; ++i) {
+        const double measured = (*frame.joints)[i];
+        const double lo = manual_from_deg(i, manual_joints[i].min_deg);
+        const double hi = manual_from_deg(i, manual_joints[i].max_deg);
+        const double q = out.lower ? (*out.lower)[i] : std::clamp(measured, lo, hi);
+        if (!(lo <= q && q <= hi && std::abs(q - measured) <= .12))
+            return false;
+        // All 15 ranges include zero. Round inward at a slider endpoint.
+        float wire = static_cast<float>(q);
+        if (wire < lo || wire > hi)
+            wire = std::nextafter(wire, 0.f);
+        if (!(lo <= wire && wire <= hi && std::abs(wire - measured) <= .12))
+            return false;
+        packet.motor_cmd()[i].q(wire);
+        if (out.lower)
+            packet.motor_cmd()[i].mode(1);
+    }
+    return true;
+}
 class Dds final : public Device {
     dds::domain::DomainParticipant domain{0};
     dds::sub::Subscriber subscriber{domain};
@@ -73,21 +100,25 @@ class Dds final : public Device {
     std::array<Reader<MotorStates_>, 2> hands{
         {reader<MotorStates_>(domain, subscriber, "rt/brainco/left/state"),
          reader<MotorStates_>(domain, subscriber, "rt/brainco/right/state")}};
-    // DDS discovery is established at startup. No write is possible before activation.
+    // Distinct writers and packets: Arm SDK must not inherit low-level enables or gains.
     Sender<LowCmd_> arms = writer<LowCmd_>(domain, publisher, "rt/lowcmd");
+    Sender<LowCmd_> arm_sdk = writer<LowCmd_>(domain, publisher, "rt/arm_sdk");
     std::array<Sender<MotorCmds_>, 2> digits{{writer<MotorCmds_>(domain, publisher, "rt/brainco/left/cmd"),
                                               writer<MotorCmds_>(domain, publisher, "rt/brainco/right/cmd")}};
     Reading sample;
     LowCmd_ cmd{};
-    bool enabled = false, seen = false;
+    bool enabled = false, seen = false, lower_active = false;
+    std::atomic_bool sdk_active{false};
     uint8_t machine = 0;
     uint32_t tick = 0;
     int64_t previous_ns = 0;
     double previous_take = -INFINITY;
     double battery_t = -INFINITY, last_hand = -INFINITY;
+    Gait gait_;
 
   public:
     bool simulation() const override { return false; }
+    Gait *gait() override { return &gait_; }
     std::optional<Reading> poll() override {
         for (const auto &x : bms.take())
             if (x.info().valid() && x.data().soc() <= 100) {
@@ -150,7 +181,8 @@ class Dds final : public Device {
                 continue;
             if (seen && (uint32_t(s.tick() - tick) > 0x7fffffff || stamp <= sample.body.stamp))
                 throw std::runtime_error("feedback_out_of_order");
-            if (s.mode_pr() != 0 || (enabled && machine != s.mode_machine()) || s.crc() != crc(s))
+            if (s.mode_pr() != 0 || ((enabled || sdk_active) && machine != s.mode_machine()) ||
+                s.crc() != crc(s))
                 throw std::runtime_error("feedback_invalid");
             std::array<double, 29> joints;
             Arm q, dq;
@@ -210,24 +242,24 @@ class Dds final : public Device {
         switcher.SetTimeout(1.0f);
         switcher.Init();
         std::string form, name;
-        if (!authorized() || switcher.CheckMode(form, name) != 0)
+        if (sdk_active || gait_.status().switching || !authorized() || switcher.CheckMode(form, name) != 0)
             return false;
         if (name.empty())
             return authorized();
-        if (!authorized() || switcher.ReleaseMode() != 0)
-            return false;
-        // Never repeat a release after an ambiguous result, or across a change of authority.
-        for (unsigned i = 0; i < 10; i++) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            if (!authorized() || switcher.CheckMode(form, name) != 0)
-                return false;
-            if (name.empty())
-                return authorized();
-        }
+        // A headset reconnect or an arm activation cannot release the walking controller.
+        // Only an explicit supported handoff in damp mode can release sport.
         return false;
     }
+    bool activate_arms_only() override {
+        if (!activate())
+            return false;
+        for (int i = 0; i < 15; ++i)
+            cmd.motor_cmd()[i].mode(0);
+        return true;
+    }
     bool activate() override {
-        if (enabled || !seen || !fresh(monotonic(), sample.body.stamp, .1))
+        if (enabled || sdk_active || gait_.status().switching || !seen ||
+            !fresh(monotonic(), sample.body.stamp, .1))
             return false;
         cmd.mode_pr(0);
         cmd.mode_machine(machine);
@@ -243,10 +275,19 @@ class Dds final : public Device {
         }
         return enabled = true;
     }
+    bool disarm_low() override {
+        if (!enabled || sdk_active)
+            return false;
+        enabled = false;
+        lower_active = false;
+        cmd = LowCmd_{};
+        return true;
+    }
     bool write(Output &out, WriteTrace &trace) override {
         double t = monotonic();
         trace.stage = "driver_disabled";
-        if (!enabled)
+        const auto gait = gait_.status();
+        if (!seen || gait.switching || (out.arm_sdk ? enabled : (!enabled || sdk_active || (gait.known && !gait.low))))
             return false;
         trace.stage = "arm_feedback_expired";
         if (!fresh(t, sample.body.stamp, .1))
@@ -256,23 +297,88 @@ class Dds final : public Device {
         if (!positions)
             return false;
         out.q = *positions;
+        LowCmd_ packet{};
+        if (out.waist && (!out.arm_sdk || out.lower))
+            return false;
+        if (out.arm_sdk) {
+            trace.stage = "arm_sdk_authority";
+            if (out.lower || (out.source != "manual" && out.source != "hold") ||
+                !(out.arm_weight >= 0 && out.arm_weight <= 1))
+                return false;
+            if (out.arm_weight > 0 && !gait.sdk_authority)
+                return false;
+            // The G1-29 high-level SDK blends 14 arms + 3 waist axes with
+            // slot 29. Never populate the twelve leg slots on this topic.
+            if (out.waist && out.arm_weight > 0) {
+                trace.stage = "waist_command_bounds";
+                if (!sample.body.joints)
+                    return false;
+                for (int k = 0; k < 3; ++k) {
+                    const int id = 12 + k;
+                    const auto &axis = manual_joints[id];
+                    const float target = static_cast<float>(out.waist->at(k));
+                    const double measured = sample.body.joints->at(id);
+                    const double deg = manual_to_deg(id, target);
+                    if (!(deg >= axis.min_deg && deg <= axis.max_deg &&
+                          std::abs(target - measured) <= .12))
+                        return false;
+                    auto &waist = packet.motor_cmd()[id];
+                    waist.q(target);
+                    waist.dq(0.f);
+                    waist.tau(0.f);
+                    // Match the G1-29 regular gait controller's waist gains
+                    // (observed on rt/lowcmd) throughout the SDK blend.
+                    waist.kp(200.f);
+                    waist.kd(5.f);
+                }
+            }
+            packet.motor_cmd()[29].q(static_cast<float>(out.arm_weight));
+        } else {
+            packet = cmd;
+            trace.stage = "lower_command_bounds";
+            if ((out.lower || lower_active) && !set_lower(packet, sample.body, out))
+                return false;
+        }
         for (size_t i = 0; i < out.q.size(); i++) {
-            auto &m = cmd.motor_cmd()[15 + i];
+            auto &m = packet.motor_cmd()[15 + i];
             m.q(out.q[i]);
             m.tau(out.effort[i]);
             m.dq(0);
+            if (out.arm_sdk) {
+                m.kp(i % 7 >= 4 ? 40.f : 60.f);
+                m.kd(1.5f);
+            }
         }
-        cmd.crc(crc(cmd));
+        if (!out.arm_sdk)
+            packet.crc(crc(packet));
         if (!(monotonic() < out.valid_until)) {
             trace.stage = "command_expired";
             trace.expired_before_send = true;
             return false;
         }
-        trace.stage = "arm_dds";
+        trace.stage = out.arm_sdk ? "arm_sdk_dds" : "arm_dds";
         try {
-            arms.write(cmd);
+            if (out.arm_sdk) {
+                // A transport timeout can be ambiguous. Require a successful
+                // zero-weight write before a later low-level activation.
+                if (out.arm_weight > 0)
+                    sdk_active = true;
+                arm_sdk.write(packet);
+                sdk_active = out.arm_weight > 0;
+            } else {
+                if (out.lower)
+                    lower_active = true;
+                arms.write(packet);
+                cmd = packet;
+                if (lower_active && !out.lower) {
+                    for (int i = 0; i < 15; ++i)
+                        trace.frozen_lower[i] = cmd.motor_cmd()[i].q();
+                    trace.froze_lower = true;
+                }
+                lower_active = out.lower.has_value();
+            }
         } catch (const dds::core::TimeoutError &) {
-            trace.stage = "arm_dds_timeout";
+            trace.stage = out.arm_sdk ? "arm_sdk_dds_timeout" : "arm_dds_timeout";
             trace.transport_timeout = true;
             return false;
         }
@@ -282,7 +388,8 @@ class Dds final : public Device {
             trace.late_completion = true;
             return false;
         }
-        if (out.hands && (out.source == "vision" || out.source == "api") && t - last_hand >= .01) {
+        if (out.hands && (out.source == "vision" || out.source == "api" || out.source == "manual") &&
+            t - last_hand >= .01) {
             // Leave room for the first DDS call (10 ms maximum blocking time) before
             // committing to the pair. A partial publication still requires a stop.
             const double before_hands = monotonic();
@@ -307,8 +414,12 @@ class Dds final : public Device {
                 MotorCmds_ h;
                 h.cmds().resize(6);
                 for (size_t j = 0; j < 6; j++) {
-                    h.cmds()[j].q(out.hands->at(i)[j]);
-                    h.cmds()[j].dq(1.);
+                    const bool stop = out.finger_stops & (1u << (6*i+j));
+                    // The bridge consumes the paired mode/sentinel. Older
+                    // gates reject negative speed instead of targeting q.
+                    h.cmds()[j].mode(stop ? 0x53 : 0);
+                    h.cmds()[j].q(stop ? 0.f : out.hands->at(i)[j]);
+                    h.cmds()[j].dq(stop ? -1.f : 1.f);
                 }
                 if (!(monotonic() < out.valid_until)) {
                     trace.stage = "hand_command_expired";

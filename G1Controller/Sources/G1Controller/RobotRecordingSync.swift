@@ -15,14 +15,15 @@ struct RobotRecordingItem: Decodable, Identifiable, Sendable {
     let frames: [String: Int]
     let samples: Int
     let complete: Bool
-    var emergency: Bool { kind == "emergency" }
-    var label: String { emergency ? "急停保存" : "机载录制" }
+    var episodeKind: RobotEpisode.Kind? { RobotEpisode.Kind(rawValue: kind) }
+    var emergency: Bool { episodeKind == .emergency }
+    var label: String { episodeKind?.label ?? "未知录制" }
     var origin: String { RobotEpisode.origin(for: source) }
     var hasData: Bool { samples > 0 || fileCount > 3 }
     var fileCount: Int { 3 + frames.values.reduce(0, +) }
 
     func validate() throws {
-        guard ["manual", "emergency"].contains(kind), (0..<1e11).contains(created),
+        guard episodeKind != nil, episodeKind != .live || source == "mac_live", (0..<1e11).contains(created),
               (0..<1e8).contains(duration), source.count <= 128,
               samples >= 0, samples <= 100_000_000,
               frames.count == TapeStore.cameras.count,
@@ -202,22 +203,33 @@ actor RobotRecordingCache {
 // Browsing is metadata-only. A user action freezes a batch of IDs from the
 // current session, and only that batch can issue file requests.
 @MainActor final class RobotRecordingSync: ObservableObject {
+    // Capture exactly the PC2 rows and download state shown in the confirmation.
+    // The SSH operation accepts UUIDs only, never a filename from the catalog.
+    struct TrashRequest {
+        let items: [RobotRecordingItem]
+        let downloaded: Set<UUID>
+        let runtime: Int
+        fileprivate let revision: UUID
+    }
+
     @Published private(set) var items = [RobotRecordingItem]()
     @Published var selection = Set<UUID>()
     @Published private(set) var loading = false
+    @Published private(set) var trashing = false
     @Published private(set) var activeID: UUID?
     @Published private(set) var status: String?
     @Published private(set) var progress = 0.0
     @Published private(set) var listError: String?
     @Published private(set) var failures = [UUID: String]()
     var connected: Bool { fetch != nil }
-    var busy: Bool { loading || activeID != nil }
+    var busy: Bool { loading || activeID != nil || trashing }
     var failed: Bool { listError != nil || !failures.isEmpty }
 
     private let cache: RobotRecordingCache
     @Published private var fetch: RobotRecordingFetch?
     private var operation: Task<Void, Never>?
     private var session = UUID()
+    private(set) var revision = UUID()
 
     init(root: URL = TapeStore.root.deletingLastPathComponent().appending(path: "RobotSync")) {
         cache = RobotRecordingCache(root: root)
@@ -230,10 +242,12 @@ actor RobotRecordingCache {
 
     func disconnect() {
         session = UUID()
+        revision = UUID()
         operation?.cancel()
         operation = nil
         fetch = nil
         loading = false
+        trashing = false
         activeID = nil
         items = []
         selection = []
@@ -247,6 +261,7 @@ actor RobotRecordingCache {
     func refresh(archive: RecordingLibrary) -> Task<Void, Never>? {
         guard let fetch, !busy else { return nil }
         let generation = session
+        revision = UUID()
         loading = true
         listError = nil
         status = nil
@@ -263,6 +278,55 @@ actor RobotRecordingCache {
                 listError = Self.message(error)
             }
             loading = false
+            operation = nil
+        }
+        return operation
+    }
+
+    func requestTrash(_ ids: Set<UUID>, downloaded: Set<UUID>, runtime: Int?) -> TrashRequest? {
+        guard let runtime, connected, !busy, listError == nil, !ids.isEmpty else { return nil }
+        let batch = items.filter { ids.contains($0.id) }
+        guard batch.count == ids.count else { return nil }
+        return TrashRequest(items: batch, downloaded: downloaded.intersection(ids),
+                            runtime: runtime, revision: revision)
+    }
+
+    @discardableResult
+    func trash(_ request: TrashRequest, downloaded: Set<UUID>, runtime: Int?,
+               move: @escaping @MainActor (UUID, Int) async throws -> Void) -> Task<Void, Never>? {
+        guard connected, !busy, listError == nil, revision == request.revision,
+              runtime == request.runtime,
+              downloaded.intersection(request.items.map(\.id)) == request.downloaded else { return nil }
+        let generation = session
+        // Consume the confirmation even if a reply is lost. Never retry a move.
+        revision = UUID()
+        trashing = true
+        status = "正在移到机器人废纸篓…"
+        operation = Task {
+            let count = request.items.count
+            for (index, item) in request.items.enumerated() {
+                guard generation == session else { return }
+                status = "正在移到机器人废纸篓 · \(index + 1)/\(count)"
+                do {
+                    try Task.checkCancellation()
+                    try await move(item.id, request.runtime)
+                    guard generation == session else { return }
+                    items.removeAll { $0.id == item.id }
+                    selection.remove(item.id)
+                    failures[item.id] = nil
+                } catch {
+                    guard generation == session else { return }
+                    let issue = error is LinkError ? Self.message(error) :
+                        ((error as? LocalizedError)?.errorDescription ?? "未收到机载删除确认。")
+                    listError = issue + "请刷新清单核对。"
+                    status = "已确认移入 \(index) 条。第 \(index + 1) 条未确认，已停止删除。"
+                    break
+                }
+            }
+            if listError == nil {
+                status = "已将 \(count) 条录制移到机器人废纸篓。本机资料库未改动。"
+            }
+            trashing = false
             operation = nil
         }
         return operation

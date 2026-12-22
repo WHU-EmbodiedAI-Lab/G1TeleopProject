@@ -19,6 +19,7 @@ G1Controller 可查看机器人状态、控制录制、启用双臂和请求急�
 | 路径 | 方法与角色 | 请求 |
 | --- | --- | --- |
 | `/v1/status` | GET，Mac 或 API | 无请求体，按角色返回状态 |
+| `/v1/mac/resume` | POST，Mac | 提交 `runtime_id`、`epoch` 和 `sample`，只解除当次普通软件急停 |
 | `/v1/mac/stop` | POST，Mac | 空 JSON 对象 `{}`，客户端使用单独的优先会话，无需申请监督 |
 | `/v1/mac/activate` | POST，Mac | 空 JSON 对象 `{}`，请求一次性启用双臂控制器，替代头显首次跟随 |
 | `/v1/mac/record/{start,stop,list,read}` | POST，Mac | 控制或读取[机载录制](EPISODES.md) |
@@ -26,7 +27,7 @@ G1Controller 可查看机器人状态、控制录制、启用双臂和请求急�
 - **查看状态。** 状态中 `mac_stop_only=true`、`supervision_required=false`。字段 `mac_online=false` 表示没有旧式监督心跳。Mac 的连接情况以客户端实际收到的状态为准。查询不会改变跟随代次，Mac 断开不会触发监督超时。
 - **急停。** 在 Mac 点「急停并保持」或在应用前台 0.5 秒内连按两次空格。急停使当前动作失效，机载端尝试保持双臂并拒绝新动作。正常受理时 `mode=stopped`、`locked=true`、`reason=mac_stop`。已有故障时保留原停止原因。实际持位另看 `hold_confirmed`。断开和重连不会自动恢复动作。Mac 无恢复入口。
 - **启用双臂。** `can_activate_arms=true` 时（服务重启、首次开机或双臂尚未初始化），Mac 可发一次 `POST /v1/mac/activate` 请求启用双臂控制器。状态中 `activation_pending=true` 表示已受理，`runtime_ready=true` 表示初始化完成。启用后双臂持位，不发送任何动作；随后 API 或头显按交接规则接管。急停、故障或头显正在跟随/回位时拒绝该请求。头显「开始跟随」仍可正常接管，此请求不取代头显控制权。
-- **恢复待命。** `can_resume` 表示机载端是否允许头显处理本次软件急停（Mac 的 `mac_stop` 或头显的 `vision_stop_emergency`）。双臂未启动或持位已确认且机载条件满足时，由现场操作员在[头显](VISION.md)点「恢复待命」。成功后状态变为 `mode=vision`、`reason=vision_resume`，代次更新。需要重新准备双手并手动开始跟随。此操作不能解除维护或故障停止。
+- **恢复待命。** `can_resume` 表示机载端是否允许恢复本次软件急停（Mac 的 `mac_stop` 或头显的 `vision_stop_emergency`）。双臂未启动或持位已确认且机载条件满足时，由现场操作员在支持 `mac_resume_supported` 的 Mac 连接中点「解除急停」，或在[头显](VISION.md)点「恢复待命」。成功后状态变为 `mode=vision`、`reason=mac_resume` 或 `vision_resume`，代次更新。正常换版停服时，未解除的软件急停通过私有目录下的 `software-stop.lock` 保留，恢复时不会重放在途目标。需要重新准备双手并手动开始跟随。此操作不能解除维护或故障停止。
 - **拒绝旧操作。** 旧 Mac 客户端即使持有有效凭据，申请监督、发送心跳、释放监督、切换模式、复位或重启都会收到 403。这些限制只针对旧的 Mac 操作。头显和 API 按以下规则交接。
 
 正常响应为 200。服务在 Mac 成功响应中附加 `X-G1-Api-Traffic`，依次为实例标识、累计接收字节、累计发送字节和请求次数，逗号分隔。客户端根据状态查询计算增量。认证或角色错误返回 401 或 403，冲突可返回带 `error` 字段的 409，例如 `stale_epoch`。

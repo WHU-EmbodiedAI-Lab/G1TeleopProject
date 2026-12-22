@@ -6,11 +6,12 @@
 
 namespace g1 {
 
-// Stage C single-view adapter. It has no access to a controller, actuator or socket.
-// The server supplies the original acquisition time and retains the observation.
+// The Stage C numeric adapter uses one statistics profile per model. The
+// server binds the original camera set and acquisition time to the observation.
 class N17 {
   public:
     explicit N17(std::string stats_path);
+    bool learned_finger(std::size_t index) const;
     nlohmann::json observe(const nlohmann::json &state, const std::string &image_id,
                            double acquired_monotonic) const;
     nlohmann::json assess(const nlohmann::json &observation, const nlohmann::json &prediction,

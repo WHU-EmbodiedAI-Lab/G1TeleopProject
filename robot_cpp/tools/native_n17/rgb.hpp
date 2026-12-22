@@ -47,22 +47,28 @@ inline Bytes crop(const Bytes &src) {
     return out;
 }
 
-inline Bytes expand(const Bytes &src, int size, int stride, int offset) {
+inline Bytes expand(const Bytes &src, int size, int stride, int offset, int outWidth = 256,
+                    int cropWidth = 0, int startX = 0) {
     // Upsampling by area uses two taps per axis with 11-bit coefficients.
     struct Tap {
         int i, j, u, v;
     };
-    std::array<Tap, 256> taps;
-    for (int k = 0; k < 256; ++k) {
-        int i = (k * size) / 256;
-        double w = std::max(0., (k + 1.) - (i + 1.) * 256. / size);
-        int v = int(std::lrint(float(w) * 2048.f));
-        taps[k] = {i + offset, std::min(i + 1, size - 1) + offset, 2048 - v, v};
-    }
-    Bytes out(256 * 256 * 3);
+    auto taps = [](int n, int output, int start) {
+        std::vector<Tap> result(output);
+        for (int k = 0; k < output; ++k) {
+            int i = (k * n) / output;
+            double w = std::max(0., (k + 1.) - (i + 1.) * output / n);
+            int v = int(std::lrint(float(w) * 2048.f));
+            result[k] = {i + start, std::min(i + 1, n - 1) + start, 2048 - v, v};
+        }
+        return result;
+    };
+    const auto xTaps = taps(cropWidth ? cropWidth : size, outWidth, cropWidth ? startX : offset);
+    const auto yTaps = taps(size, 256, offset);
+    Bytes out(outWidth * 256 * 3);
     auto *dst = out.data();
-    for (auto y : taps)
-        for (auto x : taps)
+    for (auto y : yTaps)
+        for (auto x : xTaps)
             for (int c = 0; c < 3; ++c) {
                 auto one = [&](int row, int weight) {
                     const auto *row0 = src.data() + row * stride * 3 + c;
@@ -73,19 +79,96 @@ inline Bytes expand(const Bytes &src, int size, int stride, int offset) {
     return out;
 }
 
-inline Bytes prepare(const Bytes &jpeg, const FrontRectifier *camera = nullptr) {
+inline Bytes decode(const Bytes &jpeg) {
     std::unique_ptr<void, decltype(&tjDestroy)> decoder(tjInitDecompress(), tjDestroy);
     int width = 0, height = 0, sampling = 0, color = 0;
     if (!decoder ||
         tjDecompressHeader3(decoder.get(), jpeg.data(), jpeg.size(), &width, &height, &sampling, &color) ||
         width != 1920 || height != 1080)
-        throw std::runtime_error("Invalid front JPEG");
+        throw std::runtime_error("Invalid camera JPEG");
     Bytes full(width * height * 3);
     if (tjDecompress2(decoder.get(), jpeg.data(), jpeg.size(), full.data(), width, 0, height, TJPF_RGB,
                       TJFLAG_ACCURATEDCT))
         throw std::runtime_error("JPEG decode failed");
+    return full;
+}
+
+inline Bytes prepare(const Bytes &jpeg, const FrontRectifier *camera = nullptr) {
+    Bytes full = decode(jpeg);
     if (camera)
         full = camera->rectifiedSquare(full);
     return expand(expand(crop(full), 224, 224, 0), 243, 256, 6);
+}
+
+// The three-view training loader keeps the 16:9 image. The evaluation
+// transform resizes its short side twice using INTER_AREA, with a centered
+// 95% crop in between. All three encoders see the same spatial transform.
+inline Bytes prepareWide(const Bytes &jpeg, const FrontRectifier &camera) {
+    const auto src = camera.trainingView(decode(jpeg));
+    using Weights = std::vector<std::vector<std::pair<int, float>>>;
+    auto area = [](int input, int output) {
+        Weights taps(output);
+        const double scale = double(input) / output;
+        for (int x = 0; x < output; ++x) {
+            const double l = scale * x, r = scale * (x + 1);
+            for (int i = int(l); i < input && i < r; ++i) {
+                const auto overlap = std::min(r, i + 1.) - std::max(l, double(i));
+                if (overlap > 1e-6)
+                    taps[x].emplace_back(i, float(overlap / scale));
+            }
+        }
+        return taps;
+    };
+    constexpr int w = 455, h = 256, finalWidth = 448;
+    static const auto xArea = area(640, w), yArea = area(360, h);
+    Bytes resized(w * h * 3);
+    auto pixel = [](float value) {
+        return static_cast<unsigned char>(std::clamp(std::lrint(value), 0L, 255L));
+    };
+    for (int y = 0; y < h; ++y) {
+        std::array<float, w * 3> sum{};
+        for (auto [sy, wy] : yArea[y]) {
+            const auto *row = src.data() + 640 * sy * 3;
+            for (int x = 0; x < w; ++x)
+                for (int c = 0; c < 3; ++c) {
+                    float v = 0;
+                    for (auto [sx, wx] : xArea[x])
+                        v = std::fma(wx, float(row[3 * sx + c]), v);
+                    sum[3 * x + c] = std::fma(wy, v, sum[3 * x + c]);
+                }
+        }
+        std::transform(sum.begin(), sum.end(), resized.begin() + y * w * 3, pixel);
+    }
+    const Bytes expanded = expand(resized, 243, w, 6, w, 432, 11);
+    // Qwen smart_resize rounds the width to a multiple of 32. Height
+    // already matches. Use antialiased bicubic weights at pixel centres.
+    static const auto bicubic = [] {
+        constexpr double scale = double(w) / finalWidth;
+        Weights taps(finalWidth);
+        for (int x = 0; x < finalWidth; ++x) {
+            const double center = (x + .5) * scale - .5;
+            double total = 0;
+            for (int i = std::max(0, int(std::ceil(center - 2 * scale))); i < w && i <= center + 2 * scale; ++i) {
+                const double d = std::abs(i - center) / scale;
+                const double weight = d < 1 ? (1.5 * d - 2.5) * d * d + 1.
+                                            : ((-.5 * d + 2.5) * d - 4.) * d + 2.;
+                taps[x].emplace_back(i, float(weight));
+                total += weight;
+            }
+            for (auto &tap : taps[x])
+                tap.second = float(tap.second / total);
+        }
+        return taps;
+    }();
+    Bytes out(finalWidth * h * 3);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < finalWidth; ++x)
+            for (int c = 0; c < 3; ++c) {
+                float v = 0;
+                for (auto [sx, wx] : bicubic[x])
+                    v = std::fma(wx, float(expanded[3 * (y * w + sx) + c]), v);
+                out[3 * (y * finalWidth + x) + c] = pixel(v);
+            }
+    return out;
 }
 } // namespace retina

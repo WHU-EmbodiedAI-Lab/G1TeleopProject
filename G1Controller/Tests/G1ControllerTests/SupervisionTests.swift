@@ -62,6 +62,9 @@ private actor MonitorProbe: BridgeSession {
                 state.reason = "startup"
             }
             if scenario != .delivered { throw URLError(.timedOut) }
+        case .resume:
+            XCTFail("Monitoring and stop delivery must never resume automatically")
+            throw LinkError.invalid
         case .activate:
             XCTAssertTrue(action.body?.isEmpty == true)
             state.runtimeReady = true

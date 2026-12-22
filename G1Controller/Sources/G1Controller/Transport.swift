@@ -1,13 +1,14 @@
 import Foundation
 
 enum Mode: String, Codable, CaseIterable, Identifiable {
-    case hold, vision, api, stopped
+    case hold, vision, api, manual, stopped
     var id: String { rawValue }
     var title: String {
         switch self {
         case .hold: "原位保持"
         case .vision: "Vision Pro"
         case .api: "VLA / API"
+        case .manual: "手动关节控制"
         case .stopped: "已停止接收动作"
         }
     }
@@ -16,6 +17,7 @@ enum Mode: String, Codable, CaseIterable, Identifiable {
         case .hold: "pause.fill"
         case .vision: "visionpro"
         case .api: "chevron.left.forwardslash.chevron.right"
+        case .manual: "switch.2"
         case .stopped: "stop.fill"
         }
     }
@@ -34,6 +36,9 @@ struct OnboardRecorder: Codable, Equatable {
     var error: String
     var emergencyError: String
     var lastEmergencyId: String?
+    var liveFlushing: Bool?
+    var liveError: String?
+    var lastLiveId: String?
     var converting: Bool?
     var captureErrors: Int?
 }
@@ -78,15 +83,17 @@ struct Snapshot: Codable, Equatable {
     var returning: Bool?, homeCustom: Bool?, holdErrorRad: Double?, runtimeReady: Bool?
     var holdErrorJoint: String?, holdErrorLimitRad: Double?
     var holdSpeedJoint: String?, holdSpeedRadS: Double?, holdSpeedLimitRadS: Double?
-    var moving: Bool?, activationPending: Bool?
+    var moving: Bool?, activationPending: Bool?, canActivateArms: Bool?
     var movePreset: String?
     var modelResetPending: Bool?
+    var modelPoseWarning: Bool?
     // Protocol compatibility only. A Mac never claims or renews a control session.
     var supervisionRequired: Bool?
     var visionIndependent: Bool?
     var macStopOnly: Bool?
-    // Availability and recovery are reported by PC2. Neither grants a Mac command.
+    // canResume alone can refer to headset-only recovery on older bridges.
     var apiAvailable: Bool?, canResume: Bool?
+    var macResumeSupported: Bool?
     var restartPending: Bool?, runtimeId: Int?
     var trackingHold: Bool?, trackingRecovery: Bool?
 
@@ -155,6 +162,7 @@ enum MoveTarget: Sendable {
 // The two read paths share a GET endpoint. The API role uses a separate token.
 enum MacRequest: Sendable {
     case status, sample, stop, activate
+    case resume(runtime: Int, epoch: Int, sample: Int)
     case apiTarget(epoch: Int, sample: Int, seq: Int, q: [Double])
     case apiMove(epoch: Int, sample: Int, target: MoveTarget)
 
@@ -166,6 +174,7 @@ enum MacRequest: Sendable {
         switch self {
         case .status, .sample: "status"
         case .stop: "mac/stop"
+        case .resume: "mac/resume"
         case .activate: "mac/activate"
         case .apiTarget: "api/target"
         case .apiMove: "api/move"
@@ -176,6 +185,8 @@ enum MacRequest: Sendable {
         switch self {
         case .status, .sample: nil
         case .stop, .activate: [:]
+        case .resume(let runtime, let epoch, let sample):
+            ["runtime_id": runtime, "epoch": epoch, "sample": sample]
         case .apiTarget(let epoch, let sample, let seq, let q):
             ["epoch": epoch, "sample": sample, "seq": seq, "q": q]
         case .apiMove(let epoch, let sample, .joints(let q)):
@@ -232,8 +243,14 @@ struct RobotLink: BridgeSession {
         return try await recordRequest(action, body: body, download: true)
     }
     func setRecording(_ start: Bool, runtime: Int) async throws -> Snapshot {
+        try await recordingCommand(start ? "start" : "stop", runtime: runtime)
+    }
+    func saveLive(runtime: Int) async throws -> Snapshot {
+        try await recordingCommand("live", runtime: runtime)
+    }
+    private func recordingCommand(_ action: String, runtime: Int) async throws -> Snapshot {
         let data = try JSONSerialization.data(withJSONObject: ["runtime_id": runtime])
-        let response = try await recordRequest(start ? "start" : "stop", body: data, download: false)
+        let response = try await recordRequest(action, body: data, download: false)
         let snapshot = try Snapshot.decode(response)
         guard snapshot.runtimeId == runtime else { throw LinkError.invalid }
         return snapshot
@@ -256,6 +273,30 @@ struct RobotLink: BridgeSession {
                                     ? code : "HTTP \(http.statusCode)")
         }
         return data
+    }
+    func manualRequest(_ path: String, body: Data) async throws -> (Int, Data) {
+        let base = "/v1/manual/"
+        guard ["status","mode","retake","joint","move","jog","keepalive","vla","pose","hold","stop","estop"].contains(where: { base + $0 == path }),
+              let url = URL(string: "http://127.0.0.1:\(port)" + path) else { throw LinkError.invalid }
+        var request = URLRequest(url: url)
+        if path != base + "status" {
+            request.httpMethod = "POST"
+            request.httpBody = body.isEmpty ? Data("{}".utf8) : body
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        let release: Bool
+        if path == base + "jog", let fields = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
+            release = ["forward", "left", "turn"].allSatisfy { (fields[$0] as? Int) == 0 }
+        } else if path == base + "vla", let fields = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
+            release = fields["enabled"] as? Bool == false
+        } else {
+            release = false
+        }
+        let urgent = path == base + "stop" || path == base + "estop" || path == base + "hold" || release
+        let (data, response) = try await (urgent ? prioritySession : mainSession).data(for: request)
+        guard let http = response as? HTTPURLResponse, data.count <= 65536 else { throw LinkError.invalid }
+        return (http.statusCode, data)
     }
     func send(_ action: MacRequest) async throws -> Snapshot {
         let url = URL(string: "http://127.0.0.1:\(port)/v1/\(action.route)")!

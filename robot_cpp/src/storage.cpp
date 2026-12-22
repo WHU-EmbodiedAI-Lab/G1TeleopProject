@@ -27,6 +27,7 @@ constexpr char pose_file[] = "arm-home.json";
 constexpr char custom_pose_file[] = "arm-home-custom.json";
 constexpr char custom_schema[] = "g1.arm-home.v1";
 constexpr char review[] = "operator-review.lock";
+constexpr char emergency[] = "software-stop.lock";
 
 void osError(const char *reason) { throw std::system_error(errno, std::generic_category(), reason); }
 struct File {
@@ -386,6 +387,43 @@ void Storage::clear_lock() {
     PrivateDir dir(dir_);
     if (unlinkat(dir.fd, review, 0))
         osError("clear review marker");
+    dir.sync();
+}
+
+string Storage::saved_emergency() const {
+    std::lock_guard lock(mutex_);
+    PrivateDir dir(dir_);
+    File file(openat(dir.fd, emergency, inputFlags));
+    if (file.fd < 0) {
+        if (errno == ENOENT)
+            return {};
+        osError("read software stop");
+    }
+    auto value = file.readExact(file.info(), 32, false);
+    if (value != "mac_stop\n" && value != "vision_stop_emergency\n")
+        throw std::runtime_error("Invalid software stop marker");
+    value.pop_back();
+    return value;
+}
+void Storage::keep_emergency(const string &reason) {
+    if (reason != "mac_stop" && reason != "vision_stop_emergency")
+        throw std::invalid_argument("Invalid software stop");
+    std::lock_guard lock(mutex_);
+    PrivateDir dir(dir_);
+    File file(openat(dir.fd, emergency, outputFlags, 0600));
+    if (file.fd < 0) {
+        if (errno == EEXIST)
+            return;
+        osError("save software stop");
+    }
+    file.writeAll(reason + "\n");
+    dir.sync();
+}
+void Storage::clear_emergency() {
+    std::lock_guard lock(mutex_);
+    PrivateDir dir(dir_);
+    if (unlinkat(dir.fd, emergency, 0))
+        osError("clear software stop");
     dir.sync();
 }
 

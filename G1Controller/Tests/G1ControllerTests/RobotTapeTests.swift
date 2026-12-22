@@ -87,6 +87,39 @@ final class RobotTapeTests: XCTestCase {
         XCTAssertEqual(copy, edited)
     }
 
+    @MainActor func testTrashLocalCopyPreservesSourceAndAllowsRedownload() async throws {
+        let root = try workspace()
+        let local = root.appending(path: "library")
+        let source = try episode(root)
+        let bin = root.appending(path: "trash")
+        let archive = RecordingLibrary(root: local) { folder in
+            try FileManager.default.moveItem(at: folder, to: bin)
+        }
+        let tape = try await archive.ingestRobot(source)
+        await archive.moveToTrash(tape, nextSelection: nil)
+        XCTAssertNil(archive.selection)
+        XCTAssertTrue(archive.robotRecordingIDs.isEmpty)
+        XCTAssertTrue(try TapeStore.list(local).isEmpty)
+        XCTAssertEqual(try TapeStore.read(Tape.self, bin.appending(path: "tape.json")), tape)
+        let downloaded = try await archive.ingestRobot(source)
+        XCTAssertEqual(downloaded.id, tape.id)
+        XCTAssertTrue(archive.hasRobotRecording(tape.id))
+    }
+
+    @MainActor func testFailedTrashKeepsSelectionAndFiles() async throws {
+        let root = try workspace()
+        let local = root.appending(path: "library")
+        let source = try episode(root)
+        let archive = RecordingLibrary(root: local) { _ in throw TapeError.invalid }
+        let tape = try await archive.ingestRobot(source)
+        await archive.moveToTrash(tape, nextSelection: nil)
+        XCTAssertEqual(archive.selection, tape.id)
+        XCTAssertEqual(archive.tapes, [tape])
+        XCTAssertEqual(try TapeStore.list(local), [tape])
+        XCTAssertNil(archive.trashing)
+        XCTAssertNotNil(archive.notice)
+    }
+
     func testManualRecordingDoesNotInventMissingCameras() throws {
         let root = try workspace()
         let source = try episode(root, kind: "manual", partial: true)

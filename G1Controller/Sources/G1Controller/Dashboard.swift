@@ -117,7 +117,7 @@ struct Dashboard: View {
                             }
                         }
                         OnboardRecordPanel()
-                        if app.monitoring { N17Panel() }
+                        N17Panel(manual: app.manual)
                         ArmPanel()
                         if app.monitoring, app.preview || !app.simulated { TrafficSummary() }
                     }.padding(1)
@@ -202,7 +202,7 @@ private struct ArmPanel: View {
                     .buttonStyle(EmergencyStopStyle())
                     .disabled(!app.monitoring || app.awaitingStop)
                     .accessibilityLabel(app.awaitingStop ? "急停待确认" : "急停并保持")
-                    Text("软件持位仅限双臂，无法替代硬件急停。")
+                    Text("软件急停会锁定动作指令。现场请保留硬件急停。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -214,11 +214,6 @@ private struct OnboardRecordPanel: View {
     @EnvironmentObject var app: Console
     private var recorder: OnboardRecorder? { app.snapshot?.recorder }
     private var recording: Bool { recorder?.recording == true }
-    private var canToggle: Bool {
-        app.recordingLink != nil && app.snapshot?.validRuntime != nil && recorder != nil &&
-        !app.awaitingStop && !app.updatingRecorder && recorder?.flushing != true &&
-        (recording || recorder?.converting != true)
-    }
 
     var body: some View {
         Panel {
@@ -232,7 +227,7 @@ private struct OnboardRecordPanel: View {
                             .frame(minWidth:88,minHeight:22)
                     }
                     .buttonStyle(.borderedProminent).tint(recording ? Color.red : Color.accentColor)
-                    .disabled(!canToggle)
+                    .disabled(!app.canToggleRecording)
                     .help("与 Vision Pro 共用机载录制，保存到 PC2")
                 }
                 Text("29 轴关节 · 双手电机与触觉 · 三路原始视频")
@@ -240,7 +235,7 @@ private struct OnboardRecordPanel: View {
                 if let r = recorder {
                     HStack {
                         StatusDot(r.emergencyFlushing ? "急停保存中" :
-                            "急停缓存 \(Int(min(30, max(0, r.bufferSeconds.rounded()))))/30 秒",
+                            "滚动缓存 \(Int(min(30, max(0, r.bufferSeconds.rounded()))))/30 秒",
                             r.emergencyFlushing ? .orange : .secondary)
                         Spacer()
                         if recording {
@@ -325,6 +320,7 @@ struct TelemetryPanel: View {
         if s.locked || s.fatal == true || s.visionFollowing || s.isReturning {
             return StatusDot("未启用",.secondary)
         }
+        if s.mode == .manual { return StatusDot("手动控制",.accentColor) }
         if s.apiOnline { return StatusDot("接收中",.green) }
         if s.apiAvailable == true { return StatusDot("可接入",.accentColor) }
         let legacy = s.apiAvailable == nil && s.mode == .api

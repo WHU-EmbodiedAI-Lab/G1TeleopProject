@@ -1,15 +1,80 @@
 # GR00T N1.7 Stage C 原生推理
 
-`g1_stage_c` 是与控制服务隔离的 C++17 程序，可运行在 PC2 或笔记本。它按所选后端加载单侧、固定指令的模型，处理前向 USB 图像和 26 维状态。推理进程不需要 Python。权重准备、ONNX 或 TorchScript 导出及离线差分仍需[原实验环境](../../docs/N17.md#模型来源和输入)。
+`g1_stage_c` 是与控制服务隔离的 C++17 程序，可运行在 PC2 或笔记本。它按模型清单处理前向图像或[头部和双腕三路图像](#checkpoint-12000)、语言指令和 26 维上肢状态。推理进程不需要 Python。权重准备、ONNX 或 TorchScript 导出及离线差分仍需[原实验环境](../../docs/N17.md#模型来源和输入)。
 
 | 场景 | 构建选项 | 模型目录必需文件 |
 | --- | --- | --- |
 | 机器人本地或带 NVIDIA GPU 的笔记本 | `G1_WITH_TENSORRT=ON` | `manifest.json`、目标主机生成的 `stage_c.plan` |
 | Mac MPS 或 CUDA LibTorch | 默认构建 `tools/native_n17` | `manifest.json`、对应后端的 `stage_c.pt` |
+| PC2 三相机 checkpoint-12000 | LibTorch CUDA | 每侧各有 `manifest.json`、`stage_c.pt`、`n17_stats.json` |
 
-每个构建只包含一种推理后端。模型文件须来自可信来源，保留在仓库外。下列命令在 `robot_cpp/` 运行。`LAB` 是包含 `G1Cola`、`gr00t-n17-mac` 的私有实验根目录。输出目录须为新目录，左右手分别导出。
+每个构建只包含一种推理后端。模型文件须来自可信来源，保留在仓库外。下列命令在 `robot_cpp/` 运行。`LAB` 是包含 `G1Cola`、`gr00t-n17-mac` 的私有实验根目录。输出目录须为新目录。三相机模型一次导出左右两个任务，单图模型按侧导出。
 
 ![原生推理流程](../../docs/images/inference.svg)
+
+## checkpoint-12000
+
+这版模型在 PC2 用 LibTorch CUDA 运行。按头部广角、左手腕、右手腕的顺序输入三张图，模型控制双臂 14 个关节和双手 12 路电机。**训练数据使用固定骨盆**。移动模式下，原厂步态负责平衡，PC2 保持腰部三轴，平移和转向由操作员控制。先停稳再发抓取指令，装载成功和只读推理结果都不能证明实机抓取效果。
+
+### 导出三相机模型
+
+在 Mac 的 PyTorch 2.5.1 实验环境中，将 `CHECKPOINT` 指向包含权重、配置、处理器和训练统计的原始目录。使用独立输出目录，保留其他模型。
+
+```sh
+PY="$LAB/gr00t-n17-mac/simulation/.venv/bin/python"
+BASE="$HOME/.local/share/g1-stage-c"
+MODEL="$BASE/checkpoint-12000"
+"$PY" -B tools/native_n17/jetson_multiview.py \
+  --checkpoint "$CHECKPOINT" --lab-root "$LAB" --out "$MODEL"
+"$PY" -B tools/native_n17/export_language.py \
+  --checkpoint "$CHECKPOINT" \
+  --tokenizer "$LAB/gr00t-n17-mac/simulation/tokenizer/tokenizer.json" \
+  --manifest "$MODEL/right/manifest.json"
+```
+
+`left/` 和 `right/` 通过硬链接共享一份 `stage_c.pt`。导出图内置右手指令，左手清单提供 `default_instruction_b64`。用户在 G1Controller 中填写的指令优先。两份清单的 `num_images` 均为 3，两个目录的 `n17_stats.json` 应完全相同。
+
+### 安装到 PC2
+
+1. 首次安装先按 [PC2 LibTorch CUDA](#pc2-libtorch-cuda) 准备运行环境。已有 `jetson-current` 时，在停止推理后从 Mac 运行 `tools/native_n17/deploy_instructions.sh "$PC2_HOST" "$MODEL/right/manifest.json"`，更新机载执行器、入口和匹配的语言词向量表。这个脚本不部署模型和控制服务。
+2. 将整个 `checkpoint-12000` 目录传到 PC2 的 `~/.local/share/g1-stage-c/`，保留硬链接以节省空间，逐文件核对 SHA-256。校验 Mac 的 `language/tokenizer.json` 和 PC2 的 `language/<语言指纹>.bf16` 与清单匹配。
+3. 在 PC2 的 `jetson-current/camera/` 放入该机的 `front-1920x1080.json`、`left-1920x1080.json`、`right-1920x1080.json` 和 `handeye-extrinsics.json`。核实三台设备与标定编号一一对应。
+4. 更新机载控制服务。将任一侧导出的 `n17_stats.json` 复制到服务配置项 `n17_stats` 所指文件的**同一目录**，命名为 `checkpoint-12000-stats.json`。保留原单图统计文件。检查 `n17_enabled=true` 和 `calibrated_hand_ranges` 中全部 12 路手部标定。服务启动时读取统计文件，在停止任务、确认机身和四肢有独立支撑后切换服务。执行还需机载服务允许 `n17_targets`。
+
+### 核对真机输入和任务
+
+在 PC2 上使用只读模式。以下命令不发送关节目标或移动指令。
+
+```sh
+BASE="$HOME/.local/share/g1-stage-c"
+cd "$BASE/jetson-current"
+./bin/g1_stage_c --check-rig camera
+./run shadow right 5 "$BASE/checkpoint-12000/right"
+./run shadow left 5 "$BASE/checkpoint-12000/left"
+```
+
+客户端按清单选择 `GET /v2/n17/observation12000`。服务取三路原始 1920×1080 JPEG，各帧时间差及各帧与同一关节采样的时间差都须小于 50 毫秒。界面预览帧率和画质不影响模型输入。执行器核对三帧摘要与组合摘要，按各自标定生成 640×360 画面，再处理成每路 448×256 RGB。核对 `camera_spread_ms`、`model_ms`、`age_ms` 和 `executed=false`。出现 `camera_not_synchronized` 时检查三路采集时序，出现 `checkpoint_12000_unavailable` 时检查服务读取的统计文件路径。
+
+在 G1Controller 的「VLA 任务」中选择「机器人 PC2」，设置与任务侧一致的 `~/.local/share/g1-stage-c/checkpoint-12000/left` 或 `~/.local/share/g1-stage-c/checkpoint-12000/right`。路径需保留 `checkpoint-12000`，面板据此显示摆位按钮并选择三相机授权。若 Mac 已有本次部署的 `checkpoint-12000/pc2-installed.sha256` 回执，控制台首次识别时会导入两个任务。按[移动模式操作说明](../../../G1Controller/docs/ManualControl.md#一边手动移动一边让-vla-控制上肢)预热并发指令。
+
+## 自定义指令与语言资源
+
+G1Controller 1.8.1 起可以直接编辑任务中的「模型指令」。当前版本支持 `export.py` 导出的 16 层、2048 维 Qwen3-VL 单图模型、对应的 LibTorch CUDA 转换版本和上面的三相机导出。TensorRT 引擎仍只支持导出时的指令。
+
+在 Mac 上从对应原始检查点提取语言词向量表。工具会校验分词器摘要、语言权重指纹和嵌入表尺寸。目录 `~/.local/share/g1-stage-c/language/` 下只需一份 `tokenizer.json` 和每组语言权重各一份 `<语言指纹>.bf16`。左右手共用同一语言主干时无需重复导出。模型文件与语言资源应保留在私有目录中。
+
+```sh
+BASE="$HOME/.local/share/g1-stage-c"
+PY="$LAB/gr00t-n17-mac/simulation/.venv/bin/python"
+"$PY" tools/native_n17/export_language.py \
+  --checkpoint "$LAB/gr00t-n17-mac/g1-revo2/policy/checkpoint" \
+  --tokenizer "$LAB/gr00t-n17-mac/simulation/tokenizer/tokenizer.json" \
+  --manifest "$BASE/mps-right/manifest.json"
+```
+
+更新 Mac 的 `~/.local/share/g1-stage-c-mac/bin/g1_stage_c`。对于已有 `jetson-current` LibTorch 部署的 PC2，停止 VLA 后可在 Mac 上运行 `tools/native_n17/deploy_instructions.sh "$PC2_HOST"`。它通过已认证的 SSH 传输词向量表和 C++ 源码，在 PC2 编译并备份旧执行器，再切换入口。不会重启控制服务或发出运动指令。需要指定其他语言权重时，第二个参数传入对应导出目录的 `manifest.json`。
+
+控制台按单图模板编码用户文本，保留 64 个视觉词元。三相机执行器将模板展开为每路 112 个视觉词元。执行器根据清单中的 `model.language` 选择词向量表，核对模板与张量布局，在内存中按任务长度调整语言层。预热完成后通过 `instruction_active` 和 `prompt` 确认实际指令。只有收到匹配的发送请求才会向控制服务提交目标。
 
 ## PC2 LibTorch CUDA
 
@@ -45,7 +110,7 @@ for side in left right; do
 done
 ```
 
-确认显式加载了 `libtorch_cuda.so`，基准误差与机载日志符合预期，标定编号一致，诊断回执均为 `executed=false`。空闲时将 `~/.local/share/g1-stage-c/jetson-current` 指向已验证的版本目录。版本目录保留原路径，便于回退。控制台手动执行时传入左右手、epoch、runtime_id，SSH 会话结束时终止子进程。机载服务独立仲裁目标。请先核对支撑、净空、持位和首步偏差。
+确认显式加载了 `libtorch_cuda.so`，基准误差与机载日志符合预期，标定编号一致，诊断回执均为 `executed=false`。空闲时将 `~/.local/share/g1-stage-c/jetson-current` 指向已验证的版本目录。版本目录保留原路径，便于回退。G1Controller 1.8.0 及以上使用 `run prepare <side> <epoch> <runtime_id> <模型目录>`。请同时更新 Mac 和 PC2 上的 `g1_stage_c` 以及 PC2 入口 `run`。预热后执行器输出 `mode=ready`，等待同一会话的「发指令」。停止、断开 SSH 或在发送前关闭标准输入都会终止等待。旧版命令行 `--execute` 仍会直接执行，控制台不会回退到该模式。机载服务独立仲裁目标。请先核对支撑、净空、持位和首步偏差。
 
 ## TensorRT
 
@@ -116,7 +181,7 @@ Mac 回环使用 `live01` 右手样本，416 个动作值与存档一致，仿�
 
 ## 两种后端共用的只读模式
 
-主服务需配置 `n17_enabled=true` 和正确的 `n17_stats`。在已启用目标的真机服务上也可使用 `--allow-live-read-only`。客户端强制核对诊断回执 `shadow_only=true` 与 `executed=false`，只请求 `GET /v2/n17/observation` 和 `POST /v2/n17/prediction`，不发送动作。默认只接受仿真观测。真实设备还需显式 `--allow-live-read-only`。诊断使用单独的 API 令牌。前向相机冷启动约 600 ms 仍无新鲜图像时，服务端返回 `camera_unavailable`，本次请求失败。
+主服务需配置 `n17_enabled=true` 和正确的 `n17_stats`。在已启用目标的真机服务上也可使用 `--allow-live-read-only`。客户端强制核对诊断回执 `shadow_only=true` 与 `executed=false`，从 `GET /v2/n17/observation`（单图）或 `GET /v2/n17/observation12000`（三相机）读取观测，仅向 `POST /v2/n17/prediction` 提交诊断，不发送动作。默认只接受仿真观测。真实设备还需显式 `--allow-live-read-only`。诊断使用单独的 API 令牌。前向相机冷启动约 600 ms 仍无新鲜图像时，服务端返回 `camera_unavailable`，本次请求失败。
 
 ```sh
 # PC2 本地诊断示例。笔记本使用已验证的 SSH 回环转发端口 18765，并选择本机构建的程序。

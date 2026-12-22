@@ -1084,12 +1084,15 @@ void preset_feedback() {
         measured[1][5] = .061;
         r.c.hand_feedback(measured, r.t);
         r.tick();
-        assert(r.state()["reason"] != "api_move_done" && r.state()["model_reset_pending"] == true);
+        assert(r.state()["reason"] != "api_move_done");
+        assert(r.state()["model_reset_pending"] == true || r.state()["model_pose_warning"] == true);
     }
-    assert(r.state()["reason"] == "hand_reset_timeout" && !r.last.hands);
+    assert(r.state()["reason"] == "api_pose_warning" && !r.last.hands);
+    assert(r.state()["model_reset_pending"] == false && r.state()["model_pose_warning"] == true);
     measured[0].fill(.9);
     measured[1].fill(.8);
     assert(r.c.preset(r.preset_request("model"), measured, r.t).first == 200);
+    assert(r.state()["model_pose_warning"] == false);
     Hands last = measured;
     for (int i = 0; i < 100 && r.state()["moving"] == true; ++i) {
         r.f.q = r.last.q;

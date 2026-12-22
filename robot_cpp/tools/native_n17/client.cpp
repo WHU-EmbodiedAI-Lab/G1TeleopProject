@@ -1,4 +1,4 @@
-// One inference process, one backend. Only explicit --execute can submit targets.
+// Only explicit --execute or a matching dispatch after --prepare can submit targets.
 #include "engine.hpp"
 #include "front_rectifier.hpp"
 #include "rgb.hpp"
@@ -16,8 +16,10 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <memory>
+#include <poll.h>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
@@ -75,11 +77,15 @@ string read_token(const string &path) {
             "Invalid token");
     return token;
 }
+struct ResponseBuffer {
+    size_t limit;
+    string bytes;
+};
 size_t append(char *p, size_t size, size_t count, void *dest) {
-    auto &out = *static_cast<string *>(dest);
-    if (!size || count > (8 * 1024 * 1024 - out.size()) / size)
+    auto &out = *static_cast<ResponseBuffer *>(dest);
+    if (!size || count > (out.limit - out.bytes.size()) / size)
         return 0;
-    out.append(p, size * count);
+    out.bytes.append(p, size * count);
     return size * count;
 }
 J request_json(int port, const string &token, const string &route, const string &body = {}) {
@@ -90,7 +96,7 @@ J request_json(int port, const string &token, const string &route, const string 
     list = curl_slist_append(list, "Content-Type: application/json");
     list = curl_slist_append(list, "Expect:");
     std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headers(list, curl_slist_free_all);
-    string output;
+    ResponseBuffer output{(route == "observation12000" ? 24u : 8u) * 1024 * 1024, {}};
     auto curl = c.get();
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_PROXY, "");
@@ -104,7 +110,7 @@ J request_json(int port, const string &token, const string &route, const string 
     require(curl_easy_perform(curl) == CURLE_OK, "request_failed");
     long status = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-    auto response = J::parse(output, nullptr, false);
+    auto response = J::parse(output.bytes, nullptr, false);
     if (status != 200)
         throw Rejected(response, "http_" + std::to_string(status));
     require(response.is_object(), "invalid_response");
@@ -140,9 +146,13 @@ string calibration_file(const std::filesystem::path &path, const char *error) {
 
 struct Camera {
     std::unique_ptr<retina::FrontRectifier> map;
+    std::array<std::unique_ptr<retina::FrontRectifier>, 2> wrists;
     J info;
 
-    void load(const std::filesystem::path &dir, const string &expected = {}) {
+    bool three_views() const { return bool(wrists[0]) && bool(wrists[1]); }
+    const char *route() const { return three_views() ? "observation12000" : "observation"; }
+
+    void load(const std::filesystem::path &dir, const string &expected = {}, bool multi = false) {
         const char *error = "invalid_camera_intrinsics";
         try {
             const auto raw = calibration_file(dir / "front-1920x1080.json", error);
@@ -166,39 +176,114 @@ struct Camera {
             require(front.at("intrinsics_sha256") == digest && (expected.empty() || expected == id),
                     "camera_pair_mismatch");
             error = "invalid_camera_calibration";
-            map = std::make_unique<retina::FrontRectifier>(intr, ext);
+            using View = retina::FrontRectifier::View;
+            map = std::make_unique<retina::FrontRectifier>(intr, ext, "front",
+                                                           multi ? View::training_wide : View::legacy_square);
             const auto &k = intr.at("K");
             info = {{"valid", true}, {"id", id}, {"fx", k[0][0]}, {"fy", k[1][1]},
                     {"cx", k[0][2]}, {"cy", k[1][2]},
                     {"rectified_fx", intr.at("rectified_preview").at("K")[0][0]},
                     {"origin_m", map->origin()}, {"center_ray_torso", map->ray(959.5, 539.5)},
                     {"motion_validated", ext.value("motion_validated", false)}};
+            if (multi) {
+                // The controller pins the front calibration and hand-eye file.
+                // That same file binds each wrist to its own serial port,
+                // parent frame and complete intrinsics file digest.
+                for (size_t i = 0; i < wrists.size(); ++i) {
+                    const string key = i ? "right" : "left";
+                    const string port = i ? "2.1.4" : "2.1.2";
+                    const string filename = key + "-1920x1080.json";
+                    error = "invalid_camera_intrinsics";
+                    const auto data = calibration_file(dir / filename, error);
+                    const auto params = J::parse(data);
+                    require(params.at("camera") == key && params.at("port") == port &&
+                                params.at("model") == "fisheye" && params.at("image_size") == size, error);
+                    error = "invalid_camera_extrinsics";
+                    const auto &wrist = ext.at("mounts").at(key);
+                    require(wrist.at("port") == port && wrist.at("intrinsics_file") == filename, error);
+                    require(wrist.at("intrinsics_sha256") == sha256(data.data(), data.size()),
+                            "camera_pair_mismatch");
+                    wrists[i] = std::make_unique<retina::FrontRectifier>(params, ext, key, View::training_wide);
+                    info[key + "_rectified_fx"] = params.at("rectified_preview").at("K")[0][0];
+                }
+            }
         } catch (const J::exception &) {
             throw std::runtime_error(error);
         }
     }
 
-    // Diagnostic metadata is local. Keep the raw observation's image_id on the wire.
-    void describe(J &result, const retina::Bytes &rgb, bool first) const {
+    // Diagnostic metadata is local. Preserve the server's raw observation ID on the wire.
+    void describe(J &result, const J &obs, const retina::Bytes &rgb, bool first) const {
         if (map) {
             result["camera_id"] = info.at("id");
-            result["camera_view"] = "front_rectified";
+            result["camera_view"] = three_views() ? "front_left_right_rectified" : "front_rectified";
+            if (three_views()) {
+                result["num_images"] = 3;
+                result["camera_spread_ms"] = obs.at("camera_spread_ms");
+                result["profile"] = obs.at("profile");
+            }
             if (first)
                 result["model_rgb_sha256"] = sha256(rgb.data(), rgb.size());
         }
     }
 };
 
-retina::Bytes jpeg(const J &obs) {
-    const auto &text = obs.at("jpeg_base64").get_ref<const string &>();
+// A handoff invalidates the previous epoch's observations. Briefly wait
+// for a synchronized measurement in either mode. Never retry a target.
+J fetch_observation(int port, const string &token, const Camera &camera) {
+    for (int read = 0;; ++read) {
+        try {
+            return request_json(port, token, camera.route());
+        } catch (const Rejected &e) {
+            if (read >= 5 || e.fields.at("error") != "sample_unavailable")
+                throw;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+    }
+}
+
+retina::Bytes jpeg(const J &obs, const char *field, const char *id) {
+    const auto &text = obs.at(field).get_ref<const string &>();
     require(text.size() >= 4 && text.size() % 4 == 0, "Invalid JPEG encoding");
     retina::Bytes bytes(text.size() / 4 * 3);
     int n =
         EVP_DecodeBlock(bytes.data(), reinterpret_cast<const unsigned char *>(text.data()), int(text.size()));
     require(n > 2, "Invalid base64");
     bytes.resize(n - (text.back() == '=') - (text[text.size() - 2] == '='));
-    require(sha256(bytes.data(), bytes.size()) == obs.at("image_id"), "Frame hash mismatch");
+    require(sha256(bytes.data(), bytes.size()) == obs.at(id), "Frame hash mismatch");
     return bytes;
+}
+
+retina::Bytes images(const J &obs, const Camera &camera) {
+    if (!camera.three_views())
+        return retina::prepare(jpeg(obs, "jpeg_base64", "image_id"), camera.map.get());
+    require(obs.at("profile") == "checkpoint-12000", "profile_mismatch");
+    const auto &spread = obs.at("camera_spread_ms");
+    require(spread.is_number() && spread >= 0 && spread < 50, "camera_not_synchronized");
+    const char *keys[] = {"jpeg_base64", "left_jpeg_base64", "right_jpeg_base64"};
+    const char *ids[] = {"front_image_id", "left_image_id", "right_image_id"};
+    string hashes;
+    for (auto id : ids) {
+        const auto &hash = obs.at(id).get_ref<const string &>();
+        require(hash.size() == 64, "frame_hash_mismatch");
+        hashes += hash;
+    }
+    require(sha256(hashes.data(), hashes.size()) == obs.at("image_id"), "frame_hash_mismatch");
+    // Each camera owns a separate calibration map and JPEG decoder.
+    // Preserve the training order independently of completion order.
+    auto prepare = [&](size_t i) {
+        const auto &map = i ? camera.wrists[i-1] : camera.map;
+        return retina::prepareWide(jpeg(obs, keys[i], ids[i]), *map);
+    };
+    auto left = std::async(std::launch::async, prepare, 1);
+    auto right = std::async(std::launch::async, prepare, 2);
+    auto batch = prepare(0);
+    batch.reserve(3 * 256 * 448 * 3);
+    for (auto *work : {&left, &right}) {
+        auto view = work->get();
+        batch.insert(batch.end(), view.begin(), view.end());
+    }
+    return batch;
 }
 #ifdef G1_WITH_TENSORRT
 constexpr char backend[] = "tensorrt";
@@ -226,7 +311,7 @@ double count_double(const string &value) {
 
 // Deterministic test inputs. Benchmark mode never reads a token or opens a socket.
 J benchmark(StageC &engine, const g1::N17 &adapter, const J &manifest, int runs) {
-    std::vector<unsigned char> rgb(256 * 256 * 3);
+    std::vector<unsigned char> rgb((manifest.value("num_images", 1) == 3 ? 3 * 448 : 256) * 256 * 3);
     for (size_t i = 0; i < rgb.size(); ++i)
         rgb[i] = static_cast<unsigned char>((i * 37 + 13) % 256);
     StageC::State state;
@@ -281,11 +366,103 @@ struct CycleTimes {
     }
 };
 
+// The controller supplies the Qwen IDs in the same envelope as the original
+// text. Never execute the checkpoint's default task on an encoding error.
+void apply_instruction(StageC &engine, J &manifest, const string &encoded) {
+#ifdef G1_WITH_TENSORRT
+    throw std::runtime_error("instruction_incompatible");
+#else
+    require(encoded.size() >= 4 && encoded.size() <= 3200 && encoded.size() % 4 == 0, "invalid_instruction");
+    string bytes(encoded.size() / 4 * 3, '\0');
+    const auto n = EVP_DecodeBlock(reinterpret_cast<unsigned char *>(bytes.data()),
+                                   reinterpret_cast<const unsigned char *>(encoded.data()), int(encoded.size()));
+    require(n > 2, "invalid_instruction");
+    bytes.resize(n - (encoded.back() == '=') - (encoded[encoded.size() - 2] == '='));
+    const auto body = J::parse(bytes, nullptr, false);
+    require(body.is_object() && body.size() == 2 && body.contains("ids") && body.at("ids").is_array() &&
+            body.at("ids").size() >= 72 && body.at("ids").size() <= 199 &&
+            body.contains("text") && body.at("text").is_string(), "invalid_instruction");
+    const auto &text = body.at("text").get_ref<const string &>();
+    require(!text.empty() && text.size() <= 512 && text.find_first_not_of(" \n") != string::npos &&
+            text.find("<|") == string::npos && text.find("|>") == string::npos &&
+            std::none_of(text.begin(), text.end(), [](unsigned char c) { return (c < 32 && c != 10) || c == 127; }),
+            "invalid_instruction");
+    for (const auto &id : body.at("ids"))
+        require(id.is_number_integer() && id >= 0 && id < 151936, "invalid_instruction");
+    require(manifest.contains("model") && manifest.at("model").is_object() &&
+            manifest.at("model").contains("language") && manifest.at("model").at("language").is_string(),
+            "instruction_incompatible");
+    const auto &language = manifest.at("model").at("language").get_ref<const string &>();
+    require(language.size() == 64 && language.find_first_not_of("0123456789abcdef") == string::npos,
+            "instruction_incompatible");
+    const char *home = std::getenv("HOME");
+    require(home && *home == '/', "instruction_table_unavailable");
+    const string path = string(home) + "/.local/share/g1-stage-c/language/" + language + ".bf16";
+    engine.set_prompt(path, body.at("ids").get<std::vector<int64_t>>());
+    manifest["prompt"] = text;
+#endif
+}
+
+// One process owns a single prepared model. Accept exactly one complete line
+// from its supervisor, after warm-up. EOF before a command cancels preparation.
+bool wait_for_dispatch(const J &manifest, g1::Id epoch, g1::Id runtime, bool custom) {
+    const auto side = manifest.at("side").get<string>();
+    J ready{{"mode", "ready"}, {"side", side}, {"epoch", epoch}, {"runtime_id", runtime}};
+    if (manifest.value("num_images", 1) == 3)
+        ready["control_profile"] = "checkpoint-12000";
+    if (custom) {
+        ready["instruction_active"] = true;
+        ready["prompt"] = manifest.at("prompt");
+    } else if (manifest.contains("prompt") && manifest.at("prompt").is_string()) {
+        const auto &prompt = manifest.at("prompt").get_ref<const string &>();
+        if (!prompt.empty() && prompt.size() <= 512 &&
+            std::none_of(prompt.begin(), prompt.end(), [](unsigned char c) { return c < 32 || c == 127; }))
+            ready["prompt"] = prompt;
+    }
+    // A command queued during model loading must not start motion on warm-up.
+    pollfd input{STDIN_FILENO, POLLIN, 0};
+    const int pending = poll(&input, 1, 0);
+    require(pending == 0 || (pending > 0 && std::cin.peek() == std::char_traits<char>::eof()),
+            "invalid_dispatch");
+    std::cout << ready.dump() << std::endl;
+    require(std::cout.good(), "supervisor_unavailable");
+    if (std::cin.peek() == std::char_traits<char>::eof())
+        return false;
+    const string expected = "execute " + side + " " + std::to_string(epoch) + " " + std::to_string(runtime) + "\n";
+    for (char c : expected)
+        require(std::cin.get() == c, "invalid_dispatch");
+    return true;
+}
+
+// PC2 normalizes observations with the server's deployment statistics. A
+// model shipping its own statistics must use them for both input and output.
+StageC::State model_state(const J &obs, const J *custom_stats) {
+    auto state = obs.at("normalized_state").get<StageC::State>();
+    for (float x : state)
+        require(x >= -1 && x <= 1, "Invalid normalized state");
+    if (custom_stats) {
+        // Match N17::observe's float32 conversion and near-zero range rule.
+        const auto &bounds = custom_stats->at("state");
+        for (size_t j = 0; j < state.size(); ++j) {
+            const auto q = obs.at("state_rad").at(j).get<float>();
+            require(std::isfinite(q), "invalid_observation");
+            const auto lo = bounds.at("q01").at(j).get<double>();
+            const auto hi = bounds.at("q99").at(j).get<double>();
+            state[j] = 0;
+            if (hi - lo > 1e-8 + 1e-5 * std::abs(lo)) {
+                float unit = static_cast<float>((q - lo) / (hi - lo));
+                state[j] = std::clamp(2.f * unit - 1.f, -1.f, 1.f);
+            }
+        }
+    }
+    return state;
+}
+
 // Only the first target may claim control. Elapsed predictions are skipped.
 // Continue with a new observation from the same instance and epoch. Never resend a target or reacquire after losing the epoch.
 int execute_loop(int port, const string &token, StageC &engine, const g1::N17 &adapter, const J &manifest,
                  const J &profile, int samples, double interval, g1::Id runtime, g1::Id epoch,
-                 const Camera &camera) {
+                 const Camera &camera, bool custom_stats) {
     int64_t seq = 0;
     bool established = false, missed = false;
     g1::Id last_sample = 0;
@@ -299,19 +476,7 @@ int execute_loop(int port, const string &token, StageC &engine, const g1::N17 &a
         CycleTimes timer;
         const char *failure = "invalid_observation";
         try {
-            J obs;
-            // A handoff invalidates the old epoch's image/state pair. Wait
-            // briefly for a newly synchronized pair, never retry a command.
-            for (int read = 0;; ++read) {
-                try {
-                    obs = request_json(port, token, "observation");
-                    break;
-                } catch (const Rejected &e) {
-                    if (read >= 5 || e.fields.at("error") != "sample_unavailable")
-                        throw;
-                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-                }
-            }
+            auto obs = fetch_observation(port, token, camera);
             timer.fetched = TimingClock::now();
             const auto observed_runtime = counter(obs, "runtime_id");
             const auto observed_epoch = counter(obs, "epoch");
@@ -331,11 +496,9 @@ int execute_loop(int port, const string &token, StageC &engine, const g1::N17 &a
                     "profile_mismatch");
             for (const auto &coordinate : obs.at("normalized_state"))
                 require(coordinate.is_number(), "Expected a numeric normalized state");
-            auto rgb = retina::prepare(jpeg(obs), camera.map.get());
-            camera.describe(result, rgb, attempt == 0);
-            auto state = obs.at("normalized_state").get<StageC::State>();
-            for (float x : state)
-                require(x >= -1 && x <= 1, "Invalid normalized state");
+            auto rgb = images(obs, camera);
+            camera.describe(result, obs, rgb, attempt == 0);
+            auto state = model_state(obs, custom_stats ? &profile : nullptr);
             failure = "inference_failed";
             auto start = std::chrono::steady_clock::now();
             auto output = engine.infer(rgb, state);
@@ -437,10 +600,10 @@ int execute_loop(int port, const string &token, StageC &engine, const g1::N17 &a
 } // namespace
 int main(int argc, char **argv) try {
     Camera camera;
-    if (argc >= 2 && string(argv[1]) == "--check-camera") {
+    if (argc >= 2 && (string(argv[1]) == "--check-camera" || string(argv[1]) == "--check-rig")) {
         try {
             require(argc == 3 && *argv[2], "invalid_camera_calibration");
-            camera.load(argv[2]);
+            camera.load(argv[2], {}, string(argv[1]) == "--check-rig");
             std::cout << camera.info.dump() << '\n';
             return 0;
         } catch (const std::exception &e) {
@@ -450,9 +613,9 @@ int main(int argc, char **argv) try {
         }
     }
     string camera_dir, camera_id;
-    string folder, key, stats = "config/n17_stats.json";
+    string folder, key, expected_side, instruction, stats = "config/n17_stats.json";
     int port = 0, runs = 0, samples = 1;
-    bool live = false, execute = false;
+    bool live = false, execute = false, prepare = false;
     g1::Id expected_runtime = 0, expected_epoch = 0;
     double interval = 0;
     for (int i = 1; i < argc; ++i) {
@@ -461,8 +624,10 @@ int main(int argc, char **argv) try {
             live = true;
             continue;
         }
-        if (arg == "--execute") {
-            execute = true;
+        if (arg == "--execute" || arg == "--prepare") {
+            require(!execute && !prepare, "invalid_arguments");
+            execute = arg == "--execute";
+            prepare = arg == "--prepare";
             continue;
         }
         require(++i < argc, "Missing argument");
@@ -484,7 +649,14 @@ int main(int argc, char **argv) try {
             samples = count_arg(argv[i], 1000000000); // long-running execute loops
         else if (arg == "--interval")
             interval = count_double(argv[i]);
-        else if (arg == "--expected-runtime" || arg == "--expected-epoch") {
+        else if (arg == "--instruction-b64") {
+            require(instruction.empty() && *argv[i], "invalid_instruction");
+            instruction = argv[i];
+        } else if (arg == "--expected-side") {
+            require(expected_side.empty() && (string(argv[i]) == "left" || string(argv[i]) == "right"),
+                    "invalid_expectation");
+            expected_side = argv[i];
+        } else if (arg == "--expected-runtime" || arg == "--expected-epoch") {
             auto &id = arg == "--expected-runtime" ? expected_runtime : expected_epoch;
             require(!id, "duplicate_expectation");
             id = count_arg(argv[i], g1::max_id);
@@ -493,29 +665,76 @@ int main(int argc, char **argv) try {
     }
     // The console sampled both before launching. Bind the first post-warmup
     // observation to that exact session, even if model loading took seconds.
-    require((!expected_runtime && !expected_epoch) || (execute && expected_runtime && expected_epoch),
-            "invalid_expectation");
+    const bool controls = execute || prepare;
+    require(instruction.empty() || prepare || live, "invalid_instruction");
+    if (prepare)
+        require(!expected_side.empty() && expected_runtime && expected_epoch, "invalid_expectation");
+    else
+        require(expected_side.empty() && ((!expected_runtime && !expected_epoch) ||
+                                          (execute && expected_runtime && expected_epoch)), "invalid_expectation");
     require(!folder.empty() &&
-                (runs ? (port == 0 && key.empty() && !live && !execute && samples == 1)
-                      : (port > 0 && !key.empty() && !(live && execute))),
+                (runs ? (port == 0 && key.empty() && !live && !controls && samples == 1)
+                      : (port > 0 && !key.empty() && !(live && controls))),
             "Use --model DIR [--stats FILE] with --benchmark N, or --port N --token-file FILE "
             "[--camera-calibration DIR [--camera-id ID]] [--samples N] "
-            "[--execute [--interval S] [--expected-runtime ID --expected-epoch ID]]");
+            "[--execute [--interval S] [--expected-runtime ID --expected-epoch ID] "
+            "| --prepare --expected-side SIDE --expected-runtime ID --expected-epoch ID]");
     require((!camera_dir.empty() || camera_id.empty()) && (!runs || camera_dir.empty()),
             "invalid_camera_calibration");
+    namespace fs = std::filesystem;
+    if (prepare)
+        require(fs::is_regular_file(folder + "/manifest.json") && fs::is_regular_file(folder + artifact),
+                "model_unavailable");
+    auto manifest = J::parse(std::ifstream(folder + "/manifest.json"), nullptr, false);
+    require(manifest.is_object(), "model_unavailable");
+    const bool multi = manifest.contains("num_images") && manifest.at("num_images") == 3;
+    if (manifest.contains("num_images"))
+        require(manifest.at("num_images").is_number_integer() && (manifest.at("num_images") == 1 || multi),
+                "model_incompatible");
+    if (multi) {
+        const auto &meta = manifest.at("model");
+        require(manifest.at("image_width") == 448 && manifest.at("image_height") == 256 &&
+                    meta.at("image_slots") == 3 &&
+                    meta.at("visual_inputs") == J::array({"ego_view", "wrist_left", "wrist_right"}),
+                "model_incompatible");
+        require(runs || !camera_dir.empty(), "invalid_camera_calibration");
+        // The left task shares the right task's graph. Never fall through
+        // to the baked-in right prompt when the left instruction is absent.
+        require(manifest.at("side") != "left" || !instruction.empty() ||
+                    manifest.contains("default_instruction_b64"), "invalid_instruction");
+    }
     if (!camera_dir.empty())
-        camera.load(camera_dir, camera_id);
-    auto manifest = J::parse(std::ifstream(folder + "/manifest.json"));
-    auto profile = J::parse(std::ifstream(stats));
+        camera.load(camera_dir, camera_id, multi);
+    const auto local_stats = fs::path(folder) / "n17_stats.json";
+    const bool custom_stats = fs::exists(fs::symlink_status(local_stats));
+    require(!multi || custom_stats, "model_stats_invalid");
+    if (custom_stats) {
+        require(fs::is_regular_file(local_stats), "model_stats_invalid");
+        stats = local_stats.string();
+    }
+    auto profile = J::parse(std::ifstream(stats), nullptr, false);
+    require(profile.is_object(), "model_stats_invalid");
     require(manifest.at("profile") == "g1.brainco.stage_c.v1" &&
                 (manifest.at("side") == "left" || manifest.at("side") == "right"),
-            "Unexpected model");
-    require(manifest.value("backend", "libtorch") == backend,
-            "Model manifest does not match the compiled backend");
+            "model_incompatible");
+    require(manifest.value("backend", prepare ? "" : "libtorch") == backend,
+            "model_incompatible");
+    if (prepare) {
+        require(manifest.at("side") == expected_side, "model_side_mismatch");
+#ifdef __APPLE__
+        require(manifest.at("device") == "mps", "model_incompatible");
+#else
+        require(manifest.at("device") == "cuda", "model_incompatible");
+#endif
+    }
     g1::N17 adapter(stats);
     auto token = runs ? string{} : read_token(key);
     auto load_started = TimingClock::now();
     StageC engine(folder + artifact, manifest.at("device").get<string>());
+    if (!instruction.empty())
+        apply_instruction(engine, manifest, instruction);
+    else if (multi && manifest.contains("default_instruction_b64"))
+        apply_instruction(engine, manifest, manifest.at("default_instruction_b64").get<string>());
     auto loaded = TimingClock::now();
     if (runs) {
         std::cout << benchmark(engine, adapter, manifest, runs).dump(2) << '\n';
@@ -529,7 +748,7 @@ int main(int argc, char **argv) try {
     // MPS compiles its kernels on the first run and can take several seconds.
     // Warm up before requesting the first live observation.
     {
-        std::vector<unsigned char> warm(256 * 256 * 3, 0);
+        std::vector<unsigned char> warm((multi ? 3 * 448 : 256) * 256 * 3, 0);
         // TorchScript may specialize the graph after the profiling pass.
         // Keep that latency outside the first real observation's horizon.
         engine.infer(warm, {});
@@ -538,15 +757,21 @@ int main(int argc, char **argv) try {
 #endif
     auto warmed = TimingClock::now();
     require(!curl_global_init(CURL_GLOBAL_DEFAULT), "curl_global_init");
-    if (execute) {
+    if (controls) {
+        if (prepare && !wait_for_dispatch(manifest, expected_epoch, expected_runtime, !instruction.empty())) {
+            curl_global_cleanup();
+            return 0;
+        }
+        // Fetch only fresh observations after dispatch. The first observation
+        // must match both counters captured before model loading began.
         const int code = execute_loop(port, token, engine, adapter, manifest, profile, samples, interval,
-                                      expected_runtime, expected_epoch, camera);
+                                      expected_runtime, expected_epoch, camera, custom_stats);
         curl_global_cleanup();
         return code;
     }
     for (int sample = 0; sample < samples; ++sample) {
         CycleTimes timer;
-        auto obs = request_json(port, token, "observation");
+        auto obs = fetch_observation(port, token, camera);
         timer.fetched = TimingClock::now();
         // A live server may also offer targets. This path calls only the
         // non-executing prediction route, with no execution sequence number.
@@ -558,16 +783,15 @@ int main(int argc, char **argv) try {
         require(obs.at("schema") == manifest.at("profile") &&
                     obs.at("joint_names") == profile.at("joint_names") &&
                     obs.at("normalized_state").is_array() && obs.at("normalized_state").size() == 26 &&
+                    obs.at("state_rad").is_array() && obs.at("state_rad").size() == 26 &&
                     obs.at("valid_steps") == 16 && obs.at("padded_steps") == 40 && obs.at("step_ms") == 50,
                 "Observation profile mismatch");
         for (const auto &coordinate : obs.at("normalized_state"))
             require(coordinate.is_number(), "Expected a numeric normalized state");
-        auto rgb = retina::prepare(jpeg(obs), camera.map.get());
+        auto rgb = images(obs, camera);
         J result = J::object();
-        camera.describe(result, rgb, sample == 0);
-        auto state = obs.at("normalized_state").get<StageC::State>();
-        for (float x : state)
-            require(x >= -1 && x <= 1, "Invalid normalized state");
+        camera.describe(result, obs, rgb, sample == 0);
+        auto state = model_state(obs, custom_stats ? &profile : nullptr);
         auto start = std::chrono::steady_clock::now();
         auto output = engine.infer(rgb, state);
         auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
@@ -618,14 +842,18 @@ int main(int argc, char **argv) try {
     curl_global_cleanup();
     return 0;
 } catch (const std::exception &e) {
-    if (std::find(argv + 1, argv + argc, string("--execute")) != argv + argc) {
+    const bool preparing = std::find(argv + 1, argv + argc, string("--prepare")) != argv + argc;
+    if (preparing || std::find(argv + 1, argv + argc, string("--execute")) != argv + argc) {
         string msg = e.what();
         string error = symbol(msg) ? msg : "initialization_failed";
         if (msg == "Cannot open the TensorRT plan")
             error = "tensorrt_plan_unavailable";
         if (msg == "Invalid private token file" || msg == "Invalid token")
             error = "invalid_token";
-        std::cout << J{{"mode", "execute"}, {"backend", backend}, {"accepted", false}, {"error", error}}.dump()
+        if (preparing && msg.rfind("n17_", 0) == 0)
+            error = "model_stats_invalid";
+        std::cout << J{{"mode", preparing ? "prepare" : "execute"}, {"backend", backend},
+                       {"accepted", false}, {"error", error}}.dump()
                   << std::endl;
         return 1;
     }

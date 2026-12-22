@@ -104,7 +104,7 @@ std::string uuid() {
 struct Entry {
     double stamp;
     int channel;
-    std::shared_ptr<const Bytes> jpeg; // shared by ring, manual and emergency writers
+    std::shared_ptr<const Bytes> jpeg; // shared by ring and all recording writers
     J item;
 
     std::size_t cost() const {
@@ -134,6 +134,8 @@ bool valid_frame(const J &item) {
            item.at("states").is_object() && item.at("actions").is_object();
 }
 
+enum class Kind { manual, emergency, live };
+
 // Each output owns its indices and JPEG files. A legacy data.json row may refer
 // to an earlier exposure; the independent images.jsonl never synthesizes frames.
 struct OutputFiles {
@@ -141,7 +143,7 @@ struct OutputFiles {
     fs::path dir;
     const std::string source, task;
     const int fps;
-    const bool emergency;
+    const Kind kind;
     double created, first = INFINITY, last = -INFINITY;
     std::ofstream data, samples, images;
     Progress progress;
@@ -150,11 +152,11 @@ struct OutputFiles {
     std::array<double, 4> stamps{{-INFINITY, -INFINITY, -INFINITY, -INFINITY}};
     std::pair<int, int> dims{};
 
-    OutputFiles(const fs::path &base, int rate, std::string src, std::string name, double time, bool stop)
-        : source(std::move(src)), task(std::move(name)), fps(rate), emergency(stop), created(time) {
-        if (stop) {
+    OutputFiles(const fs::path &base, int rate, std::string src, std::string name, double time, Kind type)
+        : source(std::move(src)), task(std::move(name)), fps(rate), kind(type), created(time) {
+        if (kind != Kind::manual) {
             fs::create_directories(base);
-            dir = base / ("emergency_" + id);
+            dir = base / ((kind == Kind::live ? "live_" : "emergency_") + id);
             if (!fs::create_directory(dir))
                 throw std::runtime_error("duplicate_episode");
             fs::permissions(dir, fs::perms::owner_all, fs::perm_options::replace);
@@ -255,7 +257,7 @@ struct OutputFiles {
             missing.insert("telemetry");
         samples << item.dump() << '\n';
         ++progress.samples;
-        if (emergency || !valid_frame(item) || e.stamp - stamps[0] > .15)
+        if (kind != Kind::manual || !valid_frame(item) || e.stamp - stamps[0] > .15)
             return;
         if (!progress.frames)
             header(data, task, fps, dims);
@@ -278,7 +280,7 @@ struct OutputFiles {
     std::string finish(std::uint64_t dropped, bool interrupted = false) {
         samples.close();
         images.close();
-        if (!emergency) {
+        if (kind == Kind::manual) {
             if (progress.frames)
                 data << "\n]}\n";
             data.close();
@@ -290,7 +292,8 @@ struct OutputFiles {
                 missing.insert(channels[k]);
         if (interrupted)
             missing.insert("interrupted");
-        J ready{{"id", id}, {"source", source}, {"kind", emergency ? "emergency" : "manual"},
+        const char *label = kind == Kind::manual ? "manual" : kind == Kind::live ? "live" : "emergency";
+        J ready{{"id", id}, {"source", source}, {"kind", label},
                 {"created", created}, {"duration", last - first}, {"frames", counts(progress.cameras)},
                 {"samples", progress.samples}, {"dropped", dropped}, {"missing", missing},
                 {"referenceOnly", reference_only}, {"complete", missing.empty() && !dropped}, {"aligned", progress.frames},
@@ -301,7 +304,7 @@ struct OutputFiles {
         if (progress.frames)
             fs::rename(dir / "data.json.partial", dir / "data.json");
         fs::rename(dir / "ready.json.partial", dir / "ready.json");
-        return emergency || progress.frames ? "" : "episode_no_front";
+        return kind != Kind::manual || progress.frames ? "" : "episode_no_front";
     }
 };
 } // namespace
@@ -314,6 +317,7 @@ struct EpisodeWriter::Impl {
         std::string source, task;
         // Manual queue: null row with a source starts the file, null without
         // a source closes it. Rolling queue: null freezes a clip at stamp.
+        bool live = false;
     };
     struct Clip {
         std::string source;
@@ -326,16 +330,18 @@ struct EpisodeWriter::Impl {
     std::mutex mutex;
     std::condition_variable incoming, available, frozen;
     std::deque<Request> rolling, manual;
-    std::deque<Clip> clips;
+    std::deque<Clip> clips, live_clips;
     std::size_t queued_bytes = 0, rolling_bytes = 0;
     unsigned emergency_pending = 0;
+    bool live_pending = false;
     bool recording = false, flushing = false, closing = false, sealed = false;
     Progress progress, buffered;
     std::uint64_t dropped = 0, buffer_dropped = 0, legacy_index = 0;
     std::array<double, 4> latest{{-INFINITY, -INFINITY, -INFINITY, -INFINITY}};
-    double buffer_seconds = 0, last_loss = -INFINITY;
+    double buffer_seconds = 0, last_loss = -INFINITY, newest_queued = -INFINITY;
     std::string error, emergency_error, last_id, last_emergency_id;
-    std::thread spool, writer, saver;
+    std::string live_error, last_live_id;
+    std::thread spool, writer, saver, live_saver;
 
     Impl(std::string path, int frequency) : root(std::move(path)), fps(frequency) {
         if (root.empty() || fps <= 0 || fps > 1000)
@@ -343,7 +349,8 @@ struct EpisodeWriter::Impl {
         try {
             spool = std::thread(&Impl::collect, this);
             writer = std::thread(&Impl::record, this);
-            saver = std::thread(&Impl::save, this);
+            saver = std::thread(&Impl::save, this, Kind::emergency);
+            live_saver = std::thread(&Impl::save, this, Kind::live);
         } catch (...) {
             shutdown();
             throw;
@@ -365,6 +372,8 @@ struct EpisodeWriter::Impl {
             writer.join();
         if (saver.joinable())
             saver.join();
+        if (live_saver.joinable())
+            live_saver.join();
     }
     void close_locked() {
         manual.emplace_back();
@@ -385,6 +394,7 @@ struct EpisodeWriter::Impl {
         if (rolling_bytes + row->cost() <= queue_budget && rolling.size() < max_entries) {
             rolling_bytes += row->cost();
             rolling.push_back({row, 0, 0, {}, {}});
+            newest_queued = std::max(newest_queued, row->stamp);
             incoming.notify_one();
         } else
             lost(row->stamp);
@@ -473,32 +483,35 @@ struct EpisodeWriter::Impl {
             if (freeze) {
                 if (last_loss >= begin && last_loss <= end)
                     clip.dropped = buffer_dropped;
-                clips.push_back(std::move(clip));
-                frozen.notify_one();
+                (r.live ? live_clips : clips).push_back(std::move(clip));
+                frozen.notify_all();
             }
         }
         std::lock_guard<std::mutex> lock(mutex);
         sealed = true;
-        frozen.notify_one();
+        frozen.notify_all();
     }
 
-    void save() {
+    // A slow manual snapshot must never occupy either emergency slot, or
+    // make the emergency writer wait for thousands of JPEG writes to finish.
+    void save(Kind kind) {
+        auto &queue = kind == Kind::live ? live_clips : clips;
         for (;;) {
             Clip clip;
             {
                 std::unique_lock<std::mutex> lock(mutex);
-                frozen.wait(lock, [this] { return sealed || !clips.empty(); });
-                if (clips.empty())
+                frozen.wait(lock, [&] { return sealed || !queue.empty(); });
+                if (queue.empty())
                     return;
-                clip = std::move(clips.front());
-                clips.pop_front();
+                clip = std::move(queue.front());
+                queue.pop_front();
             }
             std::string failure, id;
             try {
                 if (clip.rows.empty())
                     failure = "episode_empty";
                 else {
-                    OutputFiles out(root, fps, clip.source, {}, clip.created, true);
+                    OutputFiles out(root, fps, clip.source, {}, clip.created, kind);
                     for (const auto &row : clip.rows)
                         out.write(*row);
                     failure = out.finish(clip.dropped);
@@ -508,6 +521,13 @@ struct EpisodeWriter::Impl {
                 failure = "episode_write_failed";
             }
             std::lock_guard<std::mutex> lock(mutex);
+            if (kind == Kind::live) {
+                live_error = failure;
+                if (failure.empty())
+                    last_live_id = id;
+                live_pending = false;
+                continue;
+            }
             if (!failure.empty())
                 emergency_error = failure;
             if (!id.empty())
@@ -538,7 +558,7 @@ struct EpisodeWriter::Impl {
             }
             try {
                 if (!r.source.empty()) {
-                    out = std::make_unique<OutputFiles>(root, fps, r.source, r.task, r.wall, false);
+                    out = std::make_unique<OutputFiles>(root, fps, r.source, r.task, r.wall, Kind::manual);
                     continue;
                 }
                 if (r.row) {
@@ -676,6 +696,22 @@ void EpisodeWriter::emergency(double stamp, const std::string &source) {
     s.incoming.notify_one();
 }
 
+bool EpisodeWriter::save_live(double stamp) {
+    auto &s = *impl_;
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (s.closing || s.live_pending || s.emergency_pending)
+        return false;
+    if (!std::isfinite(stamp) || stamp < 0 || s.newest_queued < stamp - window_seconds) {
+        s.live_error = "episode_empty";
+        return false;
+    }
+    s.rolling.push_back({nullptr, stamp, wall_now(), "mac_live", {}, true});
+    s.live_pending = true;
+    s.live_error.clear();
+    s.incoming.notify_one();
+    return true;
+}
+
 bool EpisodeWriter::stop() {
     auto &s = *impl_;
     std::lock_guard<std::mutex> lock(s.mutex);
@@ -698,6 +734,9 @@ J EpisodeWriter::status() const {
             {"emergency_flushing", s.emergency_pending != 0},
             {"emergency_error", s.emergency_error},
             {"last_emergency_id", s.last_emergency_id},
+            {"live_flushing", s.live_pending},
+            {"live_error", s.live_error},
+            {"last_live_id", s.last_live_id},
             {"buffer_samples", s.buffered.samples},
             {"buffer_camera_frames", counts(s.buffered.cameras)},
             {"buffer_seconds", s.buffer_seconds},

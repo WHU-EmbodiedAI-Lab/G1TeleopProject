@@ -11,10 +11,14 @@
 #include <utility>
 
 namespace g1 {
+class Device;
+class Gait;
+struct Reading;
 using Json = nlohmann::json;
 using Reply = std::pair<int, Json>;
 using Id = std::uint64_t;
 using Arm = std::array<double, 14>;
+using Waist = std::array<double, 3>;
 using Fingers = std::array<double, 6>;
 using Hands = std::array<Fingers, 2>;
 struct ModelPoint {
@@ -37,6 +41,13 @@ struct Output {
     double gravity_scale = 0;
     double valid_until = INFINITY; // Bound to the original observation, including repeat writes.
     Id api_sample = 0; // A repeat may not outlive a target replacement in the same epoch.
+    std::optional<std::array<double, 15>> lower{};
+    bool arm_sdk = false;
+    double arm_weight = 0;
+    // Only the three SDK waist slots, never a low-level leg command.
+    std::optional<Waist> waist{};
+    // Bits 0..5 left, 6..11 right. A masked motor receives a stop, never q.
+    std::uint16_t finger_stops = 0;
 };
 struct Publication {
     enum Result { sent, skipped, failed } result;
@@ -117,9 +128,75 @@ class Control {
     bool following() const { return following_; }
     bool returning() const { return path_.has_value(); }
     void on_revoke(std::function<void()> f) { revoke_ = std::move(f); }
+    void on_manual_hold(std::function<void()> f) { manual_hold_ = std::move(f); }
     bool permits(const Output &command, double now);
+    Reply manual(const std::string &action, const Json &body, double now, Device &, const Reading *,
+                 const std::optional<Hands> &pose_hands = std::nullopt);
+    void manual_watchdog(double now, Device &, const Reading *);
+    void shutdown_manual(double now, const Writer &emit);
 
   private:
+    struct Manual {
+        std::string mode, client;
+        std::array<double, 41> goal{}, cursor{};
+        double refreshed = 0, weight = 0;
+        Id written = 0, heartbeat = 0;
+        // Each physical press has its own generation. Neither an arm command
+        // nor an ordinary heartbeat can refresh or reopen a released press.
+        Id jog_id = 0, jog_sample = 0;
+        bool jog_open = false;
+        bool sdk = false, fingers = false, releasing = false;
+        // Keep the gait controller's original pose across SDK owner changes.
+        std::optional<Arm> gait_arms;
+        struct Handover {
+            Arm origin{}, target{};
+            double duration = 0, elapsed = 0, settled = 0, fade = 0, weight = 0;
+            double stalled = 0;
+            bool blending = false;
+        };
+        std::optional<Handover> handover;
+        // Model plans can only supply upper-body targets within the
+        // existing owner's mobile session. They never renew its lease.
+        bool vla = false, three_views = false, positioning = false, positioned = false;
+        Id vla_revision = 0, vla_grant_sample = 0, motion_sample = 0;
+        bool holding_fingers = false;
+        double vla_since = -INFINITY, vla_deadline = -INFINITY;
+        double settled_since = -INFINITY;
+        // Per-session isolation of fingers that did not follow a reset.
+        // Only a new explicit reset or joint adjustment retries that axis.
+        bool resetting_hands = false, pose_warning = false;
+        std::array<bool, 12> skipped{};
+        std::array<double, 12> hand_error{}, hand_progress_at{};
+        double arm_finished_at = -INFINITY;
+        std::optional<Waist> waist;
+        double gait_pause = -INFINITY;
+        bool entering = false, submitted = false;
+        int initial_fsm = -1; // -1 identifies a verified low-level source.
+        double deadline = 0;
+    };
+    std::optional<Manual> manual_;
+    // Sticky across retakes and changes of manual mode. A faulty encoder is
+    // not a safe hold target, even for an already queued command.
+    std::uint16_t finger_faults_ = 0;
+    std::optional<double> finger_error_;
+    bool finger_paused_vla_ = false;
+    void isolate_fingers(std::uint16_t mask, std::optional<double> error);
+    void advance_release(Manual &, double dt);
+    // Reclaim is explicit and must never double as emergency acknowledgement.
+    bool emergency_latched_ = false;
+    std::string last_manual_mode_;
+    double retake_still_since_ = -INFINITY;
+    Gait *gait_ = nullptr;
+    bool release_sdk_ = false;
+    const char *gait_issue_ = nullptr;
+    const char *feedback_issue_ = nullptr;
+    int feedback_joint_ = -1;
+    double feedback_value_ = 0, feedback_limit_ = 0;
+    Id manual_stop_sample_ = 0;
+    void cancel_mobile_plan(bool hold = false);
+    void leave_manual(double now, const char *reason);
+    bool manual_step(double now, const Writer &emit);
+    void advance_handoff(double now, Device &, const Reading *);
     struct Sample {
         Id id;
         double stamp;
@@ -139,6 +216,7 @@ class Control {
         ModelPoint entry;
         double stamp, begin, end;
     };
+    void sample_playback(Output &, double t) const;
     struct Preset {
         std::string name;
         ModelPoint entry;
@@ -151,6 +229,7 @@ class Control {
     bool activation_requested_ = false;
     bool move_target_ = false;
     bool model_reset_pending_ = false;
+    bool model_pose_warning_ = false;
     bool custom_home_ = false;
     Id captured_sample_ = 0;
     std::string mode_ = "hold", reason_ = "startup", operator_, source_;
@@ -177,6 +256,7 @@ class Control {
     std::optional<Path> path_;
     std::deque<Sample> history_;
     std::function<void()> revoke_;
+    std::function<void()> manual_hold_;
     void change(const std::string &mode, const std::string &reason, double now, bool following = false);
     void stop(const std::string &, double);
     const char *return_interruption_ = nullptr;

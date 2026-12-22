@@ -11,7 +11,9 @@ import json
 import os
 from pathlib import Path
 import secrets
+import select
 import subprocess
+import sys
 import tempfile
 import threading
 
@@ -26,7 +28,14 @@ ENGINE = r"""
 struct StageC::Impl {};
 StageC::StageC(const std::string &, const std::string &) {}
 StageC::~StageC() = default;
-StageC::Actions StageC::infer(std::vector<unsigned char> &, const State &) { return {}; }
+void StageC::set_prompt(const std::string &, const std::vector<int64_t> &) {
+    throw std::runtime_error("instruction_incompatible");
+}
+StageC::Actions StageC::infer(std::vector<unsigned char> &, const State &state) {
+    Actions actions{};
+    actions[0][0] = state[0];
+    return actions;
+}
 """
 
 
@@ -40,7 +49,10 @@ def build(tmp, prefix):
     subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-I", ROOT / "include", "-I",
                     ROOT / "vendor", "-I", NATIVE, *flags, NATIVE / "client.cpp", ROOT / "src/n17.cpp",
                     engine, "-lcurl", "-lcrypto", "-lturbojpeg", "-o", exe], check=True)
-    (tmp / "manifest.json").write_text(json.dumps(dict(side="right", profile=SCHEMA, device="mps")))
+    (tmp / "manifest.json").write_text(json.dumps(dict(side="right", profile=SCHEMA, backend="libtorch",
+                                                      device="mps" if sys.platform == "darwin" else "cuda",
+                                                      prompt="pick and place")))
+    (tmp / "stage_c.pt").touch()
     return [exe, "--model", tmp, "--stats", STATS]
 
 
@@ -102,6 +114,8 @@ def main(tmp, prefix):
                                             first_arm_delta_max_rad=0.1))
             assert self.path == "/v2/n17/target"
             calls.append("POST")
+            if case == "custom_stats":
+                assert abs(payload["actions"][0][0] - (-0.3)) < 1e-6
             assert payload["seq"] == calls.count("POST") == payload["sample"]
             if case in ("api_unavailable", "invalid_finger", "target_too_far"):
                 extra = detail if case == "target_too_far" else {}
@@ -149,8 +163,15 @@ def main(tmp, prefix):
         print("calibration validated before GET; identical local input in both modes; wire envelope preserved")
         case = "preflight"
         guarded = ["--expected-runtime", "23", "--expected-epoch", "81"]
+        prepare = ["--prepare", *guarded, "--expected-side", "right"]
         for args in [
             guarded,  # Shadow mode cannot request a control lease.
+            ["--prepare", *guarded],
+            ["--prepare", "--expected-side", "right"],
+            [*prepare, "--execute"],
+            [*prepare, "--allow-live-read-only"],
+            [*prepare, "--expected-side", "right"],
+            [*prepare[:-1], "left"],
             ["--execute", *guarded[:2]],
             ["--execute", *guarded[2:]],
             ["--execute", *guarded, *guarded[:2]],
@@ -161,6 +182,57 @@ def main(tmp, prefix):
             assert result.returncode == 1 and not calls, (args, calls)
         assert subprocess.run(cmd + ["--benchmark", "1", *guarded],
                               capture_output=True, timeout=5).returncode == 1
+        dispatch = "execute right 81 23\n"
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb") as stream:
+            with os.fdopen(writer, "wb") as sender:
+                sender.write(dispatch.encode())
+            early = subprocess.run(live + prepare, stdin=stream, capture_output=True, timeout=5)
+            assert early.returncode == 1 and json.loads(early.stdout)["error"] == "invalid_dispatch" and not calls
+
+        def prepared(command, error=None, expected_calls=()):
+            calls.clear()
+            with subprocess.Popen(live + prepare, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  text=True) as child:
+                try:
+                    assert select.select([child.stdout], [], [], 5)[0]
+                    assert json.loads(child.stdout.readline()) == dict(mode="ready", side="right", epoch=81,
+                                                                      runtime_id=23, prompt="pick and place")
+                    assert child.poll() is None and not calls
+                    output, _ = child.communicate(command, timeout=5)
+                    assert calls == list(expected_calls)
+                    assert child.returncode == (1 if error else 0)
+                    if command:
+                        outcome = json.loads(output)
+                        assert outcome["error"] == error and outcome["accepted"] == (not error)
+                    else:
+                        assert not output
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+
+        prepared("")
+        for invalid in ("execute left 81 23\n", "execute right 81 1\n", "execute right 83 23\n",
+                        "execute right 81 23 more\n", dispatch.rstrip(), "\n"):
+            prepared(invalid, "invalid_dispatch")
+        obs["epoch"] = 82
+        prepared(dispatch, "stale_epoch", ["GET"])
+        obs["epoch"] = 81
+        prepared(dispatch, expected_calls=["GET", "POST"])
+        case = "custom_stats"
+        custom = json.loads(STATS.read_text())
+        custom["state"]["q01"][0], custom["state"]["q99"][0] = 0, 1
+        custom["action"]["q01"][0], custom["action"]["q99"][0] = -0.3, 0.3
+        stats = tmp / "n17_stats.json"
+        stats.write_text(json.dumps(custom))
+        prepared(dispatch, expected_calls=["GET", "POST"])
+        calls.clear()
+        stats.write_text("{}")
+        invalid = subprocess.run(live + prepare, stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+        assert invalid.returncode == 1 and json.loads(invalid.stdout)["error"] == "model_stats_invalid" and not calls
+        stats.unlink()
+        case = "preflight"
+        print("prepare waits, validates a single dispatch and binds matching model input/output statistics")
         for runtime, epoch, expected in [(24, 81, "stale_runtime"), (23, 80, "stale_epoch"),
                                          (23, 2 ** 53 - 1, "stale_epoch")]:
             calls.clear()

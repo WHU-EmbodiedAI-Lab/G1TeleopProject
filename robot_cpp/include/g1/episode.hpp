@@ -23,6 +23,9 @@ class EpisodeWriter final {
     void image(const std::string &name, const Image &image);
     // Freeze a separate [stamp-30, stamp] clip. Does not stop manual recording.
     void emergency(double stamp, const std::string &source);
+    // A user-requested snapshot of the same history, with its own outcome
+    // and queue. True means accepted, not that a manifest is already on disk.
+    bool save_live(double stamp);
     nlohmann::json status() const;
 
   private:

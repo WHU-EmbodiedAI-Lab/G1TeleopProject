@@ -46,6 +46,35 @@ std::string digest(const Bytes &b) {
     return r;
 }
 Reply failure(int code, const char *reason) { return {code, {{"error", reason}}}; }
+struct FingerRange {
+    double lo, hi;
+    static std::optional<FingerRange> read(const Json &ranges, size_t i) {
+        if (!ranges.is_array() || ranges.size() != 12)
+            return std::nullopt;
+        const auto &pair = ranges.at(i);
+        if (!pair.is_array() || pair.size() != 2 || !pair[0].is_number() || !pair[1].is_number())
+            return std::nullopt;
+        const double lo = pair[0], hi = pair[1];
+        constexpr double max_float = std::numeric_limits<float>::max();
+        if (!(std::abs(lo) <= max_float && std::abs(hi) <= max_float) ||
+            std::abs(hi - lo) < .001 || static_cast<float>(lo) == static_cast<float>(hi))
+            return std::nullopt;
+        return FingerRange{lo, hi};
+    }
+    std::optional<double> normalized(double rad) const {
+        // Accept exactly the float32 representations of both endpoints.
+        if (rad == static_cast<float>(lo))
+            rad = lo;
+        else if (rad == static_cast<float>(hi))
+            rad = hi;
+        if (!(rad >= std::min(lo, hi) && rad <= std::max(lo, hi)))
+            return std::nullopt;
+        const double q = (rad - lo) / (hi - lo);
+        if (!(q >= 0 && q <= 1))
+            return std::nullopt;
+        return q;
+    }
+};
 Json fields(const Arm &q, const std::array<Fingers, 2> &hands) {
     auto part = [](Json data) {
         return Json{{"qpos", std::move(data)}, {"qvel", Json::array()}, {"torque", Json::array()}};
@@ -99,10 +128,29 @@ struct Runtime::State {
     EpisodeExport recordings;
     // Repeated stop requests invalidate epochs even while already locked.
     // Freeze once per latch, and re-arm only on an accepted resume/reset.
-    bool saved_stop = false;
+    bool saved_stop = false, restored_stop = false;
     std::atomic<unsigned> capture_errors{0};
     VisionPower power;
-    std::unique_ptr<N17> model;
+    std::unique_ptr<N17> model, model12000;
+    std::optional<Hands> start12000;
+    // Use the same calibration for live alignment and an explicit reset.
+    std::optional<Hands> initial_hands() const {
+        if (!model12000 || !cfg.contains("calibrated_hand_ranges"))
+            return std::nullopt;
+        constexpr Fingers start{.08, .03, .11, .11, .11, .11};
+        Hands result{};
+        for (size_t i = 0; i < 12; ++i) {
+            const auto range = FingerRange::read(cfg.at("calibrated_hand_ranges"), i);
+            if (!range)
+                return std::nullopt;
+            const auto q = range->normalized(start[i % 6]);
+            if (!q)
+                return std::nullopt;
+            result[i / 6][i % 6] = *q;
+        }
+        return result;
+    }
+    const char *profile12000_error = "checkpoint_12000_unavailable";
     std::mutex mu;
     bool capture_home = false, maintenance = false;
     std::atomic<bool> running{false}, reboot_service{false}, convert_pending{false};
@@ -124,13 +172,32 @@ struct Runtime::State {
     };
     std::deque<Measurement> history;
     std::deque<Json> observations;
+    double n17_since = -INFINITY;
     State(Json c, Device &d, CameraSource f, Storage &key, bool managed)
         : cfg(std::move(c)), device(d), camera(std::move(f)), storage(key),
           ctrl(d.simulation(), monotonic(), 0, 0, cfg.value("vision_independent", true),
                cfg.value("mac_stop_only", true)),
           motion(cfg.at("assets")), recorder(cfg.at("raw_dir")), recordings(cfg.at("raw_dir")) {
-        if (cfg.value("n17_enabled", false))
-            model = std::make_unique<N17>(cfg.at("n17_stats"));
+        if (cfg.value("n17_enabled", false)) {
+            const auto path = cfg.at("n17_stats").get<std::string>();
+            model = std::make_unique<N17>(path);
+            // A bad or incomplete optional profile disables only that model.
+            // Never substitute the front-only model's percentiles.
+            const auto profile = std::filesystem::path(path).parent_path() / "checkpoint-12000-stats.json";
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(profile, ec)) {
+                try {
+                    auto adapter = std::make_unique<N17>(profile.string());
+                    for (int i = 0; i < 12; ++i)
+                        if (!adapter->learned_finger(i))
+                            throw std::invalid_argument("incomplete_hand_profile");
+                    model12000 = std::move(adapter);
+                } catch (const std::invalid_argument &) {
+                    profile12000_error = "checkpoint_12000_stats_invalid";
+                }
+            }
+        }
+        start12000 = initial_hands();
         if (storage.has_custom_home()) {
             auto pose = storage.custom_home();
             if (pose.is_array()) {
@@ -152,11 +219,31 @@ struct Runtime::State {
         maintenance = storage.locked();
         if (maintenance)
             ctrl.fault("maintenance_lock", monotonic());
+        else if (!d.simulation() && cfg.value("mac_stop_only", true)) {
+            // Read before starting the writer or accepting client traffic.
+            // Do not create a second recording of the same incident.
+            const auto reason = storage.saved_emergency();
+            if (!reason.empty()) {
+                if (reason == "mac_stop")
+                    ctrl.handle("mac", "stop", Json::object(), monotonic());
+                else
+                    ctrl.command("CMD_ESTOP", 0, 0, monotonic());
+                saved_stop = restored_stop = true;
+            }
+        }
         if (managed)
             ctrl.allow_restart();
         ctrl.on_revoke([this] {
             permitted.reset();
             skipped_write = false;
+        });
+        ctrl.on_manual_hold([this] {
+            // Keep repeating only the last published arm/waist hold until
+            // the next control step. Never replay the cancelled finger goal.
+            if (permitted && permitted->source == "manual" && permitted->epoch == ctrl.epoch())
+                permitted->hands.reset();
+            else
+                permitted.reset();
         });
         for (auto name : {"vision_ip", "monitor_ip", "raw_dir", "dataset_dir"})
             context[name] = cfg.value(name, "");
@@ -168,10 +255,30 @@ struct Runtime::State {
     }
     ~State() { stop(); }
     void stop() {
-        running = false;
+        std::string latch;
+        {
+            Lock guard(mu);
+            if (running) {
+                if (!device.simulation() && cfg.value("mac_stop_only", true) && !maintenance) {
+                    const auto state = ctrl.status(monotonic());
+                    const auto reason = state.at("reason").get<std::string>();
+                    if (state.at("locked") == true && (reason == "mac_stop" || reason == "vision_stop_emergency"))
+                        latch = reason;
+                }
+                ctrl.shutdown_manual(monotonic(), [this](Output &o) { return publish(o, true); });
+            }
+            running = false;
+        }
         for (auto p : {&motor, &solver, &archive, &sampler})
             if (p->joinable())
                 p->join();
+        if (!latch.empty()) {
+            try {
+                storage.keep_emergency(latch);
+            } catch (const std::exception &e) {
+                std::fprintf(stderr, "Failed to persist software stop: %s\n", e.what());
+            }
+        }
     }
     void start() {
         if (running.exchange(true))
@@ -193,6 +300,31 @@ struct Runtime::State {
         } catch (...) {
             ++capture_errors;
         }
+    }
+    bool may_resume() {
+        if (!running || maintenance || convert_pending || pending_home)
+            return false;
+        const auto r = recorder.status();
+        return !r.at("recording").get<bool>() && !r.at("flushing").get<bool>();
+    }
+    // Both authenticated recovery routes hold mu from the last check until
+    // all previous tracking and inference inputs have been invalidated.
+    bool finish_resume(double now) {
+        if (restored_stop) {
+            try {
+                storage.clear_emergency();
+                restored_stop = false;
+            } catch (...) {
+                ctrl.fault("review_clear_failed", monotonic(), true);
+                return false;
+            }
+        }
+        saved_stop = false;
+        hands = head = nullptr;
+        hand_t = head_t = -INFINITY;
+        observations.clear();
+        n17_since = now;
+        return true;
     }
     bool set_recording(bool start, const std::string &source) {
         auto r = recorder.status();
@@ -250,7 +382,8 @@ struct Runtime::State {
                     const auto &r = *reading;
                     auto touch = dir.empty() ? Json::object() : tactile(dir, int64_t(now * 1e9), true);
                     auto telemetry = record_telemetry(r, touch, now);
-                    for (auto key : {"epoch", "sample", "mode"})
+                    for (auto key : {"epoch", "sample", "mode", "manual_mode", "reason", "finger_fault_mask",
+                                     "finger_fault_paused_vla", "arm_sdk_weight"})
                         telemetry[key] = state.at(key);
                     Json item = {{"states", fields(r.body.q, r.fingers)},
                                  {"actions", fields(command ? command->q : r.body.q,
@@ -268,9 +401,15 @@ struct Runtime::State {
                     }
                     if (r.body.joints) {
                         const auto &j = *r.body.joints;
-                        const auto &a = base && command ? *base : j;
+                        const auto &a = base && command && !command->arm_sdk ? *base : j;
                         item["states"]["body"]["qpos"] = std::vector<double>(j.begin(), j.begin() + 15);
-                        item["actions"]["body"]["qpos"] = std::vector<double>(a.begin(), a.begin() + 15);
+                        item["actions"]["body"]["qpos"] = command && command->lower
+                            ? Json(*command->lower) : Json(std::vector<double>(a.begin(), a.begin()+15));
+                        if (command && command->arm_sdk && command->waist && command->arm_weight > 0) {
+                            auto &body = item["actions"]["body"]["qpos"];
+                            for (int k = 0; k < 3; ++k)
+                                body[12 + k] = command->waist->at(k);
+                        }
                     }
                     recorder.capture(std::move(item), now);
                 }
@@ -459,16 +598,11 @@ struct Runtime::State {
                 if (pending_home || convert_pending)
                     return {{"ok", false}, {"msg", "请等待姿态保存和数据处理结束"}};
             }
-            // Only the paired headset on the POST route may resume. Recheck while holding
-            // the same mutex as the writer and the priority stop.
-            if (e <= max_id && s <= max_id && (!resume || (running && !maintenance && !convert_pending &&
-                                                         path == "/cmd?c=" + msg)))
+            // Only the authenticated POST may resume via the headset route.
+            if (e <= max_id && s <= max_id && (!resume || (may_resume() && path == "/cmd?c=" + msg)))
                 ok = ctrl.command(m[1], e, s, t, recording || r.at("flushing").get<bool>());
-            if (ok && resume) {
-                saved_stop = false;
-                hands = head = nullptr;
-                hand_t = head_t = -INFINITY;
-            }
+            if (ok && resume)
+                ok = finish_resume(t);
         }
         return {{"ok", ok}, {"msg", ok ? "ok" : "unavailable"}};
     }
@@ -540,6 +674,8 @@ struct Runtime::State {
                 return miss(true);
             }
             written = device.write(o, trace);
+            if (trace.froze_lower && activation_pose)
+                std::copy(trace.frozen_lower.begin(), trace.frozen_lower.end(), activation_pose->begin());
         } catch (...) {
             return fail(trace.stage);
         }
@@ -589,6 +725,8 @@ struct Runtime::State {
         while (running) {
             try {
                 Lock guard(mu);
+                if (!running)
+                    break;
                 auto reading = device.poll();
                 double t = monotonic();
                 double gap = t - last_tick;
@@ -600,6 +738,12 @@ struct Runtime::State {
                 // publish it after either hand drops out.
                 ctrl.hand_feedback(latest && latest->hands_valid(t) ? std::optional<Hands>(latest->fingers)
                                                                    : std::nullopt, t);
+                const bool started_before_handoff = ctrl.started();
+                ctrl.manual_watchdog(t, device, latest ? &*latest : nullptr);
+                if (!started_before_handoff && ctrl.started() && latest)
+                    activation_pose = latest->body.joints;
+                else if (started_before_handoff && !ctrl.started())
+                    activation_pose.reset();
                 if (ctrl.started() && (!latest || !fresh(t, latest->body.stamp, .10))) {
                     if (!context.contains("first_feedback_expiry"))
                         context["first_feedback_expiry"] = {
@@ -778,23 +922,44 @@ struct Runtime::State {
             result["hand_age_ms"] = age;
         return result;
     }
-    Reply observation() {
-        auto img = camera("full");
-        // The 1080p front source takes up to ~600 ms to deliver its first
-        // frame after a cold start. Each poll returns as soon as a fresh frame
-        // arrives, so only cold starts pin an HTTP worker slot.
-        for (int i = 0; i < 60 && (!img.jpeg || !fresh(monotonic(), img.stamp, .15)); i++) {
+    Reply observation(bool triple) {
+        const auto &adapter = triple ? model12000 : model;
+        if (!adapter)
+            return failure(409, profile12000_error);
+        if (triple && !cfg.contains("calibrated_hand_ranges"))
+            return failure(409, "invalid_calibration");
+        // Fetch the original MJPEGs, independent of the display frame rate
+        // and quality. Wait at most 600 ms on a cold camera, outside mu.
+        const char *sources[] = {"full", "left_full", "right_full"};
+        std::array<Image, 3> images;
+        const int count = triple ? 3 : 1;
+        double oldest, newest;
+        for (int i = 0;; ++i) {
+            for (int j = 0; j < count; ++j)
+                images[j] = camera(sources[j]);
+            const double now = monotonic();
+            oldest = newest = images[0].stamp;
+            bool valid = true;
+            for (int j = 0; j < count; ++j) {
+                const auto &img = images[j];
+                valid &= img.jpeg && fresh(now, img.stamp, .15) && img.jpeg->size() <= 5000000;
+                oldest = std::min(oldest, img.stamp);
+                newest = std::max(newest, img.stamp);
+            }
+            if (valid && newest - oldest < n17_step_seconds)
+                break;
+            if (i >= 60)
+                return failure(409, valid ? "camera_not_synchronized" : "camera_unavailable");
             std::this_thread::sleep_for(10ms);
-            img = camera("full");
         }
-        if (!img.jpeg || !fresh(monotonic(), img.stamp, .15) || img.jpeg->size() > 5000000)
-            return failure(409, "camera_unavailable");
-        const auto &b = *img.jpeg;
-        auto dims = jpeg_size(std::string_view(reinterpret_cast<const char *>(b.data()), b.size()));
-        if (dims != std::make_pair(1920, 1080))
-            return failure(409, "wrong_camera_format");
+        for (int j = 0; j < count; ++j) {
+            const auto &b = *images[j].jpeg;
+            auto dims = jpeg_size(std::string_view(reinterpret_cast<const char *>(b.data()), b.size()));
+            if (dims != std::make_pair(1920, 1080))
+                return failure(409, "wrong_camera_format");
+        }
         Json snapshot;
-        double acquired = 0;
+        double acquired = 0, sample_stamp = 0;
         {
             Lock guard(mu);
             double t = monotonic();
@@ -802,10 +967,13 @@ struct Runtime::State {
             if (!st.at("ready").get<bool>())
                 return failure(409, "feedback_unavailable");
             const Measurement *nearest = nullptr;
-            double delta = .05;
+            double delta = n17_step_seconds;
             for (auto &item : history) {
-                auto error = std::abs(img.stamp - item.data.body.stamp);
-                if (item.epoch == ctrl.epoch() && error < delta && item.data.hands_valid(t)) {
+                // Match a single 26-axis measurement to all exposures. The
+                // most distant camera must also be within one model step.
+                const double stamp = item.data.body.stamp;
+                const auto error = std::max(std::abs(oldest - stamp), std::abs(newest - stamp));
+                if (stamp >= n17_since && item.epoch == ctrl.epoch() && error < delta && item.data.hands_valid(t)) {
                     delta = error;
                     nearest = &item;
                 }
@@ -813,16 +981,32 @@ struct Runtime::State {
             if (!nearest)
                 return failure(409, "sample_unavailable");
             auto &data = nearest->data;
+            sample_stamp = data.body.stamp;
             snapshot = hands_for(data, t);
             snapshot["q"] = data.body.q;
             snapshot["runtime_id"] = st["runtime_id"];
             snapshot["epoch"] = nearest->epoch;
             snapshot["sample"] = nearest->sample;
-            acquired = std::min({img.stamp, data.body.stamp, data.hand_stamp[0], data.hand_stamp[1]});
+            acquired = std::min({oldest, data.body.stamp, data.hand_stamp[0], data.hand_stamp[1]});
         }
         if (cfg.contains("calibrated_hand_ranges"))
             snapshot["calibrated_hand_ranges"] = cfg.at("calibrated_hand_ranges");
-        Json obs = model->observe(snapshot, digest(b), acquired);
+        const auto front = digest(*images[0].jpeg);
+        std::string id = front, left, right;
+        if (triple) {
+            left = digest(*images[1].jpeg);
+            right = digest(*images[2].jpeg);
+            const auto hashes = front + left + right;
+            id = digest(Bytes(hashes.begin(), hashes.end()));
+        }
+        Json obs = adapter->observe(snapshot, id, acquired);
+        if (triple) {
+            obs["profile"] = "checkpoint-12000";
+            obs["front_image_id"] = front;
+            obs["left_image_id"] = left;
+            obs["right_image_id"] = right;
+            obs["camera_spread_ms"] = (newest - oldest) * 1000.;
+        }
         obs["simulation"] = device.simulation();
         obs["target_supported"] = cfg.value("n17_targets", false);
         obs["shadow_only"] = !cfg.value("n17_targets", false);
@@ -830,11 +1014,18 @@ struct Runtime::State {
             Lock guard(mu);
             if (ctrl.epoch() != obs.at("epoch"))
                 return failure(409, "stale_epoch");
+            if (sample_stamp < n17_since)
+                return failure(409, "sample_unavailable");
             observations.push_back(obs);
             if (observations.size() > 32)
                 observations.pop_front();
         }
-        obs["jpeg_base64"] = base64(b);
+        // Only the metadata above is retained in the locked observation cache.
+        obs["jpeg_base64"] = base64(*images[0].jpeg);
+        if (triple) {
+            obs["left_jpeg_base64"] = base64(*images[1].jpeg);
+            obs["right_jpeg_base64"] = base64(*images[2].jpeg);
+        }
         return {200, std::move(obs)};
     }
     Reply predict(const Json &payload, bool target) {
@@ -866,7 +1057,13 @@ struct Runtime::State {
         }
         if (obs.is_null())
             return failure(409, "unknown_observation");
-        auto report = model->assess(obs, body, monotonic());
+        // Resolve the adapter from the saved observation, never from
+        // request fields. Both shadow and execute use the same contract.
+        const bool triple = obs.value("profile", "") == "checkpoint-12000";
+        const auto &adapter = triple ? model12000 : model;
+        if (!adapter)
+            return failure(409, profile12000_error);
+        auto report = adapter->assess(obs, body, monotonic());
         if (!target)
             return {200, std::move(report)};
         const double stamp = obs.at("acquired_monotonic");
@@ -881,7 +1078,7 @@ struct Runtime::State {
         // Validate the complete prediction outside the writer lock. The arbiter
         // consumes a single time-indexed plan, never a queue of individual requests.
         const auto &actions = body.at("actions");
-        const auto chunk = model->decode(actions, body.at("format"));
+        const auto chunk = adapter->decode(actions, body.at("format"));
         ModelPlan plan{};
         static_assert(std::tuple_size<ModelPlan>::value == std::tuple_size<N17::Chunk>::value);
         const bool with_hands = cfg.contains("calibrated_hand_ranges");
@@ -899,28 +1096,19 @@ struct Runtime::State {
             // could hide a real overshoot that maps to the same float as a limit.
             const bool absolute = body.at("format") == "absolute_rad";
             for (int i = 0; i < 12; i++) {
-                // The present Stage C head contains no learned ring/pinky motion.
-                if (i % 6 >= 4)
+                // Only the original front-only head has constant ring/pinky
+                // channels. The three-view checkpoint controls all 12 motors.
+                if (!triple && i % 6 >= 4)
                     continue;
-                const auto &range = ranges.at(i);
-                double lo = range.at(0), hi = range.at(1);
-                constexpr double max_float = std::numeric_limits<float>::max();
-                if (!(std::abs(lo) <= max_float && std::abs(hi) <= max_float) ||
-                    std::abs(hi - lo) < .001 || static_cast<float>(lo) == static_cast<float>(hi))
+                const auto range = FingerRange::read(ranges, i);
+                if (!range)
                     return failure(409, "invalid_calibration");
                 for (size_t k = 0; k < plan.size(); ++k) {
-                    double rad = absolute ? actions.at(k).at(14 + i).get<double>() : chunk[k][14 + i];
-                    // Accept exactly the float32 representations of both endpoints.
-                    if (rad == static_cast<float>(lo))
-                        rad = lo;
-                    else if (rad == static_cast<float>(hi))
-                        rad = hi;
-                    if (!(rad >= std::min(lo, hi) && rad <= std::max(lo, hi)))
+                    const double rad = absolute ? actions.at(k).at(14 + i).get<double>() : chunk[k][14 + i];
+                    const auto target_q = range->normalized(rad);
+                    if (!target_q)
                         return failure(400, "invalid_finger");
-                    const double target_q = (rad - lo) / (hi - lo);
-                    if (!(target_q >= 0 && target_q <= 1))
-                        return failure(400, "invalid_finger");
-                    plan[k].hands->at(i / 6)[i % 6] = target_q;
+                    plan[k].hands->at(i / 6)[i % 6] = *target_q;
                 }
             }
         }
@@ -932,13 +1120,16 @@ struct Runtime::State {
                 return failure(409, "hand_feedback_expired");
             measured = latest->fingers;
             // Untrained channels hold their measured positions throughout the plan.
-            for (auto &point : plan)
-                for (size_t side = 0; side < 2; ++side)
-                    for (size_t j : {4u, 5u})
-                        (*point.hands)[side][j] = (*measured)[side][j];
+            if (!triple)
+                for (auto &point : plan)
+                    for (size_t side = 0; side < 2; ++side)
+                        for (size_t j : {4u, 5u})
+                            (*point.hands)[side][j] = (*measured)[side][j];
         }
-        auto reply = ctrl.model_plan({{"epoch", body.at("epoch")}, {"sample", body.at("sample")}, {"seq", seq}},
-                                     stamp, plan, measured, t);
+        Json ids{{"epoch", body.at("epoch")}, {"sample", body.at("sample")}, {"seq", seq}};
+        if (triple)
+            ids["profile"] = "checkpoint-12000";
+        auto reply = ctrl.model_plan(ids, stamp, plan, measured, t);
         // Elapsing the prediction horizon is a dropped frame, not a
         // process failure. No stale target is installed and no lease renewed.
         if (reply.first == 409 && reply.second.value("error", "") == "horizon_elapsed" &&
@@ -958,6 +1149,29 @@ struct Runtime::State {
                  {"seq", seq}}};
     }
     Reply api(const std::string &role, const std::string &action, const Json &b) {
+        if (action.compare(0, 7, "manual_") == 0) {
+            if (role != "api")
+                return failure(403, "forbidden");
+            const bool need_start = action == "manual_pose" && b.contains("preset") &&
+                                    b.at("preset") == "checkpoint-12000";
+            if (need_start && !start12000)
+                return failure(409, model12000 ? "invalid_calibration" : profile12000_error);
+            Lock guard(mu);
+            const double now = monotonic();
+            const bool was_started = ctrl.started();
+            auto result = ctrl.manual(action, b, now, device, latest ? &*latest : nullptr, start12000);
+            if (result.first == 200 && action == "manual_vla") {
+                // The mobility lease's epoch survives VLA stop/start. Pin
+                // the next observation to a post-handoff joint sample.
+                n17_since = now;
+                observations.clear();
+            }
+            if (result.first == 200 && action == "manual_estop")
+                save_stop(now, "manual");
+            if (!was_started && ctrl.started() && latest)
+                activation_pose = latest->body.joints;
+            return result;
+        }
         const bool record = action.compare(0, 7, "record_") == 0;
         if (record) {
             if (role != "mac")
@@ -967,7 +1181,7 @@ struct Runtime::State {
                 return recordings.list(b);
             if (action == "record_read")
                 return recordings.read(b);
-            if (action != "record_start" && action != "record_stop")
+            if (action != "record_start" && action != "record_stop" && action != "record_live")
                 return failure(404, "not_found");
             if (!b.is_object() || b.size() != 1 || !b.contains("runtime_id") ||
                 !b.at("runtime_id").is_number_integer())
@@ -979,8 +1193,8 @@ struct Runtime::State {
             if (!model)
                 return failure(404, "n17_disabled");
             try {
-                if (action == "n17_observation")
-                    return observation();
+                if (action == "n17_observation" || action == "n17_observation12000")
+                    return observation(action == "n17_observation12000");
                 if (action == "n17_prediction" || action == "n17_target")
                     return predict(b, action == "n17_target");
             } catch (const Json::exception &) {
@@ -997,11 +1211,18 @@ struct Runtime::State {
         {
             Lock guard(mu);
             double now = monotonic();
+            if (action == "resume" && (role != "mac" || !may_resume()))
+                return failure(role != "mac" ? 403 : 409, "resume_unavailable");
             if (record) {
                 auto state = ctrl.status(now);
                 if (state.at("runtime_id") != b.at("runtime_id"))
                     return failure(409, "stale_runtime");
-                if (!set_recording(action == "record_start", "mac"))
+                if (action == "record_live") {
+                    // Select the rolling window at receipt, independent of
+                    // manual recording, motion ownership and emergency latches.
+                    if (!running || maintenance || ctrl.restarting() || !recorder.save_live(now))
+                        return failure(409, "live_unavailable");
+                } else if (!set_recording(action == "record_start", "mac"))
                     return failure(409, "recorder_busy");
                 r = {200, std::move(state)};
             } else if (action == "move" && b.contains("preset")) {
@@ -1018,12 +1239,10 @@ struct Runtime::State {
                 return r;
             if (role == "mac" && action == "stop")
                 save_stop(now, "mac");
-            if (r.second.at("can_resume") == true) {
-                auto record = recorder.status();
-                r.second["can_resume"] = running && !maintenance && !convert_pending &&
-                                         !record.at("recording").get<bool>() &&
-                                         !record.at("flushing").get<bool>();
-            }
+            if (action == "resume" && !finish_resume(now))
+                return failure(409, "review_clear_failed");
+            if (r.second.at("can_resume") == true)
+                r.second["can_resume"] = may_resume();
             if (action == "reset")
                 saved_stop = false;
             if (maintenance && action == "reset") {

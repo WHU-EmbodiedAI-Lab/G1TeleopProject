@@ -106,6 +106,7 @@ final class TunnelTests: XCTestCase {
                 case .n17Process: break
                 case .n17Log: break
                 case .n17Key: break
+                case .recordingResult: break
                 case .memory: break
                 case nil: break
                 }
@@ -333,6 +334,60 @@ final class TunnelTests: XCTestCase {
             XCTFail("Cancelled session succeeded")
         } catch {
             XCTAssertTrue(error is CancellationError)
+        }
+    }
+
+    @MainActor func testTrashMatchesRequestEpisodeRuntimeAndExactReceipt() async throws {
+        let id = UUID()
+        let tunnel = fixture(#"""
+        printf 'G1-MAC/1 %040d\n' 0
+        result=missing
+        while read action request recording runtime extra; do
+            if [ "$action" != RECORD-TRASH ] || [ "$recording" != "\#(id.uuidString.lowercased())" ] ||
+               [ "$runtime" != 123 ] || [ -n "$extra" ]; then exit 9; fi
+            printf 'RECORD-RESULT %s %s 123 ok\n' "$recording" "$recording"
+            printf 'RECORD-RESULT %s %s 123 ok\n' "$request" "$request"
+            printf 'RECORD-RESULT %s %s 124 ok\n' "$request" "$recording"
+            printf 'RECORD-RESULT %s %s 123 ok extra\n' "$request" "$recording"
+            printf 'RECORD-RESULT %s %s 123 %s\n' "$request" "$recording" "$result"
+            result=ok
+        done
+        """#)
+        defer { tunnel.close() }
+        _ = try await tunnel.open(host: "pc2.invalid", port: 8765)
+        do {
+            try await tunnel.trashRecording(id, runtime: 123)
+            XCTFail("Accepted an unrelated success receipt")
+        } catch {
+            XCTAssertEqual(error as? RobotTunnel.TrashFailure, .missing)
+        }
+        try await tunnel.trashRecording(id, runtime: 123)
+    }
+
+    @MainActor func testTrashRejectsConcurrentRequestsAndCompletesOnDisconnect() async throws {
+        let tunnel = fixture(#"""
+        printf 'G1-MAC/1 %040d\n' 0
+        while read action rest; do printf 'N17-LOG %s\n' "$action"; done
+        """#)
+        var commands = [String]()
+        tunnel.onN17Log = { commands.append($0) }
+        _ = try await tunnel.open(host: "pc2.invalid", port: 8765)
+        defer { tunnel.close() }
+        let request = Task { try await tunnel.trashRecording(UUID(), runtime: 1) }
+        for _ in 0..<100 where commands.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(commands, ["RECORD-TRASH"])
+        do {
+            try await tunnel.trashRecording(UUID(), runtime: 1)
+            XCTFail("Accepted two deletions at once")
+        } catch {
+            XCTAssertEqual(error as? RobotTunnel.TrashFailure, .busy)
+        }
+        tunnel.close()
+        do {
+            try await request.value
+            XCTFail("Connection loss cannot confirm a deletion")
+        } catch {
+            XCTAssertEqual(error as? RobotTunnel.TrashFailure, .unknown)
         }
     }
 }

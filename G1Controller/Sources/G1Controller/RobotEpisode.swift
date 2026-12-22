@@ -3,7 +3,25 @@ import Foundation
 /// Immutable PC2 manifest. The UUID is shared with the local tape, so reconnects
 /// and manual re-imports cannot produce additional copies of a finished take.
 struct RobotEpisode: Codable, Equatable, Sendable {
-    enum Kind: String, Codable, Sendable { case manual, emergency }
+    enum Kind: String, Codable, Sendable {
+        case manual, emergency, live
+
+        var label: String {
+            switch self {
+            case .manual: "机载录制"
+            case .emergency: "急停保存"
+            case .live: "30sLive保存"
+            }
+        }
+
+        var symbol: String {
+            switch self {
+            case .manual: "record.circle"
+            case .emergency: "exclamationmark.octagon.fill"
+            case .live: "clock.arrow.circlepath"
+            }
+        }
+    }
     let id: UUID
     let created: Double
     let kind: Kind
@@ -44,6 +62,7 @@ struct RobotEpisode: Codable, Equatable, Sendable {
         try TapeStore.checkFolder(directory)
         let value = try TapeStore.read(Self.self, directory.appending(path: "ready.json"))
         guard (0..<1e11).contains(value.created), (0..<1e8).contains(value.duration),
+              value.kind != .live || value.source == "mac_live",
               value.samples >= 0, value.dropped >= 0,
               value.frames.allSatisfy({ TapeStore.cameras.contains($0.key) && (0..<100_000_000).contains($0.value) }),
               (value.referenceOnly?.count ?? 0) <= 10,
@@ -59,7 +78,7 @@ struct RobotEpisode: Codable, Equatable, Sendable {
     static func origin(for source: String) -> String {
         switch source {
         case "vision", "vision_estop", "headset": return "Vision Pro"
-        case "mac", "mac_estop": return "Mac"
+        case "mac", "mac_estop", "mac_live": return "Mac"
         default: return "PC2"
         }
     }
@@ -82,8 +101,7 @@ struct RobotEpisode: Codable, Equatable, Sendable {
     func ingest(_ directory: URL, root: URL, edited: Tape? = nil) throws -> Tape {
         let date = Date(timeIntervalSince1970: created)
         let label = date.formatted(.dateTime.month(.twoDigits).day(.twoDigits).hour().minute().second())
-        let group = kind == .emergency ? "急停保存" : "机载录制"
-        let tape = Tape(id: id, name: edited?.name ?? "\(origin) · \(label)", group: edited?.group ?? group,
+        let tape = Tape(id: id, name: edited?.name ?? "\(origin) · \(label)", group: edited?.group ?? kind.label,
                         notes: edited?.notes ?? "", created: date, duration: duration, simulated: false,
                         source: origin == "PC2" ? origin : "PC2 · \(origin)", interrupted: interrupted == true,
                         dropped: dropped, robot: self)

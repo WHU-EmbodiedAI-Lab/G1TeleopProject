@@ -6,6 +6,7 @@ struct LibraryPanel: View {
     @State private var query = ""
     @State private var sortOrder = LibraryOrder.newest
     @State private var editor: LibraryEditor?
+    @State private var pendingTrash: Tape?
     @State private var targeted: String?
 
     private var groups: [String] {
@@ -16,7 +17,7 @@ struct LibraryPanel: View {
         let words = query.split(whereSeparator: \.isWhitespace)
         return archive.tapes.filter { tape in
             (group == nil || group == tape.group) && words.allSatisfy { word in
-                [tape.name, tape.notes, tape.group, tape.source, tape.isEmergency ? "急停保存" : ""]
+                [tape.name, tape.notes, tape.group, tape.source, tape.robot?.kind.label ?? ""]
                     .contains { $0.localizedStandardContains(String(word)) }
             }
         }.sorted { a, b in
@@ -43,14 +44,29 @@ struct LibraryPanel: View {
                 .background(.background.opacity(0.55))
                 Divider()
                 if let selected {
-                    LibraryDetail(tape: selected, editing: editor != nil) {
-                        editor = .tape(selected)
-                    }
+                    LibraryDetail(tape: selected, editing: editor != nil || pendingTrash?.id == selected.id,
+                                  edit: { editor = .tape(selected) },
+                                  trash: { pendingTrash = selected })
                     .id(selected.id)
                 } else {
                     emptyState
                 }
             }
+        }
+        .disabled(archive.trashing != nil)
+        .alert("删除本机录制？", isPresented: Binding(
+            get: { pendingTrash != nil }, set: { if !$0 { pendingTrash = nil } }
+        ), presenting: pendingTrash) { tape in
+            Button("取消", role: .cancel) {}
+            Button("移到废纸篓", role: .destructive) {
+                let next = matches.firstIndex { $0.id == tape.id }.flatMap { index in
+                    matches.dropFirst(index + 1).first?.id ?? matches.prefix(index).last?.id
+                }
+                Task { await archive.moveToTrash(tape, nextSelection: next) }
+            }
+        } message: { tape in
+            let type = tape.robot.map { "（\($0.kind.label)）" } ?? ""
+            Text("「\(tape.name)」\(type)\n\(tape.created.formatted(date: .abbreviated, time: .standard))\n\n本机资料库中的整条录制将移到废纸篓，包括画面、传感器数据和备注。机器人上的录制和导入来源文件都会保留。")
         }
         .onChange(of: archive.selection) { _, id in
             // An import can select a newly created tape outside this filter.
@@ -93,7 +109,7 @@ struct LibraryPanel: View {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 TextField("搜索名称或备注", text: $query)
                     .textFieldStyle(.plain)
-                    .help("搜索名称、分组、备注、来源或「急停保存」，空格分隔多个关键词")
+                    .help("可搜索名称、分组、备注、来源、急停保存或 30sLive，多个关键词用空格分隔")
                 if !query.isEmpty {
                     Button { query = "" } label: {
                         Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
@@ -201,6 +217,9 @@ struct LibraryPanel: View {
                     }.padding(.horizontal, 8).padding(.vertical, 4)
                 }
                 .focusable().focusEffectDisabled()
+                .onDeleteCommand {
+                    if !archive.importing { pendingTrash = selected }
+                }
                 .onMoveCommand { direction in
                     guard let index = entries.firstIndex(where: { $0.id == selected?.id }),
                           direction == .up || direction == .down else { return }
@@ -250,6 +269,8 @@ struct LibraryPanel: View {
             }
             Divider()
             Button("在访达中显示") { archive.reveal(tape.id) }
+            Button("删除本机录制…", role: .destructive) { pendingTrash = tape }
+                .disabled(archive.importing)
         }
     }
 
@@ -285,9 +306,9 @@ private struct LibraryEntry: View {
     let tape: Tape
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            if tape.isEmergency {
-                Label("急停保存", systemImage: "exclamationmark.octagon.fill")
-                    .font(.caption.weight(.semibold)).foregroundStyle(.red)
+            if let kind = tape.robot?.kind, kind != .manual {
+                Label(kind.label, systemImage: kind.symbol)
+                    .font(.caption.weight(.semibold)).foregroundStyle(tape.isEmergency ? Color.red : .accentColor)
             }
             HStack(spacing: 6) {
                 Image(systemName: tape.interrupted ? "exclamationmark.triangle" : tape.simulated ? "cube" : "film")
@@ -297,7 +318,7 @@ private struct LibraryEntry: View {
             HStack(spacing: 4) {
                 Text(tape.created.formatted(.dateTime.month(.twoDigits).day(.twoDigits).hour().minute()))
                 Spacer(minLength: 0)
-                Text(LibraryTime.string(tape.duration)).monospacedDigit()
+                Text(LibraryTime.string(tape.duration, precise: tape.isEmergency || tape.robot?.kind == .live)).monospacedDigit()
             }.font(.caption).foregroundStyle(.secondary).lineLimit(1)
             if !tape.notes.isEmpty {
                 Text(tape.notes).lineLimit(1).foregroundStyle(.secondary).font(.caption)

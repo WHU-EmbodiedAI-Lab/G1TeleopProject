@@ -35,6 +35,7 @@ import Darwin
     private var session: UUID?
     private var pending: CheckedContinuation<String, Error>?
     private var timeout: Task<Void, Never>?
+    private var trashPending: (key: String, wait: CheckedContinuation<Void, Error>, timer: Task<Void, Never>)?
     private let launch: (Process) throws -> Void
 
     init() { launch = { try $0.run() } }
@@ -117,6 +118,9 @@ import Darwin
 
     // Both sides frame the same number of payload bytes, excluding prefix and LF.
     nonisolated static let n17LogLimit = 4096
+    // 2048 UTF-8 path bytes expand to 2732 Base64 characters. The optional
+    // instruction adds at most 3200 Base64 characters plus the session fields.
+    nonisolated static let n17CommandLimit = 6144
 
     // These helpers run only after the credential was validated and flushed.
     nonisolated static let visionObserver = #"""
@@ -124,6 +128,8 @@ import Darwin
         result=dict(items)
         if len(result)!=len(items): raise ValueError()
         return result
+
+    \#(recordingTrash)
 
     def vision_peer(root):
         d=os.fstat(root)
@@ -191,6 +197,7 @@ import Darwin
 
     N17_BIN="/home/unitree/.local/share/g1-stage-c/jetson-current/run"
     N17_LOG_LIMIT=\#(n17LogLimit)
+    N17_COMMAND_LIMIT=\#(n17CommandLimit)
     n17=None
 
     def emit(line):
@@ -200,27 +207,46 @@ import Darwin
     # Read only the currently available pipe bytes. A partial diagnostic must
     # never block STOP or be forwarded as a truncated execution receipt.
     class N17Logs:
-        def __init__(self):
+        def __init__(self,expected=None,prefix=b"",prompt=None):
             self.pending=b""
+            self.prefix=prefix
+            self.expected=expected
+            self.prompt=prompt
+            self.ready=False
+
+        def check_ready(self,text):
+            if not self.expected or self.ready: return
+            try:
+                msg=json.loads(text,object_pairs_hook=unique_keys)
+                side,epoch,runtime=self.expected
+                self.ready=(msg["mode"]=="ready" and msg["side"]==side
+                             and type(msg["epoch"]) is int and msg["epoch"]==int(epoch)
+                             and type(msg["runtime_id"]) is int and msg["runtime_id"]==int(runtime)
+                             and (self.prompt is None or (msg.get("instruction_active") is True
+                                  and msg.get("prompt")==self.prompt)))
+            except (KeyError,TypeError,ValueError,RecursionError):
+                pass
 
         def feed(self,data):
             while data:
                 piece,end,data=data.partition(b"\n")
                 if self.pending is not None:
                     self.pending+=piece
-                    if len(self.pending)>N17_LOG_LIMIT: self.pending=None
+                    if len(self.pending)+len(self.prefix)>N17_LOG_LIMIT: self.pending=None
                 if end:
                     text=self.pending if self.pending is not None else b"log_record_too_long"
                     self.pending=b""
                     if text:
-                        try: emit(b"N17-LOG "+text)
+                        self.check_ready(text)
+                        try: emit(b"N17-LOG "+self.prefix+text)
                         except Exception: pass
 
     def n17_stop():
         global n17
         if n17 is None: return
-        proc,_=n17
+        proc=n17[0]
         n17=None
+        proc.stdin.close()
         try:
             proc.terminate()
         except OSError:
@@ -233,26 +259,60 @@ import Darwin
         try: emit(b"N17-PROC stopped")
         except Exception: pass
 
-    def n17_start(params):
+    def n17_prepare(params):
         global n17
-        args=re.fullmatch(r"(left|right) ([1-9][0-9]{0,15}) ([1-9][0-9]{0,15})",params)
-        if not args or max(int(args[2]),int(args[3]))>=2**53:
+        import base64
+        try:
+            args=re.fullmatch(r"(left|right) ([1-9][0-9]{0,15}) ([1-9][0-9]{0,15}) "
+                              r"([A-Za-z0-9+/=]+)(?: ([A-Za-z0-9+/=]{1,3200}))?",params)
+            if not args or max(int(args[2]),int(args[3]))>=2**53: raise ValueError()
+            side,epoch,runtime,encoded,instruction=args.groups()
+            raw=base64.b64decode(encoded,validate=True)
+            model=raw.decode("utf-8")
+            if (len(raw)>2048 or not model.startswith(("/","~/"))
+                    or any(c<32 or c==127 for c in raw)): raise ValueError()
+            prompt=None
+            if instruction is not None:
+                data=base64.b64decode(instruction,validate=True).decode("utf-8")
+                payload=json.loads(data,object_pairs_hook=unique_keys)
+                prompt,ids=payload["text"],payload["ids"]
+                if (not isinstance(prompt,str) or not prompt or not isinstance(ids,list)
+                        or not ids or any(type(i) is not int for i in ids)): raise ValueError()
+        except (ValueError,KeyError,TypeError,RecursionError):
+            n17_stop()
             try: emit(b"N17-PROC invalid")
             except Exception: pass
             return
-        side,epoch,runtime=args.groups()
         n17_stop()
-        cmd=[N17_BIN,"execute",side,epoch,runtime]
+        cmd=[N17_BIN,"prepare",side,epoch,runtime,model]
+        if instruction is not None: cmd.append(instruction)
         try:
-            proc=subprocess.Popen(cmd,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT,start_new_session=True,bufsize=0)
+            proc=subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE,start_new_session=True,bufsize=0)
         except OSError:
             try: emit(b"N17-PROC launch-failed")
             except Exception: pass
             return
-        n17=(proc,N17Logs())
+        n17=(proc,N17Logs((side,epoch,runtime),prompt=prompt),N17Logs(prefix=b"stderr: "))
         try: emit(("N17-PROC "+side).encode())
         except Exception: pass
+
+    def n17_send(params):
+        if n17 is not None:
+            proc,logs,_=n17
+            if (logs.ready and logs.expected and params==" ".join(logs.expected)
+                    and proc.poll() is None):
+                logs.ready=False
+                logs.expected=None
+                command=("execute "+params+"\n").encode("ascii")
+                try:
+                    if proc.stdin.write(command)==len(command):
+                        proc.stdin.close()
+                        return
+                except (OSError,ValueError):
+                    pass
+        emit(b"N17-LOG "+json.dumps(dict(accepted=False,error="dispatch_failed")).encode())
+        n17_stop()
 
     def memory_row():
         try:
@@ -272,8 +332,14 @@ import Darwin
         deadline=time.monotonic()
         while True:
             inputs=[sys.stdin]
-            if n17 is not None: inputs.append(n17[0].stdout)
+            if n17 is not None:
+                inputs.append(n17[0].stdout)
+                if not n17[0].stderr.closed: inputs.append(n17[0].stderr)
             readable,_,_=select.select(inputs,[],[],max(0,deadline-time.monotonic()))
+            if n17 is not None and n17[0].stderr in readable:
+                chunk=os.read(n17[0].stderr.fileno(),4096)
+                n17[2].feed(chunk or b"\n")
+                if not chunk: n17[0].stderr.close()
             if n17 is not None and n17[0].stdout in readable:
                 chunk=os.read(n17[0].stdout.fileno(),4096)
                 if chunk:
@@ -283,13 +349,19 @@ import Darwin
                     n17_stop()
             if sys.stdin in readable:
                 # Avoid buffering a subsequent STOP beyond the next select().
-                line=sys.stdin.buffer.raw.readline(66)
-                if len(line)>65 or not line.endswith(b"\n"):
+                line=sys.stdin.buffer.raw.readline(N17_COMMAND_LIMIT+2)
+                if len(line)>N17_COMMAND_LIMIT+1 or not line.endswith(b"\n"):
                     n17_stop()
                     return
                 cmd=line[:-1].decode("ascii","replace")
-                if cmd.startswith("N17-START "):
-                    n17_start(cmd[10:])
+                if cmd.startswith("RECORD-TRASH "):
+                    trash_begin(root,cmd[len("RECORD-TRASH "):])
+                elif cmd.startswith("RECORD-CANCEL "):
+                    trash_cancel(cmd[len("RECORD-CANCEL "):])
+                elif cmd.startswith("N17-PREPARE "):
+                    n17_prepare(cmd[len("N17-PREPARE "):])
+                elif cmd.startswith("N17-SEND "):
+                    n17_send(cmd[len("N17-SEND "):])
                 elif cmd=="N17-STOP":
                     n17_stop()
                 elif cmd=="N17-KEY":
@@ -348,6 +420,7 @@ import Darwin
     try:
         import ipaddress,json,select,subprocess,time,signal
         def cleanup(*args):
+            trash_cancel()
             n17_stop()
             sys.exit(0)
         signal.signal(signal.SIGHUP,cleanup)
@@ -357,6 +430,7 @@ import Darwin
     except Exception:
         pass
     finally:
+        trash_cancel()
         try:
             n17_stop()
         except Exception:
@@ -428,6 +502,7 @@ import Darwin
             case n17Process(String)
             case n17Log(String)
             case n17Key(String)
+            case recordingResult(String)
             case memory(Int64, Int64)
         }
         private var line = Data()
@@ -452,11 +527,14 @@ import Darwin
                 authenticated = true
                 return .credential(token)
             }
-            guard !oversized, let text = String(data: line, encoding: .ascii) else { return nil }
+            guard !oversized, let text = String(data: line, encoding: .utf8) else { return nil }
             if text.hasPrefix("N17-LOG ") {
                 return .n17Log(String(text.dropFirst("N17-LOG ".count)))
             }
-            guard line.count <= 1024 + "N17-LOG ".utf8.count else { return nil }
+            guard line.count <= 1024 + "N17-LOG ".utf8.count, text.utf8.allSatisfy({ $0 < 128 }) else { return nil }
+            if text.hasPrefix("RECORD-RESULT ") {
+                return .recordingResult(String(text.dropFirst("RECORD-RESULT ".count)))
+            }
             if text.hasPrefix("N17-PROC ") {
                 return .n17Process(String(text.dropFirst("N17-PROC ".count)))
             }
@@ -480,15 +558,61 @@ import Darwin
     }
 
     /// Deliver one command line over the established SSH stdin. The remote
-    /// script never sees partial commands: writes are short and newline framed.
+    /// script processes one complete newline-framed command at a time.
     @discardableResult func command(_ text: String) -> Bool {
         guard let input else { return false }
-        guard text.utf8.count <= 64, !text.contains("\n"), !text.contains("\r"),
+        guard text.utf8.count <= Self.n17CommandLimit, !text.contains("\n"), !text.contains("\r"),
               text.utf8.allSatisfy({ (32...126).contains($0) }) else { return false }
         do {
             try input.write(contentsOf: Data((text + "\n").utf8))
             return true
         } catch { return false }
+    }
+
+    /// A fresh request ID prevents delayed results from completing a retry.
+    func trashRecording(_ id: UUID, runtime: Int) async throws {
+        guard (1..<(1 << 53)).contains(runtime) else { throw TrashFailure.stale }
+        guard session != nil, pending == nil, process?.isRunning == true else { throw Failure.connection }
+        guard trashPending == nil else { throw TrashFailure.busy }
+        try Task.checkCancellation()
+        let key = "\(UUID().uuidString.lowercased()) \(id.uuidString.lowercased()) \(runtime)"
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (wait: CheckedContinuation<Void, Error>) in
+                let timer = Task { @MainActor [weak self] in
+                    do { try await Task.sleep(for: .seconds(12)) } catch { return }
+                    self?.cancelTrash(key, reason: TrashFailure.unknown)
+                }
+                trashPending = (key, wait, timer)
+                if !command("RECORD-TRASH " + key) {
+                    finishTrash(.failure(TrashFailure.unknown))
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.cancelTrash(key, reason: CancellationError()) }
+        }
+    }
+
+    private func acceptTrash(_ receipt: String) {
+        guard let key = trashPending?.key, receipt.hasPrefix(key + " ") else { return }
+        let code = String(receipt.dropFirst(key.count + 1))
+        if code == "ok" {
+            finishTrash(.success(()))
+        } else if let failure = TrashFailure(rawValue: code) {
+            finishTrash(.failure(failure))
+        }
+    }
+
+    private func cancelTrash(_ key: String, reason: Error) {
+        guard trashPending?.key == key else { return }
+        command("RECORD-CANCEL " + key)
+        finishTrash(.failure(reason))
+    }
+
+    private func finishTrash(_ result: Result<Void, Error>) {
+        guard let request = trashPending else { return }
+        trashPending = nil
+        request.timer.cancel()
+        request.wait.resume(with: result)
     }
 
     func open(host: String, port: UInt16) async throws -> String {
@@ -500,6 +624,10 @@ import Darwin
             try await withCheckedThrowingContinuation { wait in
                 let ssh = Self.makeProcess(host: host.lowercased(), port: port)
                 let stdin = Pipe(), stdout = Pipe(), errors = Pipe()
+                guard fcntl(stdin.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else {
+                    wait.resume(throwing: Failure.launch)
+                    return
+                }
                 ssh.standardError = errors
                 ssh.standardInput = stdin
                 ssh.standardOutput = stdout
@@ -555,6 +683,8 @@ import Darwin
                                         self.onN17Log?(text)
                                     case .n17Key(let token):
                                         self.onN17Key?(token)
+                                    case .recordingResult(let receipt):
+                                        self.acceptTrash(receipt)
                                     case .memory(let avail, let total):
                                         self.onMemory?(avail, total)
                                     }
@@ -592,6 +722,7 @@ import Darwin
     private func finish(_ id: UUID, reason: Error) {
         guard session == id else { return }
         session = nil
+        if let key = trashPending?.key { cancelTrash(key, reason: TrashFailure.unknown) }
         let wait = pending
         pending = nil
         timeout?.cancel()

@@ -39,13 +39,27 @@ struct Route {
 };
 constexpr Route routes[] = {
     {"/v1/status", "GET", "", "status"},
+    {"/v1/manual/status", "GET", "api", "manual_status"},
+    {"/v1/manual/mode", "POST", "api", "manual_mode", 1024},
+    {"/v1/manual/retake", "POST", "api", "manual_retake", 1024},
+    {"/v1/manual/vla", "POST", "api", "manual_vla", 1024},
+    {"/v1/manual/pose", "POST", "api", "manual_pose", 1024},
+    {"/v1/manual/hold", "POST", "api", "manual_hold", 1024},
+    {"/v1/manual/joint", "POST", "api", "manual_joint", 1024},
+    {"/v1/manual/move", "POST", "api", "manual_move", 1024},
+    {"/v1/manual/jog", "POST", "api", "manual_jog", 512},
+    {"/v1/manual/keepalive", "POST", "api", "manual_keepalive", 512},
+    {"/v1/manual/stop", "POST", "api", "manual_stop", 32},
+    {"/v1/manual/estop", "POST", "api", "manual_estop", 32},
     {"/v1/mac/supervise", "POST", "mac", "supervise"},
     {"/v1/mac/release", "POST", "mac", "release"},
     {"/v1/mac/heartbeat", "POST", "mac", "heartbeat"},
     {"/v1/mac/stop", "POST", "mac", "stop"},
+    {"/v1/mac/resume", "POST", "mac", "resume", 256},
     {"/v1/mac/activate", "POST", "mac", "activate"},
     {"/v1/mac/record/start", "POST", "mac", "record_start", 256},
     {"/v1/mac/record/stop", "POST", "mac", "record_stop", 256},
+    {"/v1/mac/record/live", "POST", "mac", "record_live", 256},
     {"/v1/mac/record/list", "POST", "mac", "record_list", 256},
     {"/v1/mac/record/read", "POST", "mac", "record_read", 512},
     {"/v1/api/move", "POST", "api", "move"},
@@ -54,6 +68,7 @@ constexpr Route routes[] = {
     {"/v1/mac/mode", "POST", "mac", "mode"},
     {"/v1/api/target", "POST", "api", "target"},
     {"/v2/n17/observation", "GET", "api", "n17_observation"},
+    {"/v2/n17/observation12000", "GET", "api", "n17_observation12000"},
     {"/v2/n17/target", "POST", "api", "n17_target", 65536},
     {"/v2/n17/prediction", "POST", "api", "n17_prediction", 65536},
 };
@@ -530,7 +545,8 @@ struct HttpServer::Impl {
             throw Reject{408, "timeout"};
         if (stopping)
             throw Reject{503, "stopping"};
-        const size_t replyLimit = route->action == "n17_observation" ? 8u * 1024 * 1024 :
+        const size_t replyLimit = route->action == "n17_observation12000" ? 24u * 1024 * 1024 :
+                                  route->action == "n17_observation" ? 8u * 1024 * 1024 :
                                   route->action == "record_read" ? 1024u * 1024 : maxReply;
         return encode(handle(x.role, std::string(route->action), body), replyLimit);
     }

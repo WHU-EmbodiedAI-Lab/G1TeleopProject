@@ -85,11 +85,11 @@ final class FrontCalibrationTests: XCTestCase {
     }
 
     @MainActor func testOnlyLocalNeedsCheckedCalibrationAndErrorsAreSpecific() async {
-        let console = Console()
-        XCTAssertEqual(console.launchIssue, console.vlaStartIssue)
-        console.vlaTarget = .local
-        XCTAssertTrue(console.launchIssue?.contains("标定") == true)
-        console.vlaTarget = .robot
+        let robot = VlaTask.defaults(for: .right, target: .robot)
+        let local = VlaTask.defaults(for: .right, target: .local)
+        let console = Console(taskCatalog: .init(tasks: [robot], selectedID: robot.id))
+        let mac = Console(taskCatalog: .init(tasks: [local], selectedID: local.id))
+        XCTAssertTrue(mac.launchIssue?.contains("标定") == true)
         XCTAssertEqual(console.launchIssue, console.vlaStartIssue)
         for code in ["camera_pair_mismatch", "invalid_camera_calibration",
                      "invalid_camera_intrinsics", "invalid_camera_extrinsics"] {

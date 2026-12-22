@@ -17,4 +17,12 @@ cmake --build g1_visualizer_hand_bridge/build -j 2
 
 ## 部署边界
 
+### 单指故障隔离
+
+更新时先部署手部驱动，再部署控制服务。两侧手部状态均在 `reserve[0]` 发布能力标记 `0x47314631`。手动控制状态中的 `finger_stop_supported=true` 表示驱动和反馈均已就绪。
+
+当某一路收到 `mode=0x53` 且 `dq=-1` 的专用停止标记时，驱动向该轴发送单轴零速度指令，改用独立位置指令控制同手其余轴。普通位置包、超时及退出持位不会把错误的编码器位置回写到故障轴。该轴 `reserve[1]=1` 表示已调用停止接口，物理停转仍需现场确认。驱动重启前持续保留隔离。排故后需在未接管且有独立支撑的情况下重启手部驱动和 PC2 控制服务。
+
+### 服务路径
+
 [systemd 示例](../deploy/g1-brainco-visualizer.service) 沿用 PC2 上的独立安装目录和 `br0` 网卡。安装前按实际路径核对 `WorkingDirectory`、`ExecStart`、`LD_LIBRARY_PATH`、DDS 网卡及串口权限。旧的 `install-service.sh` 使用固定路径和 `eth0`，会直接重启服务。不可同时运行串口桥和厂商的 `brainco_hand_server`。

@@ -77,6 +77,10 @@ N17::N17(std::string stats_path) {
     load(field(stats, "action"), action_);
 }
 
+bool N17::learned_finger(std::size_t index) const {
+    return index < 12 && action_.high[14 + index] > action_.low[14 + index];
+}
+
 Json N17::observe(const Json &state, const std::string &image_id, double acquired_monotonic) const {
     check_source(state);
     require(valid_image_id(image_id), "n17_bad_image_digest");

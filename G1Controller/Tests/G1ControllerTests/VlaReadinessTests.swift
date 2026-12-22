@@ -137,26 +137,37 @@ final class VlaReadinessTests: XCTestCase {
 
     func testRemoteScriptBindsLaunchToCheckedEpochAndRuntime() throws {
         let fixture = #"""
-        import re,sys
+        import base64,json,re,sys
         calls=[]
         notices=[]
         def emit(line): notices.append(line)
+        def encode(path): return base64.b64encode(path.encode("utf-8")).decode("ascii")
+        model="~/models/抓放 demo; $(never-run)"
+        encoded=encode(model)
         class subprocess:
             PIPE,DEVNULL,STDOUT=1,2,3
             @staticmethod
             def Popen(cmd,**kw):
                 calls.append(cmd)
                 raise OSError()
-        for params in ("right","right 0 10","left 1 0","right 1 2 extra","left +1 2",
+        for header in ("right","right 0 10","left 1 0","right 1 2 extra","left +1 2",
                        "left 9007199254740992 1","left 1 9007199254740992","right 1 2\n"):
-            n17_start(params)
+            n17_prepare(header+" "+encoded)
             assert notices.pop()==b"N17-PROC invalid"
+        for path in ("","invalid*","AA==","/w==",encode("relative"),encode("/a\nb"),encode("/"+"a"*2048)):
+            n17_prepare("right 1 101 "+path)
+            assert notices.pop()==b"N17-PROC invalid"
+        for malformed in ("","invalid*","x"*3201,"/w==",encode("not-json"),encode("{}"),
+                          encode(json.dumps({"text":"test","ids":[True]}))):
+            n17_prepare("right 1 101 "+encoded+" "+malformed)
+            assert notices.pop()==b"N17-PROC invalid"
+        assert len("N17-PREPARE right "+"9"*16+" "+"9"*16+" "+encode("/"+"a"*2047)+" "+"x"*3200)<=N17_COMMAND_LIMIT
         assert not calls
-        n17_start("right 9007199254740991 42")
-        n17_start("left 1 9007199254740991")
+        n17_prepare("right 9007199254740991 42 "+encoded)
+        n17_prepare("left 1 9007199254740991 "+encoded)
         runner="/home/unitree/.local/share/g1-stage-c/jetson-current/run"
-        assert calls==[[runner,"execute","right","9007199254740991","42"],
-                       [runner,"execute","left","1","9007199254740991"]]
+        assert calls==[[runner,"prepare","right","9007199254740991","42",model],
+                       [runner,"prepare","left","1","9007199254740991",model]]
         assert notices==[b"N17-PROC launch-failed"]*2
         notices.clear()
         logs=N17Logs()
@@ -167,22 +178,79 @@ final class VlaReadinessTests: XCTestCase {
         logs.feed(b"x\nok\n")
         assert notices==[b"N17-LOG "+line,b"N17-LOG log_record_too_long",b"N17-LOG ok"]
         notices.clear()
+        writes=[]
+        class Input:
+            closed=False
+            def close(self): self.closed=True
+            def write(self,data):
+                assert not self.closed
+                writes.append(data)
+                return len(data)
         class Child:
             terminated=False
+            def __init__(self): self.stdin=Input()
+            def poll(self): return 1 if self.terminated else None
             def terminate(self): self.terminated=True
             def wait(self,timeout): assert self.terminated and timeout==1
-        child=Child()
         def spawn(cmd,**kwargs):
-            assert cmd==[runner,"execute","right","1","101"]
+            assert cmd==[runner,"prepare","right","1","101",model]
             assert kwargs.get("start_new_session") and not kwargs.get("shell")
-            return child
+            assert kwargs["stdin"]==kwargs["stdout"]==kwargs["stderr"]==subprocess.PIPE
+            return Child()
         subprocess.Popen=staticmethod(spawn)
-        n17_start("right 1 101")
+        def prepare():
+            n17_prepare("right 1 101 "+encoded)
+            return n17[0]
+        child=prepare()
         n17[1].feed(b"partial")
         n17_stop()
         n17_stop()
-        assert child.terminated and n17 is None
+        assert child.terminated and child.stdin.closed and n17 is None
         assert notices==[b"N17-PROC right",b"N17-PROC stopped"]
+        ready=b"{\"mode\":\"ready\",\"side\":\"right\",\"epoch\":1,\"runtime_id\":101}\n"
+        for wrong in ("early","left 1 101","right 2 101","right 1 102"):
+            child=prepare()
+            n17[2].feed(ready)
+            n17[1].feed(ready.replace(b"101",b"102"))
+            n17[1].feed(ready[:-1])
+            assert not n17[1].ready
+            if wrong!="early": n17[1].feed(b"\n")
+            n17_send("right 1 101" if wrong=="early" else wrong)
+            assert not writes and child.terminated and n17 is None
+            assert b"dispatch_failed" in notices[-2]
+        child=prepare()
+        n17[1].feed(ready)
+        assert not writes and n17[1].ready
+        n17_send("right 1 101")
+        assert child.stdin.closed and not child.terminated
+        n17[1].feed(ready)
+        n17_send("right 1 101")
+        assert writes==[b"execute right 1 101\n"] and child.terminated
+
+        prompt="右手拿杯子\n放到盘子中 $(never-run)"
+        instruction=encode(json.dumps({"text":prompt,"ids":[42,103,94]},ensure_ascii=False))
+        def spawn_custom(cmd,**kwargs):
+            assert cmd==[runner,"prepare","right","1","101",model,instruction]
+            assert not kwargs.get("shell")
+            return Child()
+        subprocess.Popen=staticmethod(spawn_custom)
+        def receipt(text,active):
+            msg=dict(json.loads(ready),prompt=text,instruction_active=active)
+            return json.dumps(msg,ensure_ascii=False).encode("utf-8")+b"\n"
+        writes.clear()
+        for bad in (ready,receipt(prompt,False),receipt(prompt,1),receipt(prompt+"!",True)):
+            n17_prepare("right 1 101 "+encoded+" "+instruction)
+            n17[2].feed(receipt(prompt,True))
+            n17[1].feed(bad)
+            assert not n17[1].ready
+            n17_send("right 1 101")
+            assert not writes and n17 is None
+        n17_prepare("right 1 101 "+encoded+" "+instruction)
+        n17[1].feed(receipt(prompt,True))
+        assert n17[1].ready and not writes
+        n17_send("right 1 101")
+        assert writes==[b"execute right 1 101\n"]
+        n17_stop()
         """#
         let child = Process()
         child.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
@@ -194,16 +262,15 @@ final class VlaReadinessTests: XCTestCase {
     }
 
     @MainActor func testStartRechecksOnceAndCannotOutliveStopOrConnection() async throws {
-        let savedTarget = UserDefaults.standard.string(forKey: "vlaTarget")
-        defer { UserDefaults.standard.set(savedTarget, forKey: "vlaTarget") }
+        let task = VlaTask.defaults(for: .right, target: .robot)
+        let path = Data(task.modelPath.utf8).base64EncodedString()
         for scenario in ["stop", "disconnect", "emergency", "newEpoch", "newRuntime", "loss", "ok"] {
             var fresh = readyState()
             if scenario == "loss" { fresh.holdConfirmed = false }
             if scenario == "newEpoch" { fresh.epoch += 1 }
             if scenario == "newRuntime" { fresh.runtimeId = 102 }
             let bridge = PreflightBridge(fresh)
-            let console = Console()
-            console.vlaTarget = .robot
+            let console = Console(taskCatalog: .init(tasks: [task], selectedID: task.id))
             // Replace the entire SSH invocation. No real credentials or executor.
             let tunnel = RobotTunnel { process in
                 process.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -221,7 +288,11 @@ final class VlaReadinessTests: XCTestCase {
             console.startN17()
             console.startN17()
             for _ in 0..<100 where await bridge.checks == 0 { try await Task.sleep(for: .milliseconds(5)) }
-            XCTAssertTrue(console.vlaStarting)
+            XCTAssertEqual(console.vlaPhase, .checking)
+            XCTAssertFalse(console.canSendN17)
+            console.sendN17()
+            console.updateTaskCatalog(.init(tasks: [], selectedID: nil))
+            XCTAssertEqual(console.taskCatalog.selected, task)
             switch scenario {
             case "stop": console.stopN17()
             case "disconnect": console.endSession()
@@ -231,12 +302,13 @@ final class VlaReadinessTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(150))
             let checks = await bridge.checks
             XCTAssertEqual(checks, 1)
-            XCTAssertFalse(console.vlaStarting)
-            XCTAssertEqual(console.n17Running, scenario == "ok", scenario)
+            XCTAssertEqual(console.vlaPhase, scenario == "ok" ? .loading : .idle, scenario)
+            XCTAssertFalse(console.canSendN17)
+            console.sendN17()
             if scenario == "ok" {
                 console.stop()
                 for _ in 0..<100 where commands.count < 2 { try await Task.sleep(for: .milliseconds(5)) }
-                XCTAssertEqual(commands.prefix(2), ["N17-START right 1 101", "N17-STOP"])
+                XCTAssertEqual(commands.prefix(2), ["N17-PREPARE right 1 101 " + path, "N17-STOP"])
             } else {
                 XCTAssertTrue(commands.isEmpty, scenario)
             }

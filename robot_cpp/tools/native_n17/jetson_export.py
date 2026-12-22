@@ -10,15 +10,104 @@ from pathlib import Path
 import torch
 
 
-def convert(module):
+def _attention_input(value):
+    """An expert projection used only by SDPA, possibly in all four steps."""
+    for kind in ("aten::unflatten", "aten::transpose"):
+        uses = value.uses()
+        if len(uses) != 1 or uses[0].user.kind() != kind or uses[0].offset != 0:
+            return False
+        value = uses[0].user.output()
+    return all(use.user.kind() == "aten::scaled_dot_product_attention" and use.offset < 3
+               for use in value.uses())
+
+
+def _batch_condition(graph):
+    """Apply each time-only AdaLN projection once to the four time embeddings.
+
+    The sequential action updates and all state-dependent work stay in the
+    original order. Only the conditioning path is independent across steps.
+    """
+    by_weight = {}
+    for node in graph.nodes():
+        if node.kind() != "aten::linear":
+            continue
+        uses = node.output().uses()
+        if len(uses) == 1 and uses[0].user.kind() == "aten::chunk":
+            by_weight.setdefault(node.inputsAt(1), []).append(node)
+    if len(by_weight) != 33 or any(len(v) != 4 for v in by_weight.values()):
+        raise ValueError("Unexpected timestep projection shape")
+    first = next(iter(by_weight.values()))
+    inputs = [node.inputsAt(0) for node in first]
+    if any([node.inputsAt(0) for node in group] != inputs for group in by_weight.values()):
+        raise ValueError("AdaLN projections do not share time embeddings")
+
+    def hoist(node):
+        if node.isBefore(first[0]):
+            return
+        if node.kind() not in {"aten::silu", "aten::linear", "aten::expand", "aten::select",
+                                "prim::ListConstruct", "prim::Constant", "aten::Int"}:
+            raise ValueError(f"Unexpected time embedding dependency: {node.kind()}")
+        for argument in node.inputs():
+            hoist(argument.node())
+        node.moveBefore(first[0])
+
+    for item in inputs:
+        hoist(item.node())
+    with graph.insert_point_guard(first[0]):
+        tensors = graph.create("prim::ListConstruct", inputs)
+        tensors.output().setType(torch._C.ListType.ofTensors())
+        graph.insertNode(tensors)
+        batch = graph.insert("aten::cat", [tensors.output(), graph.insertConstant(0)])
+    for weight, nodes in by_weight.items():
+        with graph.insert_point_guard(nodes[0]):
+            result = graph.insert("aten::linear", [batch, weight, nodes[0].inputsAt(2)])
+            for index, node in enumerate(nodes):
+                fields = [graph.insertConstant(i) for i in (0, index, index + 1, 1)]
+                node.output().replaceAllUsesWith(graph.insert("aten::slice", [result, *fields]))
+        for node in nodes:
+            node.destroy()
+    graph.lint()
+
+
+def convert(module, *, trace_device="mps", multiview=False, compact_weights=None):
+    if trace_device not in {"mps", "cpu"}:
+        raise ValueError("Unknown Stage C graph origin")
     graph = module.graph
+    if compact_weights:
+        _batch_condition(graph)
     half = set()
     devices = set()
     count = 0
+    attention = causal = gelu = 0
+    # Q/K/V and gate/up projections consume the same immutable activation.
+    # Reuse its FP16 representation for this fixed graph.
+    casts = {}
+
+    def cast(value, dtype):
+        if multiview and dtype == 5 and value in casts:
+            return casts[value]
+        result = graph.insert("aten::to", [value, graph.insertConstant(dtype),
+                              graph.insertConstant(False), graph.insertConstant(False),
+                              graph.insertConstant(None)])
+        if multiview and dtype == 5:
+            casts[value] = result
+        return result
+
     for node in list(graph.nodes()):
         if node.kind() == "prim::Constant" and str(node.output().type()) == "Device":
             devices.add(node.s("value"))
             node.s_("value", "cuda:0")
+        if compact_weights and node.kind() == "aten::repeat_interleave":
+            with graph.insert_point_guard(node):
+                node.replaceInput(0, cast(node.inputsAt(0), 5))
+        if multiview and node.kind() == "aten::scaled_dot_product_attention":
+            # Preserve the trained expert masks and dropout.
+            with graph.insert_point_guard(node):
+                for i in range(3):
+                    node.replaceInput(i, cast(node.inputsAt(i), 5))
+            attention += 1
+            causal += int(node.inputsAt(5).toIValue())
+            continue
         if node.kind() != "aten::linear":
             continue
         count += 1
@@ -32,19 +121,26 @@ def convert(module):
                 raise ValueError("Expected a registered linear parameter")
             half.add(arg.node().s("name"))
 
-        # Only dense projections run in FP16. Keep the residual stream, RMS,
-        # attention, input/output contract and small category matmuls in FP32.
+        # Keep the residual stream, RMS and category matmuls in FP32. The
+        # single-image export also keeps all attention and GELU in FP32.
         with graph.insert_point_guard(node):
-            def cast(value, dtype):
-                return graph.insert("aten::to", [value, graph.insertConstant(dtype),
-                                    graph.insertConstant(False), graph.insertConstant(False),
-                                    graph.insertConstant(None)])
-
             out = graph.insert("aten::linear", [cast(x, 5), node.inputsAt(1), bias])
-            node.output().replaceAllUsesWith(cast(out, 6))
+            uses = node.output().uses()
+            fast_gelu = multiview and len(uses) == 1 and uses[0].user.kind() == "aten::gelu"
+            gelu += int(fast_gelu)
+            keep_half = fast_gelu or (multiview and _attention_input(node.output()))
+            if compact_weights:
+                # The other operand is the FP32 residual. PyTorch promotes
+                # the sum without a separate full-size cast of this operand.
+                residual = len(uses) == 1 and uses[0].user.kind() == "aten::add" and uses[0].offset == 1
+                keep_half |= residual or weight.node().s("name") in compact_weights
+            node.output().replaceAllUsesWith(out if keep_half else cast(out, 6))
         node.destroy()
-    if devices != {"mps", "mps:0"} or count != 1057:
+    expected = {"mps", "mps:0"} if trace_device == "mps" else {"cpu"}
+    if devices != expected or count != (958 if compact_weights else 1057):
         raise ValueError(f"Unexpected Stage C graph: {devices}, {count} projections")
+    if multiview and (attention, causal, gelu) != (172, 16, 160):
+        raise ValueError(f"Unexpected three-view attention or GELU count: {attention}, {causal}, {gelu}")
     for name in sorted(half):
         param = getattr(module, name).half()
         if not torch.isfinite(param).all():

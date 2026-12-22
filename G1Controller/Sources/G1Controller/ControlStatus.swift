@@ -29,9 +29,32 @@ extension Snapshot {
         return runtimeId
     }
 
+    var macResumeBlocker: String? {
+        guard locked, mode == .stopped, stopAcknowledgement != nil, fatal != true else {
+            return "仅可解除软件急停。请先检查机载故障或维护状态。"
+        }
+        guard macResumeSupported == true else {
+            return "当前 PC2 版本不支持 Mac 解除急停，请使用 Vision Pro 或更新机载服务。"
+        }
+        guard !simulation, fatal == false, restartPending == false,
+              !visionFollowing, !apiOnline, moving != true, activationPending != true else {
+            return "请等待真机控制器进入可恢复状态。"
+        }
+        guard ready, validRuntime != nil, (1..<(1 << 53)).contains(epoch),
+              (1..<(1 << 53)).contains(sample), let age = feedbackAgeMs, (0..<150).contains(age)
+        else { return "等待机载关节反馈更新。" }
+        if recorder?.recording == true { return "请先停止机载录制。" }
+        if recorder?.flushing == true || recorder?.converting == true { return "正在保存录制，请稍候。" }
+        return canResume == true ? nil : "PC2 尚未允许解除，请核对持位及反馈状态。"
+    }
+
     // Report motion and hold confirmation independently of stop acceptance.
     var armActivity: String {
         if !ready { return "关节反馈已过期" }
+        if mode == .manual {
+            if reason == "manual_exit" || reason == "manual_stopped" { return "正在交还控制权" }
+            return active == true ? "上肢控制已接管" : "上肢控制交接中"
+        }
         if isReturning { return homeCustom == true ? "双臂正回到自定义姿态" : "双臂回位中" }
         if active == false { return visionFollowing ? "等待控制器就绪" : "控制器待命" }
         if mode == .vision && trackingHold == true {
@@ -56,6 +79,10 @@ extension Snapshot {
         if locked {
             if reason == "tracking_lost" { return "头显追踪中断，已停止接收动作。" }
             if let stopAcknowledgement {
+                if macResumeSupported == true && !simulation {
+                    let guidance = macResumeBlocker ?? "确认现场安全后，可点右上角「解除急停」恢复待命。"
+                    return "\(stopAcknowledgement)。" + guidance
+                }
                 if canResume == true && ready && restartPending != true {
                     return "\(stopAcknowledgement)。可在 Vision Pro 点「恢复待命」，跟随需重新启动。"
                 }
@@ -65,7 +92,7 @@ extension Snapshot {
         }
         if isReturning { return "双臂正在回到\(returnTarget)。" }
         if !ready { return "等待有效关节反馈。" }
-        if runtimeReady == false && (active == true || visionFollowing) { return "机载程序正在初始化。" }
+        if mode != .manual && runtimeReady == false && (active == true || visionFollowing) { return "机载程序正在初始化。" }
         switch mode {
         case .hold:
             if active == false { return "控制器尚未启用。" }
@@ -81,6 +108,7 @@ extension Snapshot {
             }
             switch reason {
             case "vision_resume": return "Vision Pro 已恢复待命。重新准备双手后可启动跟随。"
+            case "mac_resume": return "软件急停已解除，机器人已恢复待命。请按需重新选择控制模式。"
             case "api_timeout": return "上一个 API 目标已超时。"
             case "vision_home":
                 return holdConfirmed ? "已回到\(returnTarget)。" : "回位指令已结束，等待持位确认。"
@@ -92,6 +120,7 @@ extension Snapshot {
             case "vision_timeout", "ik_timeout", "stale_ik": return "跟随目标已过期。"
             default: return independentVision ? "Vision Pro 可独立遥操，无需保持 Mac 连接。" : "等待头显发起跟随。"
             }
+        case .manual: return "手动关节控制已接管。请在「手动控制」中查看模式和关节反馈。"
         case .api:
             if apiOnline { return "正在接收 API 目标。" }
             return reason == "api_timeout" ? "上一个 API 目标已超时。" : "暂无 API 目标。"

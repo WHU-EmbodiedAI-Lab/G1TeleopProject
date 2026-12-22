@@ -21,6 +21,11 @@ class Storage {
     void persist_lock();
     // Call only after a successful, authorized reset of a known marker.
     void clear_lock();
+    // A planned service replacement must not acknowledge a software stop.
+    // This marker is independent of the non-resumable maintenance lock.
+    std::string saved_emergency() const;
+    void keep_emergency(const std::string &reason);
+    void clear_emergency();
 
   private:
     std::string dir_, boot_, key_, custom_key_;

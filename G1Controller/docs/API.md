@@ -2,6 +2,8 @@
 
 [C++ 机载服务](../../robot_cpp/README.md)的 v1 接口提供反馈、双臂启用、急停、录制和目标提交。头显跟随与回位优先，机载端按控制状态判断能否接收 API 动作。Vision Pro 的跟随、暂停、回位和维护重启走[头显接口](../../robot_cpp/docs/VISION.md)。
 
+按关节编号调角、控制灵巧手、按距离和转角移动，请使用[手动控制 API](ManualControl.md)。Mac 和 PC2 均可通过 `POST /v1/manual/mode` [直接切换三种模式](ManualControl.md#直接切换模式)，无需遥控器。交接期间也要保活，等目标模式就绪后再发送动作。手动接口与下文的 VLA 双臂目标接口共享控制器，使用独立的模式、角度单位和会话。手动控制期间不能同时启动头显跟随或独立的低层模型任务。在「移动 + 上肢」内可[单独授予或撤销上肢 VLA 控制权](ManualControl.md#移动模式的摆位和-vla-授权)，撤销后继续保活即可保留腰臂持位。
+
 ![头显、Mac 和 API 的控制请求](../../robot_cpp/docs/images/control.svg)
 
 ## 连接与凭据
@@ -41,8 +43,10 @@ python3 examples/vla_client.py --port 18765 --token-file "$HOME/.config/g1-vla/a
 | --- | --- | --- | --- |
 | `GET /v1/status` | Mac 或 API | 无 | 读取当前快照，不续约任何控制源 |
 | `POST /v1/mac/activate` | Mac | `{}` | 请求首次启用双臂控制器。须具备 `can_activate_arms` 条件，后续检查 `runtime_ready` 和 `hold_confirmed` |
+| `POST /v1/mac/resume` | Mac | `runtime_id`、`epoch`、`sample` | 操作员明确确认后，解除当次软件急停并恢复待命 |
 | `POST /v1/mac/stop` | Mac | `{}` | 请求停止跟随或回位、尝试双臂持位并拒绝新动作。无需 `epoch` 或监督会话 |
 | `POST /v1/api/target` | API | `{"epoch":E,"sample":S,"seq":N,"q":Q}` | 从当前有效观测提交一组双臂绝对关节角，机载端按[切换条件](#自动切换)受理或拒绝 |
+| `/v1/manual/*` | PC2 的 API 角色或 Mac 的独立本机令牌 | 见[手动写入协议](ManualControl.md#写入协议) | 仅手动接口可通过 Mac 回环端口 `18796` 访问。PC2 仍使用 `8765` |
 
 Mac 的常规轮询、触觉刷新和本机采集使用同一个 GET 路径。机载录制使用[资料接口](#机载摆位和资料同步)。急停使用独立 HTTP 会话。默认配置拒绝[旧监督接口](#旧版监督接口)，即使调用者持有旧会话标识也无法切源、复位或重启。凭据和来源校验仍然生效。
 
@@ -54,9 +58,10 @@ Mac 的常规轮询、触觉刷新和本机采集使用同一个 GET 路径。�
 | --- | --- |
 | `simulation` | 正式 Mac 连接要求此字段为 `false`。合成反馈测试固定为 `true` |
 | `epoch`、`sample` | 当前仲裁代次和反馈样本号。尚无有效样本时 sample 可为 0 |
-| `mode`、`reason`、`locked` | 机载状态、原因码和停止接收动作标记。默认 `vision` 表示待命或执行头显请求，`api` 表示 API 控制，`stopped` 拒绝新动作。旧监督模式还可出现 `hold` |
+| `mode`、`reason`、`locked` | 机载状态、原因码和停止接收动作标记。默认 `vision` 表示待命或执行头显请求，`api` 表示双臂 API 控制，`manual` 表示手动控制，`stopped` 拒绝新动作。旧监督模式还可出现 `hold` |
+| `manual_mode` | 控制器的手动模式，取值为 `off`、`upper`、`mobile` 或 `full`。交接中的目标模式 `pending_mode`、就绪状态 `ready`、各轴权限和实际角度请查 `GET /v1/manual/status` |
 | `ready`、`active`、`feedback_age_ms` | 反馈是否新鲜、是否近期成功写入、距最近有效反馈的毫秒数。未知年龄为 null |
-| `runtime_ready` | 真机上的首次控制器初始化是否全部完成。启动待命时为 false，首启可由 Vision Pro 跟随或 Mac 启用双臂请求发起。初始化完成不会解除已有停机状态。 |
+| `runtime_ready` | 低层控制器是否已启用。启动待命时为 false，首启可由 Vision Pro 跟随、Mac 启用双臂或低层手动模式发起。原厂步态下的手动控制请检查 `/v1/manual/status` 的 `ready` |
 | `mac_stop_only` | 默认 `true`，禁用旧监督接口，允许显式请求启用双臂，启用头显优先的 API 自动切换。字段缺失时不能据此推断服务已升级 |
 | `supervision_required` | 默认 `false`。兼容旧监督协议时为 `true`，新版 Mac 始终不发送监督心跳 |
 | `vision_independent` | `true` 表示 `mode=vision` 允许头显在 `mac_online=false` 时独立工作。正常启动时默认授权 Vision Pro。字段缺失或为 `false` 时，仍按旧版监督要求处理 |
@@ -71,7 +76,8 @@ Mac 的常规轮询、触觉刷新和本机采集使用同一个 GET 路径。�
 | `hold_error_joint`、`hold_error_limit_rad` | 最大位置误差所在关节及持位上限。没有有效持位参考或误差为零时关节名为空 |
 | `hold_speed_joint`、`hold_speed_rad_s`、`hold_speed_limit_rad_s` | 持位期间最大速度所在关节、最大绝对速度及阈值。该关节可能与最大误差关节不同 |
 | `gravity_scale` | 最近一次成功提交的命令中用于实时重算重力的比例，未激活时为空。此值不代表力矩传感器读数 |
-| `can_resume` | 普通软件急停后，仲裁器是否允许头显申请恢复待命。头显还须核对完整心跳的 `CAN_RESUME`。此字段不赋予 Mac 或 API 复位能力 |
+| `can_resume` | PC2 当前允许恢复待命。头显还须核对完整心跳的 `CAN_RESUME` |
+| `mac_resume_supported` | PC2 提供 Mac 软件急停解除接口。缺失时，Mac 不尝试调用旧的监督复位接口 |
 | `can_reset`、`can_select_vision`、`can_select_api` | 旧监督协议的可用性提示，默认配置下均为 `false` |
 | `q`、`dq` | 14 维实测双臂位置和速度，单位 rad 和 rad/s |
 | `joints`、`rpy`、`battery` | 29 维全身关节角、3 维惯导欧拉角、0 至 100 的电量百分比。角度为 rad |
@@ -98,7 +104,7 @@ Mac 的常规轮询、触觉刷新和本机采集使用同一个 GET 路径。�
 
 Mac 发出急停后，若未确认结果，会先回读状态再决定是否重试。检测到服务更换时会停止向新进程重发。机载端收到请求后使旧代次失效，停止跟随或回位并撤销当前 API 目标。Mac 急停原因为 `mac_stop`，头显急停原因为 `vision_stop_emergency`。如已处于维护或故障停机，仍保留原始原因。双臂尚未启用时，急停不会开启写入。已启用时，机载端尝试在最近有效实测姿态持位。请现场核实实际状态。
 
-普通软件急停由操作员在头显明确点[「恢复待命」](../../G1TeleopAVP/README.md#头显与-mac-急停后)。成功后 `mode=vision`、`reason=vision_resume`，更新 `epoch`，保持 `vision_following=false`。继续跟随须重新准备双手并手动开始。API 需要恢复待命后的全新观测。维护和故障停机需现场处理。
+检查现场并排除急停原因。机载录制、保存和转换结束后，在 Mac 右上角点「解除急停」并确认，或在头显点[「恢复待命」](../../G1TeleopAVP/README.md#头显与-mac-急停后)。Mac 使用独立的 Mac 凭据提交当前实例、急停代次和该代次内最近 700 毫秒的反馈样本。重复急停使旧确认失效。服务拒绝过期请求，客户端不自动重试。成功后 `mode=vision`、`reason=mac_resume` 或 `vision_resume`，更新 `epoch`，保持 `vision_following=false`。继续跟随须重新准备双手并手动开始。API 需要恢复待命后的全新观测。维护和故障停机需现场处理。
 
 独立跟随期间，Mac 接入或退出不会停止跟随。每个有效手帧最多推进一次目标。过期帧和部分写入超时按[机载规则](../../robot_cpp/docs/MOTION.md#追踪有效性与写入边界)处理。追踪明确失效或追踪数据达到 250 ms 有效期时，废弃旧动作，须重新准备双手并手动开始。配套 C++ 服务在回位时单独校验头姿，失去有效追踪后取消本次回位。
 
@@ -114,13 +120,14 @@ Mac 发出急停后，若未确认结果，会先回读状态再决定是否重�
 
 | 情况 | 机载行为 |
 | --- | --- |
-| 冷启动、双臂未启用或初始化未完成 | 可读状态，拒绝 API 动作。首次启用需在头显开始跟随或在 Mac 请求启用双臂控制器 |
+| 冷启动、双臂未启用或初始化未完成 | 可读状态，拒绝模型动作。头显跟随、Mac 启用双臂或低层手动模式可首次启用控制器 |
+| `mode=manual` | 拒绝模型动作和新的头显跟随请求。须先结束手动控制，并依据最新状态重新判断能否接管 |
 | 头显跟随或回位中 | 拒绝 API 目标，不排队。短时缺帧若仍在跟随，也不能接管 |
 | `mode=vision` 且头显未跟随或回位 | 等待有效反馈、已启用的控制器和确认持位。首个通过校验的目标将 `mode` 改为 `api` 并更新 `epoch` |
 | `mode=api` 且目标仍有效 | 可按新样本继续提交。连接头显或准备双手不改变来源 |
 | 头显主动「开始跟随」并获机载确认 | 服务立即废弃当前 API 目标并更新 `epoch`。旧代次请求失效 |
 | API 目标到期 | 请求持位，回到 `mode=vision` 待命，更新 `epoch`。不自动开始跟随 |
-| 急停、故障或维护停机 | 拒绝所有新动作。普通软件急停仅可由头显[恢复待命](../../G1TeleopAVP/README.md#头显与-mac-急停后)，之后仍需全新观测 |
+| 急停、故障或维护停机 | 拒绝所有新动作。普通软件急停可由 Mac 解除或在头显[恢复待命](../../G1TeleopAVP/README.md#头显与-mac-急停后)，之后仍需全新观测 |
 
 ### 目标与时效
 
@@ -175,9 +182,11 @@ Mac 鉴权的状态响应附带 `vision_battery`（0–100）、`vision_power_st
 
 ## 机载摆位和资料同步
 
-API 角色向 `/v1/api/move` 提交本次 `epoch`、新鲜的 `sample` 和 `preset`。选 `model` 为双臂对称前伸并复位双手，选 `sides` 为垂臂。预设与显式 `q` 互斥。`model_reset_pending` 为真时禁止提交模型动作，须重新完成复位。
+API 角色向 `/v1/api/move` 提交本次 `epoch`、新鲜的 `sample` 和 `preset`。选 `model` 为双臂对称前伸并复位双手，选 `sides` 为垂臂。预设与显式 `q` 互斥。低层摆位中或反馈中断使 `model_reset_pending` 为真时，不能提交低层模型动作。反馈有效但摆位结束仍未到位时，PC2 返回 `reason=api_pose_warning`、`model_pose_warning=true` 和 `model_reset_pending=false`。这是警告，仍需正常满足持位和首步检查。移动模式的分通道警告见[手动控制](ManualControl.md#移动模式的摆位和-vla-授权)。
 
 Mac 角色通过 `POST /v1/mac/record/start` 和 `stop` 提交当前 `runtime_id`。机载状态的 `recorder` 给出录制、写盘、缓存时长、采样及三路帧数。
+
+`POST /v1/mac/record/live` 仅提交 `runtime_id`。PC2 异步保存请求前最多 30 秒的缓存，保留当前录制和控制状态。收到成功回执后，在 `recorder` 中核对 `live_flushing=false`、`live_error` 为空和 `last_live_id` 已更新。写入繁忙或无可用缓存时返回 `409 live_unavailable`。
 
 `POST /v1/mac/record/list` 接收从 0 起的 `page`，仅返回已保存录制的清单。用户点「下载所选」后，Mac 才对所选记录调用 `POST /v1/mac/record/read`，提交 `id`、`file` 与 `offset`。下载独立于急停连接。中断后再次选择同一记录并发起下载，可按文件游标续传。
 

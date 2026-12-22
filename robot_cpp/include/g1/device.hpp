@@ -1,5 +1,6 @@
 #pragma once
 #include "g1/control.hpp"
+#include "g1/gait.hpp"
 #include <memory>
 
 namespace g1 {
@@ -33,6 +34,13 @@ struct Reading {
     std::array<double, 2> hand_stamp{{-INFINITY, -INFINITY}};
     std::optional<JointTelemetry> joint_data{};
     std::array<std::optional<FingerTelemetry>, 2> finger_data{};
+    bool finger_stop_supported() const {
+        for (const auto &side : finger_data)
+            if (!side || !std::all_of(side->reserve.begin(), side->reserve.end(),
+                    [](const auto &r) { return r[0] == 0x47314631u; }))
+                return false;
+        return true;
+    }
     bool hands_valid(double now, double ttl = .15) const {
         return fresh(now, hand_stamp[0], ttl) && fresh(now, hand_stamp[1], ttl);
     }
@@ -47,6 +55,8 @@ struct Reading {
     }
 };
 struct WriteTrace {
+    std::array<double, 15> frozen_lower{};
+    bool froze_lower = false;
     const char *stage = "device_write";
     bool arm_published = false;
     unsigned hands_published = 0;
@@ -59,11 +69,15 @@ class Device {
   public:
     virtual ~Device() = default;
     virtual std::optional<Reading> poll() = 0;
-    // Blocking vendor RPCs run off the writer thread. Only activate() may arm the writer.
+    // Blocking vendor RPCs run off the writer thread. Only activate() may arm rt/lowcmd.
     virtual bool prepare(const std::function<bool()> &authorized) = 0;
     virtual bool activate() = 0;
+    virtual bool activate_arms_only() { return false; }
+    // Only after the runtime has revoked low-level authority under its writer lock.
+    virtual bool disarm_low() { return false; }
     virtual bool write(Output &out, WriteTrace &trace) = 0;
     virtual bool simulation() const = 0;
+    virtual Gait *gait() { return nullptr; }
 };
 std::unique_ptr<Device> dds_device(const std::string &interface);
 } // namespace g1

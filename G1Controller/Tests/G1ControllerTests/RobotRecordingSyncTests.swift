@@ -247,4 +247,65 @@ final class RobotRecordingSyncTests: XCTestCase {
         XCTAssertEqual(sync.selection, [second.id])
         XCTAssertTrue(remote.reads.isEmpty)
     }
+
+    @MainActor func testTrashRequiresCurrentConfirmationAndPreservesOtherSelections() async throws {
+        let root = try workspace(), manual = fixture("manual"), emergency = fixture()
+        let archive = RecordingLibrary(root: root.appending(path: "library"))
+        let sync = RobotRecordingSync(root: root.appending(path: "sync"))
+        let remote = try Remote([manual, emergency])
+        let fetch: RobotRecordingFetch = { try await remote.fetch($0, $1) }
+        sync.connect(fetch: fetch)
+        await sync.refresh(archive: archive)?.value
+        sync.selection = [manual.id]
+        let downloaded: Set<UUID> = [emergency.id]
+        XCTAssertNil(sync.requestTrash([UUID()], downloaded: downloaded, runtime: 1))
+        XCTAssertNil(sync.requestTrash(downloaded, downloaded: downloaded, runtime: nil))
+        let stale = try XCTUnwrap(sync.requestTrash(downloaded, downloaded: downloaded, runtime: 1))
+        sync.connect(fetch: fetch)
+        await sync.refresh(archive: archive)?.value
+        var moved = [UUID]()
+        let move: @MainActor (UUID, Int) async throws -> Void = { id, runtime in
+            XCTAssertEqual(runtime, 1)
+            moved.append(id)
+        }
+        XCTAssertNil(sync.trash(stale, downloaded: downloaded, runtime: 1, move: move))
+        sync.selection = [manual.id]
+        let request = try XCTUnwrap(sync.requestTrash(downloaded, downloaded: downloaded, runtime: 1))
+        XCTAssertNil(sync.trash(request, downloaded: downloaded, runtime: 2, move: move))
+        XCTAssertNil(sync.trash(request, downloaded: [], runtime: 1, move: move))
+        let operation = try XCTUnwrap(sync.trash(request, downloaded: downloaded, runtime: 1, move: move))
+        XCTAssertNil(sync.download(archive: archive))
+        XCTAssertNil(sync.refresh(archive: archive))
+        await operation.value
+        XCTAssertNil(sync.trash(request, downloaded: downloaded, runtime: 1, move: move))
+        XCTAssertEqual(moved, [emergency.id])
+        XCTAssertEqual(sync.items.map(\.id), [manual.id])
+        XCTAssertEqual(sync.selection, [manual.id])
+        XCTAssertFalse(sync.busy)
+        XCTAssertTrue(remote.reads.isEmpty)
+    }
+
+    @MainActor func testTrashStopsOnFirstUnconfirmedMoveAndDoesNotReplay() async throws {
+        let root = try workspace(), rows = [fixture("manual"), fixture(), fixture()]
+        let archive = RecordingLibrary(root: root.appending(path: "library"))
+        let sync = RobotRecordingSync(root: root.appending(path: "sync"))
+        let remote = try Remote(rows)
+        sync.connect { try await remote.fetch($0, $1) }
+        await sync.refresh(archive: archive)?.value
+        let ids = sync.items.map(\.id)
+        sync.selection = Set(ids)
+        let request = try XCTUnwrap(sync.requestTrash(Set(ids), downloaded: [], runtime: 1))
+        var attempts = [UUID]()
+        await sync.trash(request, downloaded: [], runtime: 1) { id, _ in
+            attempts.append(id)
+            if attempts.count == 2 { throw LinkError.refused("recording_busy") }
+        }?.value
+        XCTAssertEqual(attempts, Array(ids.prefix(2)))
+        XCTAssertEqual(sync.items.map(\.id), Array(ids.dropFirst()))
+        XCTAssertEqual(sync.selection, Set(ids.dropFirst()))
+        XCTAssertTrue(sync.failed)
+        XCTAssertFalse(sync.busy)
+        XCTAssertNil(sync.requestTrash([ids[1]], downloaded: [], runtime: 1))
+        XCTAssertTrue(remote.reads.isEmpty)
+    }
 }
