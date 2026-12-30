@@ -136,7 +136,8 @@ class Control {
     bool tracking_authority() const { return following() || returning() || (manual_ && manual_->headset_owner); }
     Id vision_revision() const { return vision_revision_; }
     // Called under the runtime lock by the paired headset transport only.
-    bool headset_command(const std::string &, Id epoch, Id sample, double now, Device &, const Reading *);
+    bool headset_command(const std::string &, Id epoch, Id sample, double now, Device &, const Reading *,
+                         std::string *issue = nullptr);
     bool headset_frame(const Json &, double received, double now);
     void allow_deepseek(bool enabled) { deepseek_enabled_ = enabled; }
     void finish_deepseek(Id epoch, Id sample, const DeepSeekAction &, double now, const Reading *);
@@ -187,6 +188,9 @@ class Control {
         // Model plans never renew the operator's lease.
         bool vla = false, three_views = false, positioning = false, positioned = false;
         Id vla_revision = 0, vla_grant_sample = 0, motion_sample = 0;
+        Id transfer_barrier() const {
+            return std::max({written, vision_barrier, base_barrier, jog_sample, vla_revision, motion_sample});
+        }
         bool holding_fingers = false;
         double vla_since = -INFINITY, vla_deadline = -INFINITY;
         double settled_since = -INFINITY;
@@ -198,7 +202,7 @@ class Control {
         double arm_finished_at = -INFINITY;
         std::optional<Waist> waist;
         double gait_pause = -INFINITY;
-        bool entering = false, submitted = false;
+        bool entering = false, submitted = false, settling_hold = false;
         int initial_fsm = -1; // -1 identifies a verified low-level source.
         double deadline = 0;
     };
@@ -229,7 +233,11 @@ class Control {
     int feedback_joint_ = -1;
     double feedback_value_ = 0, feedback_limit_ = 0;
     Id manual_stop_sample_ = 0;
+    bool paused_hold_ = false;
+    std::string mode_progress(const GaitState &) const;
     bool manual_upper_ready(const GaitState &, double now) const;
+    bool mode_transfer_ready(const GaitState &, double now) const;
+    void abort_entry(double now, const std::string &reason);
     void cancel_upper_plan(bool hold = false);
     void leave_manual(double now, const char *reason);
     bool manual_step(double now, const Writer &emit);

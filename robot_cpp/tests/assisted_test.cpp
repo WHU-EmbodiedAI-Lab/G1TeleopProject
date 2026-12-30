@@ -218,6 +218,271 @@ void selection() {
     r.tick();
     assert(r.status()["mode"] == "upper" && !r.status()["waist_hold"]);
 }
+void mode_transfer() {
+    const Json claim{{"mode","upper"}, {"direct",true}, {"takeover",true}};
+    ManualRig r("upper");
+    const auto old = r.fields();
+    const auto advertised = [&] {
+        return vision_state(r.c.status(r.t), Json{{"ready",true}}).at("hb").at("VISION_CAN_TAKEOVER").get<bool>();
+    };
+    assert(advertised() && !r.c.status(r.t)["mac_online"]);
+    assert(r.request("manual_mode", claim).first == 409); // not another API lease
+    assert(!headset(r, "CMD_MOBILE")); // no current head observation
+    camera(r, 0, false);
+    assert(headset(r, "CMD_MOBILE"));
+    assert(!advertised() && r.status()["vision_owns_mode"] && r.status()["mode"] == "mobile");
+    assert(r.request("manual_keepalive", old).second["error"] == "stale_epoch");
+    assert(r.request("manual_mode", claim).first == 409); // no stable interval yet
+    for (int i = 0; i < 20; ++i) {
+        r.tick();
+        camera(r, 0, false);
+    }
+    const auto e = r.c.epoch();
+    assert(r.status()["can_takeover_vision"]);
+    r.reading.body.q[0] = .079;
+    assert(!r.status()["can_takeover_vision"] && r.request("manual_mode", claim).first == 409);
+    r.reading.body.q[0] = 0;
+    auto stale = claim;
+    stale["sample"] = r.fields()["sample"];
+    assert(r.c.command("CMD_PAUSE", 0, 0, r.t));
+    assert(!r.status()["can_takeover_vision"]);
+    r.tick();
+    assert(r.status()["can_takeover_vision"]);
+    assert(r.request("manual_mode", stale).second["error"] == "stale_sample");
+    assert(r.request("manual_mode", {{"mode","upper"}, {"direct",true}}).first == 409);
+    assert(r.request("manual_mode", {{"mode","full"}, {"direct",true}, {"takeover",true}}).first == 409);
+    assert(r.request("manual_mode", claim).first == 200);
+    assert(!r.status()["vision_owns_mode"] && r.c.epoch() != e);
+    assert(!r.c.headset_command("CMD_MOBILE", e, r.fields()["sample"], r.t, r.device, &r.reading));
+    assert(r.gait.moves == 0 && r.gait.jogs == 0);
+    for (auto name : {"upper", "mobile", "sport", "full"}) {
+        ManualRig s(name);
+        camera(s, 0, false);
+        const bool allowed = s.status()["mode"] == "upper" || s.status()["mode"] == "mobile";
+        assert(headset(s, s.status()["mode"] == "upper" ? "CMD_UPPER" : "CMD_MOBILE") == allowed);
+    }
+    ManualRig busy("mobile");
+    busy.gait.state.moving = true;
+    camera(busy);
+    assert(!headset(busy, "CMD_UPPER"));
+    busy.gait.state.moving = false;
+    assert(busy.request("manual_vla", {{"enabled",true}}).first == 200);
+    assert(!headset(busy, "CMD_UPPER"));
+}
+
+// Recreate a deliberate pause with the left shoulder 0.079 rad below its
+// last command. Simulate sensor feedback independently of the emitted goal.
+void paused(ManualRig &r) {
+    r.gait.state.odometry = r.gait.state.still = r.gait.allow_transition = true;
+    assert(r.request("manual_stop").first == 200);
+    r.tick();
+    camera(r);
+    assert(r.c.command("CMD_START", r.c.epoch(), r.fields()["sample"], r.t));
+    r.tick();
+    assert(r.c.command("CMD_PAUSE", 0, 0, r.t));
+    r.tick();
+    r.reading.body.q[0] = (*r.reading.body.joints)[15] = .079;
+    r.tick();
+    r.reading.body.q[0] = (*r.reading.body.joints)[15] = .079;
+    assert(!r.c.status(r.t)["hold_confirmed"] && r.status()["standby_ready"]);
+}
+
+void settle_then_switch() {
+    const Json mobile{{"mode","mobile"}, {"direct",true}, {"supported",true}, {"grounded",true}};
+    for (const bool headset_request : {false, true}) {
+        ManualRig r("upper", true);
+        paused(r);
+        if (headset_request) {
+            camera(r, 0, false);
+            assert(headset(r, "CMD_MOBILE"));
+        } else {
+            auto unconfirmed = mobile;
+            unconfirmed.erase("grounded");
+            assert(r.request("manual_mode", unconfirmed).second["error"] == "ground_required");
+            assert(r.request("manual_mode", mobile).first == 200);
+        }
+        const auto e = r.c.epoch();
+        r.tick();
+        assert(!r.device.disarms && r.last.gravity_scale == 0 && r.last.q[0] == 0);
+        assert(r.status()["pending_mode"] == "mobile" && r.status()["vision_owns_mode"] == headset_request);
+        for (int i = 0; i < 100 && !r.device.disarms; ++i) {
+            if (headset_request)
+                camera(r, 0, false);
+            else
+                assert(r.request("manual_keepalive").first == 200);
+            if (i < 75)
+                r.reading.body.q[0] = (*r.reading.body.joints)[15] = .079;
+            r.tick();
+            assert(r.last.q[0] == 0 && !r.last.hands);
+            if (i < 75)
+                assert(!r.device.disarms && r.status()["gait_reason"] == "hold_settling");
+        }
+        assert(r.device.disarms == 1 && r.gait.transitions == 1);
+        r.gait.state.low = r.gait.state.switching = false;
+        r.gait.state.fsm = 501;
+        r.gait.state.handoff_done = r.gait.state.ai = r.gait.state.ready = r.gait.state.sdk_authority = true;
+        r.tick();
+        assert(r.c.epoch() == e && r.status()["mode"] == "mobile" && !r.status()["switching"]);
+        assert(!r.gait.moves && !r.gait.jogs && !r.c.following());
+    }
+    enum Trial { recover, timeout, disconnect, emergency, excess };
+    for (auto scenario : {recover, timeout, disconnect, emergency, excess}) {
+        ManualRig r("upper", true);
+        paused(r);
+        if (scenario == excess) {
+            r.reading.body.q[0] = (*r.reading.body.joints)[15] = .12;
+            assert(r.request("manual_mode", mobile).second["error"] == "hold_unsettled");
+            continue;
+        }
+        assert(r.request("manual_mode", {{"mode","upper"},{"direct",true}}).first == 200);
+        r.tick();
+        if (scenario == emergency)
+            assert(r.request("manual_estop").first == 200);
+        for (int i = 0; i < 150 && r.status()["switching"]; ++i) {
+            if (scenario != disconnect)
+                assert(r.request("manual_keepalive").first == 200);
+            if (scenario == timeout || scenario == disconnect)
+                r.reading.body.q[0] = (*r.reading.body.joints)[15] = .079;
+            r.tick();
+        }
+        assert(!r.device.disarms && !r.gait.transitions && !r.status()["switching"]);
+        if (scenario == recover)
+            assert(r.status()["mode"] == "upper" && r.status()["ready"]);
+        if (scenario == timeout)
+            assert(r.status()["reason"] == "hold_unsettled");
+        if (scenario == disconnect)
+            assert(r.status()["reason"] == "transition_lease_lost" && r.last.gravity_scale == 0);
+        if (scenario == emergency)
+            assert(r.status()["locked"]);
+        if (scenario == timeout || scenario == disconnect) {
+            assert(!r.c.status(r.t)["hold_confirmed"]);
+            const auto epoch = r.c.epoch();
+            assert(r.request("manual_mode", mobile).first == 200);
+            assert(r.c.epoch() != epoch && r.status()["pending_mode"] == "mobile");
+            assert(!r.device.disarms && !r.gait.transitions);
+        }
+    }
+    // A watchdog sample can be newer than the last complete control frame.
+    for (bool before_request : {true, false}) {
+        ManualRig r("upper", true);
+        paused(r);
+        r.reading.body.q[0] = (*r.reading.body.joints)[15] = .05;
+        r.tick();
+        assert(r.c.status(r.t)["hold_confirmed"]);
+        if (before_request)
+            r.reading.body.q[0] = (*r.reading.body.joints)[15] = .079;
+        assert(r.request("manual_mode", mobile).first == 200);
+        r.tick();
+        assert(r.request("manual_keepalive").first == 200);
+        r.reading.body.q[0] = (*r.reading.body.joints)[15] = .079;
+        r.tick();
+        assert(!r.device.disarms && !r.gait.transitions);
+        assert(r.status()["gait_reason"] == "hold_settling");
+    }
+}
+// Keep an existing low-level manual writer, distinct from a paused vision hold.
+// The rig echoes each write, so inject the measured sag again before every tick.
+void manual_hold_handoff() {
+    const Json mobile{{"mode","mobile"}, {"direct",true}, {"supported",true}, {"grounded",true}};
+    const auto prepare = [](ManualRig &r, bool headset_owner) {
+        r.gait.state.odometry = r.gait.state.still = r.gait.allow_transition = true;
+        assert(r.request("manual_joint", {{"joint",15}, {"angle_deg",1.}}).first == 200);
+        for (int i = 0; i < 8; ++i)
+            r.tick();
+        if (headset_owner) {
+            assert(r.request("manual_stop").first == 200);
+            r.tick();
+            camera(r, 0, false);
+            assert(headset(r, "CMD_UPPER"));
+            r.tick();
+        }
+        assert(r.status()["ready"] && r.status()["vision_owns_mode"] == headset_owner);
+        assert(r.last.q[0] > 0 && !r.last.arm_sdk && r.last.gravity_scale < 1.);
+    };
+    const auto shoulder = [](ManualRig &r, double q) {
+        r.reading.body.q[0] = (*r.reading.body.joints)[15] = q;
+    };
+    enum Trial { head_first, tick_first, drift, timeout, mac_upper, mac_full };
+    for (auto trial : {head_first, tick_first, drift, timeout, mac_upper, mac_full}) {
+        const bool vision = trial != mac_upper && trial != mac_full;
+        ManualRig r(trial == mac_full ? "full" : "upper", true);
+        prepare(r, vision);
+        const auto goal = r.last.q;
+        const double sag = goal[0] + .079;
+        if (trial != drift) {
+            shoulder(r, sag);
+            r.tick();
+            shoulder(r, sag);
+        }
+        const auto start = r.t;
+        const auto target = trial == mac_full ? "sport" : "mobile";
+        if (vision) {
+            camera(r, 0, false);
+            assert(headset(r, "CMD_MOBILE"));
+        } else {
+            auto request = mobile;
+            request["mode"] = target;
+            assert(r.request("manual_mode", request).first == 200);
+        }
+        assert(r.status()["pending_mode"] == target);
+        if (trial == tick_first || !vision) {
+            r.tick();
+            assert(!r.device.disarms && r.last.q == goal);
+        } else {
+            r.t += .004; // A new-epoch camera packet arrives before the first writer tick.
+        }
+        double stable = 0;
+        for (int i = 0; i < 150 && !r.device.disarms; ++i) {
+            if (vision)
+                camera(r, 0, false);
+            else
+                assert(r.request("manual_keepalive").first == 200);
+            const bool recovered = trial != timeout && i >= (trial == tick_first ? 80 : 8);
+            shoulder(r, recovered ? goal[0] : sag);
+            const bool supported = r.last.gravity_scale == 1.;
+            r.tick();
+            if (trial == timeout && !r.status()["switching"])
+                break;
+            assert(r.last.q == goal && !r.last.arm_sdk && !r.last.hands);
+            if (recovered && supported && !stable)
+                stable = r.t;
+            if (!stable || r.t - stable < .15 - 1.e-8)
+                assert(!r.device.disarms && !r.gait.transitions);
+            if (!r.device.disarms)
+                assert(r.status()["gait_reason"] == "hold_settling");
+        }
+        if (trial == timeout) {
+            assert(r.t - start >= 4. && r.t - start < 4.04);
+            assert(!r.device.disarms && !r.gait.transitions && r.status()["reason"] == "hold_unsettled");
+        } else {
+            assert(r.device.disarms == 1 && r.gait.transitions == 1);
+        }
+        assert(!r.gait.moves && !r.gait.jogs);
+    }
+    for (bool speed : {false, true}) {
+        ManualRig r("upper", true);
+        prepare(r, true);
+        const auto epoch = r.c.epoch();
+        shoulder(r, r.last.q[0] + (speed ? .079 : .109));
+        if (speed)
+            r.reading.body.dq[0] = r.reading.joint_data->dq[15] = .16f;
+        camera(r, 0, false);
+        assert(!headset(r, "CMD_MOBILE") && r.c.epoch() == epoch);
+        assert(!r.device.disarms && !r.gait.transitions);
+    }
+    // A different owner must never inherit the existing writer's settling exception.
+    ManualRig r("upper", true);
+    prepare(r, false);
+    assert(r.request("manual_keepalive").first == 200);
+    for (int i = 0; i < 18; ++i)
+        r.tick();
+    assert(r.c.status(r.t)["vision_can_takeover"]);
+    const auto epoch = r.c.epoch();
+    shoulder(r, r.last.q[0] + .079);
+    camera(r, 0, false);
+    assert(!headset(r, "CMD_MOBILE") && r.c.epoch() == epoch);
+    assert(!r.device.disarms && !r.gait.transitions);
+}
 void sport() {
     ManualRig r("sport");
     assert(r.status()["ready"] && !r.status()["waist_hold"] && r.last.source.empty());
@@ -301,6 +566,9 @@ int main() {
 #ifndef G1_WITH_DDS
     targets();
     selection();
+    mode_transfer();
+    settle_then_switch();
+    manual_hold_handoff();
     tracking();
     headset_finger_fault();
     sport();

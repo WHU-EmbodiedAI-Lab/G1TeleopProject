@@ -106,6 +106,100 @@ template <class Condition> void until(Condition fn) {
     }
 }
 #ifndef G1_WITH_DDS
+// Exercise the paired headset route and the Mac's local API in one runtime.
+// Only the in-memory SDK writer is available. There is no Mac supervisor.
+void mode_handoff(const std::string &assets) {
+    Temp temp;
+    ManualRig::TestGait gait;
+    auto &g = gait.state;
+    g.known = g.ready = g.ai = g.still = g.odometry = g.sdk_authority = true;
+    g.fsm = 501;
+    struct Drive : ManualRig::TestDevice {
+        using TestDevice::TestDevice;
+        std::optional<Reading> poll() override {
+            Reading r;
+            r.body.stamp = monotonic();
+            r.body.joints.emplace();
+            r.body.rpy.emplace();
+            r.joint_data.emplace();
+            return r;
+        }
+        bool write(Output &out, WriteTrace &) override {
+            assert(out.arm_sdk && !out.hands && !out.lower && out.q == Arm{});
+            return true;
+        }
+    } drive(gait);
+    Storage storage(temp.path, std::string(64, 'a'), "81234567-0123-41ab-8389-000000000000");
+    const std::string peer = "192.0.2.100";
+    Runtime runtime({{"assets", assets}, {"raw_dir", temp.path}, {"vision_ip", peer}}, drive,
+                    [](const auto &) { return Image{}; }, storage, false);
+    runtime.start();
+    const auto routes = runtime.routes();
+    auto api = [&](const std::string &action, Json body = Json::object()) {
+        return runtime.api("api", "manual_" + action, body);
+    };
+    auto fields = [&] {
+        const auto s = api("status").second;
+        return Json{{"runtime_id", s.at("runtime_id")}, {"epoch", s.at("epoch")},
+                    {"sample", s.at("sample")}, {"client", std::string(32, 'b')}};
+    };
+    auto pose = [&](const Json &h) {
+        auto event = tracking_fixture::camera();
+        event["ts"] = Id(monotonic() * 1000);
+        if (h.at("CONTROL_PHASE") == "manual") {
+            event["manual_epoch"] = h.at("CONTROL_EPOCH");
+            event["manual_runtime"] = h.at("RUNTIME_ID");
+        }
+        routes.event(parse_vuer(Json::to_msgpack(event)));
+    };
+    auto select = [&](const Json &h, const std::string &verb) {
+        auto path = "/cmd?c=" + verb + "." + h.at("CONTROL_EPOCH").dump() + "." + h.at("CONTROL_SAMPLE").dump();
+        return routes.launcher("POST", path, peer, {}).second.at("ok").get<bool>();
+    };
+    until([&] { return fields()["sample"] > 1; });
+    const auto idle = routes.heartbeat();
+    assert(idle["VISION_INDEPENDENT"] && !idle["MAC_ONLINE"]);
+    assert(!select(idle, "CMD_UPPER")); // no camera observation yet
+    pose(idle);
+    assert(select(idle, "CMD_UPPER"));
+    until([&] {
+        std::this_thread::sleep_for(20ms);
+        const auto h = routes.heartbeat();
+        assert(h["VISION_OWNS_MODE"] && !h["START"]);
+        pose(h);
+        return api("status").second.at("can_takeover_vision").get<bool>();
+    });
+    auto mac = fields();
+    mac.update(Json{{"mode", "mobile"}, {"direct", true}, {"takeover", true}});
+    assert(api("mode", mac).first == 200);
+    assert(!select(idle, "CMD_UPPER"));
+    until([&] { return routes.heartbeat().at("VISION_CAN_TAKEOVER").get<bool>(); });
+    const auto mobile = routes.heartbeat();
+    assert(!mobile["VISION_OWNS_MODE"] && mobile["MANUAL_MODE"] == "mobile");
+    const auto previous = fields();
+    pose(mobile);
+    assert(select(mobile, "CMD_UPPER"));
+    assert(api("keepalive", previous).second.at("error") == "stale_epoch");
+    const auto upper = routes.heartbeat();
+    assert(upper["VISION_OWNS_MODE"] && upper["MANUAL_MODE"] == "upper" && !upper["START"] &&
+           !upper["HEAD_FOLLOW"] && !upper["MOVING"] && !upper["MAC_ONLINE"]);
+    // Same headset, SDK already in FSM 501. A fresh pose in this epoch
+    // switches the arm/waist lease without a service transition or walking.
+    until([&] { return routes.heartbeat().at("CONTROL_SAMPLE") != upper.at("CONTROL_SAMPLE"); });
+    const auto current = routes.heartbeat();
+    assert(!select(current, "CMD_MOBILE")); // previous-epoch pose is insufficient
+    pose(current);
+    assert(select(current, "CMD_MOBILE"));
+    const auto moved = routes.heartbeat();
+    assert(moved.at("CONTROL_EPOCH") != current.at("CONTROL_EPOCH") && moved.at("VISION_OWNS_MODE") &&
+           moved.at("MANUAL_MODE") == "mobile" && moved.at("PENDING_MODE").is_null() &&
+           !moved.at("MODE_SWITCHING") && !moved.at("START") && !moved.at("HEAD_FOLLOW") &&
+           !moved.at("MOVING") && moved.at("MODE_ISSUE").is_null());
+    assert(!select(current, "CMD_MOBILE"));
+    runtime.stop();
+    assert(!gait.moves && !gait.jogs && !gait.transitions && !drive.disarms);
+}
+
 // Exercise the actual runtime threads while the planner is intentionally
 // blocked. This test never reads a key or opens a network connection.
 void delayed_plan(const std::string &assets) {
@@ -785,6 +879,7 @@ int main(int argc, char **argv) {
     assert(argc == 2);
     hand_feedback_window();
 #ifndef G1_WITH_DDS
+    mode_handoff(argv[1]);
     delayed_plan(argv[1]);
 #endif
     presets(argv[1]);

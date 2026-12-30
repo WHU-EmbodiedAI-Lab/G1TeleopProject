@@ -12,9 +12,13 @@
 
 ## 手动会话与头部移动
 
-配对头显可通过 HTTP 8099 的空请求体 POST 调用 `/cmd?c=CMD_UPPER.E.S`、`CMD_MOBILE.E.S`、`CMD_HEAD_ON.E.S` 和 `CMD_HEAD_OFF`。E/S 来自新鲜状态的代次和样本号。关闭跟随移动无需等待新样本。服务拒绝由头显选择其余模式，禁止切换其他客户端持有的会话。切换时要求现场确认和有效头姿。参见[四种模式](ASSISTED.md)。
+配对头显可通过 HTTP 8099 的空请求体 POST 调用 `/cmd?c=CMD_UPPER.E.S`、`CMD_MOBILE.E.S`、`CMD_HEAD_ON.E.S` 和 `CMD_HEAD_OFF`。E/S 来自新鲜状态的代次和样本号。关闭跟随移动无需等待新样本。服务拒绝由头显选择其余模式。切换时要求现场确认和有效头姿。参见[四种模式](ASSISTED.md)。
+
+默认配置允许头显在待命时自行选择模式。已有其他控制端持有 `upper` 或 `mobile` 时，只有 `VISION_CAN_TAKEOVER=true` 才可确认接管。服务器收到请求时会再次核对会话、动作、稳定时间和反馈。接管会更新代次，切换和保活不依赖 Mac。心跳中 `MOVING` 表示机载正在执行移动，旧服务缺少交接字段时不应显示跨端接管。
 
 `/state` 的心跳提供 `MANUAL_MODE`、`PENDING_MODE`、`MODE_SWITCHING`、`CAN_VISION`、`VISION_OWNS_MODE` 与 `HEAD_FOLLOW`。手动会话下开始或暂停上肢跟随不改变原所有者的代次，旧样本不能在暂停后再次启动。头显只在确认机载进程和新代次后，随普通 `CAMERA_MOVE` 发送成对的 `manual_runtime` 与 `manual_epoch`，时间戳为单调毫秒。旧包不能续约新模式，回位包与普通手动包互斥。只允许头显为自己建立的模式续约。切换到其他跟踪连接会终止头显拥有的会话。
+
+切换响应中的 `ok` 表示请求是否受理。立即拒绝时返回 `reason` 与中文 `msg`。受理后查看 `MODE_PROGRESS`，包括心跳等待 `handoff_wait_lease`、双臂稳定等待 `hold_settling` 和站立确认等步骤。若交接中止，查看 `CONTROL_REASON`、`GAIT_REASON` 和可显示的 `MODE_ISSUE`。成功时 `MODE_ISSUE` 为空。客户端使用新代次的实际模式和归属核对结果。
 
 ## 宿主约定
 

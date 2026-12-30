@@ -10,6 +10,15 @@ struct ManualRig {
     struct TestGait : Gait {
         GaitState state;
         int stops = 0, moves = 0, jogs = 0, renewals = 0;
+        int transitions = 0;
+        bool allow_transition = false;
+        bool transition(bool regular, int initial_fsm) override {
+            ++transitions;
+            if (!allow_transition || !regular || initial_fsm != -1)
+                return false;
+            state.switching = true;
+            return true;
+        }
         int forward = 0, left = 0, turn = 0;
         double distance = 0, lateral = 0, yaw = 0, speed = 0, turn_speed = 0;
         std::optional<double> budget;
@@ -53,6 +62,8 @@ struct ManualRig {
     struct TestDevice : Device {
         TestGait &backend;
         bool arms_only = false, all_joints = false;
+        int disarms = 0;
+        bool disarm_low() override { ++disarms; return backend.allow_transition; }
         explicit TestDevice(TestGait &g) : backend(g) {}
         Gait *gait() override { return &backend; }
         std::optional<Reading> poll() override { return std::nullopt; }

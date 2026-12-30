@@ -41,27 +41,39 @@ void Control::pause_headset() {
 }
 
 bool Control::headset_command(const std::string &verb, Id e, Id sample, double t, Device &device,
-                              const Reading *reading) {
+                              const Reading *reading, std::string *issue) {
     expire(t);
+    const auto reject = [&](const std::string &reason) {
+        if (issue)
+            *issue = reason;
+        return false;
+    };
     if (verb == "CMD_HEAD_OFF") {
         stop_head();
         return true;
     }
     const bool select = verb == "CMD_UPPER" || verb == "CMD_MOBILE";
-    if (!reading || !fresh(t, camera_stamp_, .15) || !fresh(t, reading->body.stamp, .1) ||
-        !e || e != epoch_ || (manual_ && sample <= manual_->vision_barrier))
-        return false;
+    if (!reading || !fresh(t, reading->body.stamp, .1))
+        return reject("feedback_unavailable");
+    if (!fresh(t, camera_stamp_, .15))
+        return reject("camera_stale");
+    if (!e || e != epoch_ || (manual_ && sample <= manual_->vision_barrier))
+        return reject("stale_epoch");
     if (select) {
-        // Route only the two explicit, operator-confirmed choices through the
-        // same support/stand checks as a local manual owner. Never steal a lease.
-        if ((manual_ && !manual_->headset_owner) || (!manual_ && mode_ != "vision"))
-            return false;
+        // An explicit mode choice can transfer an idle upper-body session.
+        // Tracking and ordinary start packets can never request that transfer.
+        if (!manual_ && mode_ != "vision")
+            return reject("controller_busy");
+        if (manual_ && !manual_->camera_ms)
+            return reject("camera_stale");
         Json fields{{"client", std::string(32, '0')}, {"runtime_id", runtime_}, {"epoch", e},
                     {"sample", sample}, {"supported", true}, {"direct", true},
                     {"mode", verb == "CMD_UPPER" ? "upper" : "mobile"}, {"grounded", verb == "CMD_MOBILE"}};
-        if (manual("manual_mode", fields, t, device, reading, std::nullopt, true).first != 200 || !manual_)
-            return false;
-        manual_->headset_owner = true;
+        if (manual_ && !manual_->headset_owner)
+            fields["takeover"] = true;
+        const auto reply = manual("manual_mode", fields, t, device, reading, std::nullopt, true);
+        if (reply.first != 200 || !manual_)
+            return reject(reply.second.value("error", "controller_busy"));
         return true;
     }
     if (!manual_ || !manual_->camera_ms || !headset_available(t) || !reading->hands_valid(t) || !reading->finger_stop_supported() ||

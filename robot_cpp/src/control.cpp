@@ -191,6 +191,7 @@ void Control::freeze(double t) {
     }
 }
 void Control::change(const std::string &mode, const std::string &why, double t, bool following) {
+    paused_hold_ = mode == "vision" && why == "vision_stop";
     retake_still_since_ = -INFINITY;
     if (mode != "stopped")
         emergency_latched_ = false;
@@ -459,6 +460,7 @@ Json Control::status(double t) {
     bool ok = ready(t), online = fresh(t, mac_, 1.2), locked = mode_ == "stopped", confirmed = held(t);
     bool selectable = mode_ == "hold" && ok && online;
     const bool holding = ok && source_ == "hold" && hold_;
+    const auto gait = gait_ ? gait_->status() : GaitState{};
     Peak error, speed;
     if (holding) {
         error.include(frame_->q, *hold_);
@@ -473,6 +475,8 @@ Json Control::status(double t) {
         {"finger_fault_paused_vla", finger_paused_vla_},
         {"arm_sdk_weight", manual_ && manual_->sdk ? Json(manual_->weight) : Json(nullptr)},
         {"pending_mode", manual_ && manual_->entering ? Json(manual_->mode) : Json(nullptr)},
+        {"gait_reason", gait.reason},
+        {"mode_progress", manual_ && manual_->entering ? Json(mode_progress(gait)) : Json(nullptr)},
         {"reason", reason_},
         {"locked", locked},
         {"fatal", fatal_},
@@ -491,6 +495,8 @@ Json Control::status(double t) {
         {"vision_following", following()},
         {"can_vision", headset_available(t)},
         {"vision_owns_mode", manual_ && manual_->headset_owner && !manual_->releasing},
+        {"vision_can_takeover", manual_ && !manual_->headset_owner && mode_transfer_ready(gait, t)},
+        {"base_moving", gait.moving || gait.jogging},
         {"head_follow", manual_ && manual_->head_follow},
         {"mode_switching", release_sdk_ || (manual_ && (manual_->entering || manual_->releasing))},
         {"tracking_hold", mode_ == "vision" && (reason_ == "tracking_lost" || reason_ == "vision_timeout" ||

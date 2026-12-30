@@ -253,6 +253,13 @@ Json controls(const std::string &dir) {
     CHECK(req("GET", "/state", "127.0.0.1").first == 200);
     const std::string start = "/cmd?c=CMD_START.25.43", home = "/cmd?c=CMD_PAUSE_HOME.25.43";
     const std::string restart = "/cmd?c=CMD_RESTART.25.43";
+    auto outcome = s;
+    outcome["reason"] = "transition_lease_lost";
+    outcome["gait_reason"] = "transition_cancelled";
+    const auto failed = g1::vision_state(outcome, c).at("hb");
+    CHECK(failed.at("CONTROL_REASON") == "transition_lease_lost" && failed.at("MODE_ISSUE").is_string() &&
+          failed.at("GAIT_REASON") == "transition_cancelled");
+    CHECK(status.at("hb").at("MODE_ISSUE").is_null());
     const std::string resume = "/cmd?c=CMD_RESUME.25.43";
     const std::string stop = "/cmd?c=CMD_ESTOP", set_home = "/cmd?c=CMD_SET_HOME.25.43";
     for (const auto &address : {monitor, std::string("127.0.0.1"), std::string("192.0.2.102")}) {

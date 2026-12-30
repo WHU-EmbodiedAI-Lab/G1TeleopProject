@@ -618,12 +618,22 @@ struct Runtime::State {
             if (select || verb == "CMD_HEAD_ON" || verb == "CMD_HEAD_OFF" ||
                 (verb == "CMD_START" && ctrl.status(t).at("mode") == "manual")) {
                 const bool was_started = ctrl.started();
-                ok = running && !maintenance && path == "/cmd?c=" + msg && e <= max_id && s <= max_id &&
-                     (!select || (!recording && !pending_home && !convert_pending && !r.at("flushing").get<bool>())) &&
-                     ctrl.headset_command(verb, e, s, t, device, latest ? &*latest : nullptr);
+                if (select && (recording || pending_home || convert_pending || r.at("flushing").get<bool>()))
+                    return {{"ok", false}, {"msg", "请等待录制、保存和数据处理结束"}};
+                std::string issue;
+                const auto state = ctrl.status(t);
+                if (state.at("locked") == true)
+                    issue = state.at("reason").get<std::string>();
+                else
+                    ok = running && !maintenance && path == "/cmd?c=" + msg && e <= max_id && s <= max_id &&
+                         ctrl.headset_command(verb, e, s, t, device, latest ? &*latest : nullptr, &issue);
                 if (!was_started && ctrl.started() && latest)
                     activation_pose = latest->body.joints;
-                return {{"ok", ok}, {"msg", ok ? "ok" : "请核对控制权、追踪与机载就绪状态"}};
+                if (ok)
+                    return {{"ok", true}, {"msg", "ok"}};
+                const auto text = mode_message(issue);
+                return {{"ok", false}, {"msg", text ? text : "请核对控制权、追踪与机载就绪状态"},
+                        {"reason", issue}};
             }
             bool resume = m[1] == "CMD_RESUME";
             if (m[1] == "CMD_SET_HOME") {
@@ -1215,6 +1225,14 @@ struct Runtime::State {
             const bool was_started = ctrl.started();
             if (action == "manual_deepseek" && (!running || planning || maintenance))
                 return failure(409, "controller_busy");
+            if ((action == "manual_mode" && (!b.contains("mode") || b.at("mode") != "off")) ||
+                action == "manual_retake") {
+                if (!running || maintenance)
+                    return failure(409, "controller_busy");
+                const auto rec = recorder.status();
+                if (pending_home || convert_pending || rec.at("recording") == true || rec.at("flushing") == true)
+                    return failure(409, "recording_busy");
+            }
             auto result = ctrl.manual(action, b, now, device, latest ? &*latest : nullptr, start12000);
             if (result.first == 200 && action == "manual_deepseek") {
                 request = Request{ctrl.epoch(), b.at("sample").get<Id>(), b.at("instruction").get<std::string>(),

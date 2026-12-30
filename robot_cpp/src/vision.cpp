@@ -286,6 +286,52 @@ Json VisionPower::snapshot(Clock::time_point now) const {
             {"vision_power_age_ms", std::round(age * 100.0) / 100.0}};
 }
 
+const char *mode_message(const std::string &issue) {
+    if (issue == "camera_stale")
+        return "请保持头显追踪，等头部数据恢复后再切换";
+    if (issue == "stale_epoch" || issue == "stale_sample")
+        return "控制状态已变化，请核对最新模式后重新选择";
+    if (issue == "hold_unsettled")
+        return "双臂持位尚未稳定，请检查关节偏差";
+    if (issue == "controller_busy" || issue == "manual_owned" || issue == "switching")
+        return "当前控制尚未空闲，请先暂停跟随、移动或其他动作";
+    if (issue == "not_stationary")
+        return "请等待机身和关节停稳";
+    if (issue == "stand_not_level")
+        return "站立姿态未通过预检，请核查支撑和双脚着地情况";
+    if (issue == "odometry_unavailable")
+        return "里程计反馈未就绪，暂不能切换";
+    if (issue == "feedback_unavailable" || issue == "gait_not_ready")
+        return "等待机载关节和步态反馈恢复";
+    if (issue == "mac_stop" || issue == "vision_stop_emergency" || issue == "locked")
+        return "软件急停已锁定，请核查急停原因并恢复待命后再切换";
+    if (issue == "maintenance_lock" || issue == "manual_unavailable")
+        return "PC2 未开放手动控制，请核查维护锁和机载配置";
+    if (issue == "transition_lease_lost" || issue == "manual_expired")
+        return "新控制会话的心跳中断，切换已取消，请检查追踪和连接";
+    if (issue == "transition_feedback_lost" || issue == "feedback_timeout" || issue == "manual_feedback_expired")
+        return "切换时机载反馈中断，请核对关节、姿态和步态状态";
+    if (issue == "transition_timeout")
+        return "等待步态切换超时，请核对机载实际模式和站立姿态";
+    if (issue == "transition_cancelled" || issue == "transition_rejected" || issue == "transition_failed")
+        return "原厂运动服务未完成切换，请核对实际步态和控制权";
+    if (issue == "transition_arm_release_failed" || issue == "low_release_failed" || issue == "low_authority_lost")
+        return "原控制器交接失败，请核对机载控制权";
+    if (issue == "unsupported_fsm")
+        return "当前原厂步态状态不支持直接切换";
+    if (issue == "unsafe_posture" || issue == "balance_not_stable")
+        return "姿态或平衡未达标，切换已中止，请核查支撑和站姿";
+    if (issue == "waist_feedback_invalid" || issue == "waist_tracking_error")
+        return "腰部反馈超出允许范围，无法保持移动模式";
+    if (issue == "manual_tracking_error")
+        return "关节未跟上目标，已中止切换";
+    if (issue == "gait_lost" || issue == "gait_worker_failed")
+        return "步态反馈中断，请核对原厂运动服务";
+    if (issue == "activation_unavailable" || issue == "manual_writer_failed")
+        return "机载控制器未就绪，请核对电机和写入状态";
+    return nullptr;
+}
+
 Json vision_state(const Json &s, const Json &c) {
     const bool following = flag(s, "vision_following");
     const bool ready = flag(c, "ready", flag(s, "ready"));
@@ -313,6 +359,8 @@ Json vision_state(const Json &s, const Json &c) {
     const double elapsed = std::isfinite(age) && age >= 0 ? age : 999.0;
     const bool fresh = elapsed < 2.0;
     // G1_SUPERVISED identifies the epoch/sample protocol, independent of Mac presence.
+    const auto &reason = field(s, "reason");
+    const auto issue = reason.is_string() ? mode_message(reason.get_ref<const std::string &>()) : nullptr;
     Json h = {{"G1_SUPERVISED", flag(s, "mac_stop_only") || flag(s, "supervision_required", true)},
               {"MAC_STOP_ONLY", flag(s, "mac_stop_only")},
               {"AUTO_API", flag(s, "mac_stop_only")},
@@ -323,6 +371,7 @@ Json vision_state(const Json &s, const Json &c) {
               {"MAC_ONLINE", flag(s, "mac_online")},
               {"G1_BATTERY", field(s, "battery")},
               {"MAINTENANCE_LOCK", field(s, "reason") == "maintenance_lock"},
+              {"FATAL", flag(s, "fatal")},
               {"LOCKED", flag(s, "locked", true)},
               {"HOLD_CONFIRMED", flag(s, "hold_confirmed")},
               {"CAN_RESUME", available && elapsed < .7 && !initializing && !following && !returning &&
@@ -364,10 +413,16 @@ Json vision_state(const Json &s, const Json &c) {
               {"RECORD_RUNNING", recording},
               {"PAUSED", !following && flag(s, "hold_confirmed")},
               {"CONTROL_PHASE", mode},
+              {"CONTROL_REASON", reason},
+              {"GAIT_REASON", field(s, "gait_reason")},
+              {"MODE_PROGRESS", field(s, "mode_progress")},
+              {"MODE_ISSUE", issue ? Json(issue) : Json(nullptr)},
               {"MANUAL_MODE", optional(s, "manual_mode", "off")},
               {"PENDING_MODE", field(s, "pending_mode")},
               {"MODE_SWITCHING", flag(s, "mode_switching")},
               {"VISION_OWNS_MODE", flag(s, "vision_owns_mode")},
+              {"VISION_CAN_TAKEOVER", available && !saving && flag(s, "vision_can_takeover")},
+              {"MOVING", flag(s, "moving") || flag(s, "base_moving")},
               {"HEAD_FOLLOW", flag(s, "head_follow")},
               {"CAN_VISION", flag(s, "can_vision")},
               {"TRACKING_FRESH", flag(s, "vision_online")}};
