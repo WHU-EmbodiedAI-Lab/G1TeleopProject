@@ -110,6 +110,102 @@ struct PanelStatusCheck {
         precondition(!oldPoll && !late && !other)
     }
 
+    static func checkServiceRestart() throws {
+        let offered: [String: Any] = [
+            "SERVICE_RESTART_MS": 5_000_000_000, "RUNTIME_ID": 8, "RESTART_PENDING": false,
+            "CAN_RESTART": false, "RECORD_RUNNING": false, "RETURNING": false, "RUNTIME_READY": false
+        ]
+        func ticket(_ changes: [String: Any] = [:], state: [String: Any] = [:],
+                    revision: Int = 2, elapsed: Double = 0.05) throws -> RuntimeRestart? {
+            let s = try snapshot(offered.merging(changes) { _, v in v }, state: state)
+            let panel = RobotPanelStatus(s, startedAt: 1, now: 1 + elapsed)
+            return RuntimeRestart(s, panel: panel, revision: revision, now: 1 + elapsed)
+        }
+
+        let confirmed = try ticket()!.identity
+        for phase in ["vision", "hold", "manual", "api", "stopped"] {
+            let active = try ticket([
+                "CONTROL_PHASE": phase, "CONTROL_SAMPLE": NSNull(), "READY": false, "MAC_ONLINE": false,
+                "START": true, "INITIALIZING": true, "TRACKING_FRESH": true, "MOVING": true,
+                "MODE_SWITCHING": true, "RECORD_RUNNING": true, "RUNTIME_READY": true, "RETURNING": true
+            ], state: ["recording": true, "following": true, "ready": false, "hb_age": 999,
+                       "teleop_port": false, "proc": "starting"])
+            precondition(active?.identity == confirmed)
+        }
+        for lock in ["MAC_ESTOP", "MAINTENANCE_LOCK", "FATAL"] {
+            let stopped = try ticket([lock: true, "LOCKED": true, "CONTROL_PHASE": "stopped"])
+            precondition(stopped?.identity == confirmed)
+        }
+
+        let missingSample = try snapshot([:], state: ["hb": offered.merging([
+            "G1_SUPERVISED": true, "CONTROL_EPOCH": 11
+        ]) { _, v in v }])
+        let stale = RobotPanelStatus(missingSample, startedAt: 1, now: 1.05)
+        var gate = VisionGate()
+        observe(&gate, missingSample)
+        precondition(!gate.available(1.06) && !stale.expires.isFinite)
+        precondition(RuntimeRestart(missingSample, panel: stale, revision: 2, now: 1.06)?.identity == confirmed)
+        precondition(StandbyResume(missingSample, panel: stale, revision: 2, now: 1.06) == nil)
+
+        let latest = try ticket(["SERVICE_RESTART_MS": 5_000_000_123, "CONTROL_SAMPLE": 0])!
+        let path = latest.path(confirmed: confirmed, now: 1.1)!
+        precondition(path == "/cmd?c=CMD_SERVICE_RESTART.8.11.5000000123")
+        let req = try RobotClient(host: "192.0.2.1", port: 8099).makeRequest(path, method: "POST", timeout: 2)
+        precondition(req.httpMethod == "POST" && req.httpBody == nil)
+        precondition(latest.path(confirmed: confirmed, now: 1.7) == nil)
+        for changed in [try ticket(["RUNTIME_ID": 9]), try ticket(["CONTROL_EPOCH": 12]),
+                        try ticket(revision: 3)] {
+            precondition(changed?.path(confirmed: confirmed, now: 1.1) == nil)
+        }
+        let legacy = try snapshot(["RUNTIME_ID": 8, "CAN_RESTART": true, "RESTART_PENDING": false,
+                                   "RECORD_RUNNING": false, "RETURNING": false])
+        let panel = RobotPanelStatus(legacy, startedAt: 1, now: 1.05)
+        let old = RuntimeRestart(legacy, panel: panel, revision: 2, now: 1.05)!
+        precondition(old.path(confirmed: confirmed, now: 1.1) == nil)
+        precondition(latest.path(confirmed: old.identity, now: 1.1) == nil)
+        for invalid: [String: Any] in [
+            ["SERVICE_RESTART_MS": NSNull()], ["SERVICE_RESTART_MS": "10"], ["SERVICE_RESTART_MS": 0],
+            ["SERVICE_RESTART_MS": VisionGate.maxID + 1],
+            ["SERVICE_RESTART_MS": -1], ["SERVICE_RESTART_MS": 12.5], ["RESTART_PENDING": true],
+            ["RUNTIME_ID": 0], ["RUNTIME_ID": VisionGate.maxID + 1], ["CONTROL_EPOCH": 0],
+            ["CONTROL_EPOCH": VisionGate.maxID + 1], ["G1_SUPERVISED": false]
+        ] {
+            let result = try ticket(invalid.merging(["CAN_RESTART": true]) { _, v in v })
+            precondition(result == nil, "Malformed ticket must not fall back to legacy restart")
+        }
+        let expired = try ticket(elapsed: 0.7)
+        let future = try ticket(elapsed: -0.1)
+        precondition(expired == nil && future == nil)
+
+        let locked = offered.merging([
+            "RUNTIME_ID": 9, "LOCKED": true, "CONTROL_PHASE": "stopped", "CONTROL_SAMPLE": NSNull(),
+            "MAC_ESTOP": true, "READY": false
+        ]) { _, v in v }
+        let attempt = RuntimeRestart.Attempt(identity: confirmed, startedAt: 2)
+        func completed(_ changes: [String: Any] = [:], revision: Int = 2,
+                       poll: Double = 3, elapsed: Double = 0.1) throws -> Bool {
+            let s = try snapshot(locked.merging(changes) { _, v in v }, state: ["hb_age": 999, "ready": false])
+            let panel = RobotPanelStatus(s, startedAt: poll, now: poll + elapsed)
+            return attempt.completed(s, panel: panel, revision: revision, pollStarted: poll, now: poll + elapsed)
+        }
+        let stopped = try completed()
+        let maintenance = try completed(["MAC_ESTOP": false, "MAINTENANCE_LOCK": true])
+        let fault = try completed(["MAC_ESTOP": false, "FATAL": true])
+        precondition(stopped && maintenance && fault)
+        for change: [String: Any] in [
+            ["RUNTIME_ID": 8], ["LOCKED": false], ["MAC_ESTOP": false], ["CONTROL_PHASE": "vision"],
+            ["RESTART_PENDING": true], ["START": true], ["INITIALIZING": true], ["STOP": true],
+            ["RECORD_RUNNING": true], ["RUNTIME_READY": true], ["RETURNING": true], ["MOVING": true],
+            ["HEAD_FOLLOW": true], ["MODE_SWITCHING": true], ["RUNTIME_READY": NSNull()]
+        ] {
+            let result = try completed(change)
+            precondition(!result)
+        }
+        let invalid = try [completed(revision: 3), completed(poll: 1.95), completed(poll: 62),
+                           completed(elapsed: 0.7)]
+        precondition(!invalid.contains(true))
+    }
+
     static func checkStandbyResume() throws {
         let stop: [String: Any] = [
             "CONTROL_PHASE": "stopped", "MAC_STOP_ONLY": true, "MAC_ONLINE": false, "MAC_ESTOP": true,
@@ -293,9 +389,9 @@ struct PanelStatusCheck {
             data["START"] = following
             return try snapshot(data, state: ["following": following])
         }
-        func movement(_ s: RobotSnapshot, revision: Int = 1) -> VisionMotion? {
-            let panel = RobotPanelStatus(s, startedAt: 1, now: 1.05)
-            return VisionMotion(s, panel: panel, revision: revision, now: 1.05)
+        func movement(_ s: RobotSnapshot, revision: Int = 1, startedAt: Double = 1) -> VisionMotion? {
+            let panel = RobotPanelStatus(s, startedAt: startedAt, now: startedAt + 0.05)
+            return VisionMotion(s, panel: panel, revision: revision, now: startedAt + 0.05)
         }
         let legacy = movement(try snapshot([:]))
         precondition(legacy == nil)
@@ -303,6 +399,15 @@ struct PanelStatusCheck {
         precondition(idle.manualSession(revision: 1, now: 1.08) == nil)
         let upper = idle.confirmation(.upper, now: 1.08)!
         let mobile = idle.confirmation(.mobile, now: 1.08)!
+        let noMac = try snap(["MAC_ONLINE": false])
+        precondition(movement(noMac)?.confirmation(.upper, now: 1.08) == upper)
+        precondition(movement(noMac)?.confirmation(.mobile, now: 1.08) == mobile)
+        var prepared = VisionGate()
+        observe(&prepared, noMac)
+        precondition(prepared.prepare(now: 1.08, generation: 1) && prepared.allowsModeSelection)
+        observe(&prepared, try snap(["TRACKING_FRESH": true, "CONTROL_SAMPLE": 4]))
+        precondition(prepared.requestOnce(now: 1.09, hands: true, generation: 1) != nil)
+        precondition(!prepared.allowsModeSelection)
         let latest = movement(try snap(["CONTROL_SAMPLE": 9]))!
         precondition(latest.path(upper, now: 1.1) == "/cmd?c=CMD_UPPER.11.9")
         precondition(latest.path(mobile, now: 1.1) == "/cmd?c=CMD_MOBILE.11.9")
@@ -311,7 +416,8 @@ struct PanelStatusCheck {
         let invalid: [[String: Any]] = [
             ["CONTROL_EPOCH": 12], ["RUNTIME_ID": 11], ["LOCKED": true], ["STOP": true],
             ["MODE_SWITCHING": true], ["RECORD_RUNNING": true], ["INITIALIZING": true],
-            ["CAN_ESTOP": false], ["CONTROL_PHASE": "api"], ["MANUAL_MODE": "unknown"]
+            ["CAN_ESTOP": false], ["CONTROL_PHASE": "api"], ["MANUAL_MODE": "unknown"],
+            ["MOVING": true], ["PENDING_MODE": "mobile"], ["READY": false], ["FATAL": true]
         ]
         for changes in invalid {
             let denied = movement(try snap(changes))
@@ -322,6 +428,7 @@ struct PanelStatusCheck {
 
         var lease = VisionModeLease()
         let pending = movement(try snap(["CONTROL_PHASE": "manual", "MODE_SWITCHING": true,
+                                         "INITIALIZING": true, "MAC_ONLINE": false,
                                          "VISION_OWNS_MODE": true, "PENDING_MODE": "mobile",
                                          "CONTROL_EPOCH": 12]))!
         let session = pending.manualSession(revision: 1, now: 1.1)!
@@ -334,16 +441,142 @@ struct PanelStatusCheck {
         precondition(lease.permitsHeadOnly(idle, now: 1.11))
         lease.observe(pending, now: 1.2)
         precondition(lease.permitsHeadOnly(pending, now: 1.21))
-        let owned = movement(try snap(["CONTROL_PHASE": "manual", "MANUAL_MODE": "mobile",
-                                       "VISION_OWNS_MODE": true, "CONTROL_EPOCH": 12]))!
+        let ownedHeartbeat = try snap(["CONTROL_PHASE": "manual", "MANUAL_MODE": "mobile",
+                                       "VISION_OWNS_MODE": true, "CONTROL_EPOCH": 12])
+        let owned = movement(ownedHeartbeat)!
         precondition(owned.manualSession(revision: 1, now: 1.3)?.epoch == 12)
-        lease.observe(owned, now: 2.5)
-        precondition(lease.permitsHeadOnly(owned, now: 2.6))
+        let refreshed = movement(ownedHeartbeat, startedAt: 2.45)!
+        lease.observe(refreshed, now: 2.5)
+        precondition(lease.permitsHeadOnly(refreshed, now: 2.6))
+        precondition(!lease.permitsHeadOnly(owned, now: 2.6))
         precondition(owned.confirmation(.upper, now: 1.1) != nil)
         precondition(owned.confirmation(.mobile, now: 1.1) == nil)
         lease.observe(nil, now: 2.7)
-        lease.observe(owned, now: 2.8)
-        precondition(!lease.permitsHeadOnly(owned, now: 2.8))
+        lease.observe(refreshed, now: 2.8)
+        precondition(!lease.permitsHeadOnly(refreshed, now: 2.8))
+
+        // A stable external mode may be transferred only on the explicit
+        // PC2 offer. Selection can target the same mode as the previous owner.
+        for name in ["upper", "mobile"] {
+            let fields: [String: Any] = [
+                "CONTROL_PHASE": "manual", "MANUAL_MODE": name, "VISION_CAN_TAKEOVER": true,
+                "MOVING": false, "MAC_ONLINE": false
+            ]
+            let external = movement(try snap(fields))!
+            let take = external.confirmation(.mobile, now: 1.08)!
+            precondition(external.canTakeOver && take.takesOwnership)
+            precondition(external.confirmation(.upper, now: 1.08)?.takesOwnership == true)
+            precondition(external.path(take, now: 1.09) == "/cmd?c=CMD_MOBILE.11.3")
+            precondition(external.manualSession(revision: 1, now: 1.1)?.epoch == 11)
+            var transfer = VisionModeLease()
+            transfer.observe(external, now: 1.09)
+            precondition(!transfer.permitsHeadOnly(external, now: 1.1))
+            transfer.request(take, now: 1.11)
+            transfer.observe(owned, now: 1.2)
+            precondition(transfer.permitsHeadOnly(owned, now: 1.21))
+            precondition(!owned.canTakeOver)
+            for denied: [String: Any] in [
+                ["VISION_CAN_TAKEOVER": false], ["VISION_CAN_TAKEOVER": NSNull()],
+                ["MANUAL_MODE": "sport"], ["MANUAL_MODE": "full"], ["CONTROL_PHASE": "api"],
+                ["MOVING": true], ["MODE_SWITCHING": true], ["LOCKED": true], ["HEAD_FOLLOW": true],
+                ["RECORD_RUNNING": true], ["RETURNING": true], ["VISION_INDEPENDENT": false]
+            ] {
+                let blocked = movement(try snap(fields.merging(denied) { _, next in next }))
+                precondition(blocked?.confirmation(.upper, now: 1.1) == nil)
+                precondition(blocked?.confirmation(.mobile, now: 1.1) == nil)
+            }
+            let following = movement(try snap(fields, following: true))
+            precondition(following?.path(take, now: 1.1) == nil)
+            let ownershipChanged = movement(try snap(fields.merging(["VISION_OWNS_MODE": true]) { _, v in v }))
+            precondition(ownershipChanged?.path(take, now: 1.1) == nil)
+        }
+        let denied = try JSONDecoder().decode(RobotReply.self, from: Data(#"{"ok":false,"msg":"请等待底盘停稳"}"#.utf8))
+        precondition(denied.movementRejection == "请等待底盘停稳")
+
+        // Exercise a real upper -> mobile switch. PC2 grants the new
+        // generation before it has finished the standing checks.
+        let previous = movement(try snap(["CONTROL_PHASE": "manual", "MANUAL_MODE": "upper",
+                                          "VISION_OWNS_MODE": true]))!
+        let switchToMobile = previous.confirmation(.mobile, now: 1.08)!
+        var attempt = VisionModeAttempt(switchToMobile, now: 1.1)!
+        var handoff = VisionModeLease()
+        handoff.request(switchToMobile, now: 1.1)
+        handoff.observe(pending, now: 1.15, pollStarted: 1.09)
+        precondition(!handoff.permitsHeadOnly(pending, now: 1.16))
+        handoff.observe(pending, now: 1.2, pollStarted: 1.11)
+        precondition(handoff.permitsHeadOnly(pending, now: 1.21))
+        handoff.observe(refreshed, now: 2.5)
+        precondition(handoff.permitsHeadOnly(refreshed, now: 2.6))
+        let expired = try snap(["CONTROL_EPOCH": 13, "CONTROL_REASON": "manual_expired",
+                                "MODE_ISSUE": "新控制会话的心跳中断"])
+        let expiryPanel = RobotPanelStatus(expired, startedAt: 2.6, now: 2.65)
+        precondition(handoff.interruption(expired, panel: expiryPanel, revision: 1, now: 2.65) == "新控制会话的心跳中断")
+        precondition(handoff.interruption(expired, panel: expiryPanel, revision: 2, now: 2.65) == nil)
+        precondition(handoff.interruption(expired, panel: expiryPanel, revision: 1, now: 3.3) == nil)
+
+        func result(_ changes: [String: Any], at start: Double = 1.2, age: Double = 0.1,
+                    revision: Int = 1) throws -> VisionModeAttempt.Outcome {
+            let s = try snapshot(capable.merging(changes) { _, value in value }, state: ["hb_age": age])
+            let now = start + 0.05
+            let panel = RobotPanelStatus(s, startedAt: start, now: now)
+            return attempt.observe(s, panel: panel, state: movement(s, revision: revision, startedAt: start),
+                                   revision: revision, pollStarted: start, now: now)
+        }
+        let granted: [String: Any] = ["CONTROL_PHASE": "manual", "MANUAL_MODE": "mobile",
+                                      "VISION_OWNS_MODE": true, "CONTROL_EPOCH": 12]
+        let entering: [String: Any] = ["CONTROL_PHASE": "manual", "PENDING_MODE": "mobile",
+                                       "MODE_SWITCHING": true, "VISION_OWNS_MODE": true,
+                                       "CONTROL_EPOCH": 12, "READY": false, "INITIALIZING": true]
+        let priorIssue = try result(["MODE_ISSUE": "之前的请求未能切换"])
+        let oldPoll = try result(granted, at: 1.09)
+        let stalePoll = try result(granted, age: 0.7)
+        precondition(priorIssue == .waiting && oldPoll == .waiting && stalePoll == .waiting)
+        precondition(attempt.expired(at: 3.2))
+        for (stage, message) in [("hold_settling", "持位"), ("handoff_wait_lease", "头姿"),
+                                 ("stand_level_wait", "站立"), ("confirm_regular", "步态")] {
+            let update = try result(entering.merging(["MODE_PROGRESS": stage]) { _, new in new })
+            guard case .entering(let progress) = update, progress.contains(message) else {
+                preconditionFailure("Missing progress for \(stage)")
+            }
+        }
+        precondition(!attempt.expired(at: 36.1) && attempt.expired(at: 38.1))
+        let timeout = try result(granted, at: 38.1)
+        let completed = try result(granted, at: 35.8)
+        precondition(timeout == .unknown && completed == .completed)
+        for failure in ["hold_unsettled", "transition_lease_lost", "stand_not_level", "transition_feedback_lost"] {
+            let failed = try result(["CONTROL_EPOCH": 13, "MODE_ISSUE": "现场反馈异常", "CONTROL_REASON": failure])
+            precondition(failed == .interrupted("现场反馈异常"))
+        }
+        let oldPC2 = try result(["CONTROL_EPOCH": 13])
+        guard case .interrupted(let message) = oldPC2, message.contains("待命") else {
+            preconditionFailure("Missing fallback for a legacy handoff that returned to standby")
+        }
+        let stopped = try result(["CONTROL_EPOCH": 13, "CONTROL_PHASE": "stopped", "LOCKED": true,
+                                  "FATAL": true, "MODE_ISSUE": "机载故障"])
+        precondition(stopped == .interrupted("机载故障"))
+        for conflict: [String: Any] in [
+            ["CONTROL_EPOCH": 13], ["RUNTIME_ID": 21], ["MANUAL_MODE": "upper"],
+            ["VISION_OWNS_MODE": false], ["MODE_SWITCHING": true], ["CONTROL_PHASE": "api"],
+            ["PENDING_MODE": "upper"], ["MODE_SWITCHING": true, "PENDING_MODE": "mobile"]
+        ] {
+            let fields = granted.merging(conflict) { _, next in next }
+            let invalidResult = try result(fields)
+            precondition(invalidResult == .unknown)
+            let invalidStatus = movement(try snap(fields))!
+            var rejectedLease = VisionModeLease()
+            rejectedLease.request(switchToMobile, now: 1.1)
+            rejectedLease.observe(invalidStatus, now: 1.2)
+            precondition(!rejectedLease.permitsHeadOnly(invalidStatus, now: 1.21))
+            rejectedLease.observe(owned, now: 1.22)
+            precondition(!rejectedLease.permitsHeadOnly(owned, now: 1.23))
+        }
+        let otherPC2 = try result(granted, revision: 2)
+        precondition(otherPC2 == .unknown)
+        let back = owned.confirmation(.upper, now: 1.2)!
+        attempt = VisionModeAttempt(back, now: 1.25)!
+        let backToUpper = try result(["MANUAL_MODE": "upper", "VISION_OWNS_MODE": true,
+                                      "CONTROL_EPOCH": 13, "CONTROL_PHASE": "manual"], at: 1.3)
+        precondition(backToUpper == .completed)
 
         for name in ["upper", "mobile", "full", "sport"] {
             // Even inconsistent permissions in a manual heartbeat cannot
@@ -376,6 +609,7 @@ struct PanelStatusCheck {
             let live = try snap(data, following: true)
             observe(&gate, live)
             precondition(gate.showsFollowToolbar(1.07) && !gate.canReturn(1.07))
+            precondition(!gate.allowsModeSelection)
             for pose in ReturnPose.allCases {
                 precondition(gate.requestReturnOnce(now: 1.07, hands: true, generation: 1, pose: pose) == nil)
             }
@@ -385,7 +619,7 @@ struct PanelStatusCheck {
             let on = panel.confirmation(.headOn, now: 1.1)
             if name == "mobile" {
                 precondition(panel.path(on!, now: 1.1) == "/cmd?c=CMD_HEAD_ON.11.4")
-                for field in ["TRACKING_HOLD", "TRACKING_RECOVERY", "HEAD_FOLLOW", "MODE_SWITCHING", "MAC_ESTOP"] {
+                for field in ["TRACKING_HOLD", "TRACKING_RECOVERY", "HEAD_FOLLOW", "MODE_SWITCHING", "MOVING", "MAC_ESTOP"] {
                     let denied = movement(try snap(data.merging([field: true]) { _, new in new }, following: true))
                     precondition(denied?.path(on!, now: 1.1) == nil)
                 }
@@ -424,6 +658,7 @@ struct PanelStatusCheck {
 
         try check([:])
         try checkRestart()
+        try checkServiceRestart()
         try checkStandbyResume()
         try check(["RESTART_PENDING": true], reason: "PC2 正在重启遥操服务")
         let lost = try check(["TRACKING_HOLD": true])

@@ -100,6 +100,12 @@ private func hand(_ side: Float) -> [Float] {
         }
         try check(client.state == .connected, "tracking unavailable, transport state \(client.state)")
         try check(client.messagesReceived == 0, "unexpected Vuer downlink before tracking")
+        #if HAS_POSE_CONFIRMATION
+        let poseSent = await client.send(VuerProtocol.cameraMove(timestampMS: Int64(now() * 1000),
+                                                               matrix: pose(0, 1.5, 0)))
+        let delivered = await client.confirmPoseDelivery()
+        try check(poseSent && delivered, "camera frame was not acknowledged on its tracking socket")
+        #endif
         try check(counts.front >= 4, "expected 848x480 front preview, received \(counts.front) frames, \(counts.status)")
         snapshot = try await observe()
         try check(gate.prepare(now: now(),generation: 1),"VisionGate did not admit prepare")

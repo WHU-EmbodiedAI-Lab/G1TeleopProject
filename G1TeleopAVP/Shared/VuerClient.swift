@@ -195,6 +195,26 @@ public final class VuerClient: NSObject {
         }
     }
 
+    /// /cmd uses a separate HTTP connection. PC2 handles the previous
+    /// WebSocket message before reading this ping. A pong is an ordering
+    /// barrier only; PC2 still validates the pose and decides the request.
+    func confirmPoseDelivery() async -> Bool {
+        guard let source = task, state == .connected else { return false }
+        let delivered: Bool = await withCheckedContinuation { continuation in
+            var finished = false
+            @MainActor func finish(_ success: Bool) {
+                guard !finished else { return }
+                finished = true
+                continuation.resume(returning: success)
+            }
+            source.sendPing { error in
+                DispatchQueue.main.async { finish(error == nil) }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { finish(false) }
+        }
+        return delivered && !Task.isCancelled && task === source && state == .connected
+    }
+
     func fail(_ reason: String, for source: URLSessionWebSocketTask) {
         guard task === source, state == .connecting || state == .connected else { return }
         handshakeDeadline?.cancel()

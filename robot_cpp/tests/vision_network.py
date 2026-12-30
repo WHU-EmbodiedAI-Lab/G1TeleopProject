@@ -211,6 +211,8 @@ def main():
             flags.extend(["-D", "HAS_HANDOFF"])
         if "var compactHands" in (args.avp / "Shared/VuerClient.swift").read_text():
             flags.extend(["-D", "HAS_COMPACT_HANDS"])
+        if "func confirmPoseDelivery(" in (args.avp / "Shared/VuerClient.swift").read_text():
+            flags.extend(["-D", "HAS_POSE_CONFIRMATION"])
         if "RUNTIME_READY" in (args.avp / "G1Teleop/RobotLauncher.swift").read_text():
             flags.extend(["-D", "HAS_RUNTIME_READY"])
         if "camera: String" in (args.avp / "G1Teleop/USBCameraStream.swift").read_text():

@@ -140,7 +140,7 @@ final class TeleopModel {
 
     var connectionText = "未连接"
     var isConnected = false {
-        didSet { if !isConnected { endMovementSession(); resetFollowIntent(reason: "动捕连接断开") } }
+        didSet { if !isConnected { loseMovementStatus(); resetFollowIntent(reason: "动捕连接断开") } }
     }
     private(set) var uplinkInterruption: String?
     var lastError: String?
@@ -178,6 +178,8 @@ final class TeleopModel {
     private(set) var movement: VisionMotion?
     private(set) var movementNotice: String?
     private var modeLease = VisionModeLease()
+    private var modeAttempt: VisionModeAttempt?
+    var checkingMode: Bool { modeAttempt != nil }
     private var movementRequest: (id: UUID, action: VisionMotion.Action)?
     var awaitingHeadStart: Bool { movementRequest?.action == .headOn }
     private var stoppingHead = false
@@ -228,6 +230,8 @@ final class TeleopModel {
     }
     private var restartTicket: RuntimeRestart?
     private var restartAttempt: RuntimeRestart.Attempt?
+    private var supportsServiceRestart: Bool?
+    private var serverRestarting = false
     private(set) var restartNotice: String?
     var restarting: Bool { restartAttempt != nil }
     var emergencyStopped: Bool { robotAvailable && panelStatus?.emergencyStopped(at: now) == true }
@@ -247,12 +251,22 @@ final class TeleopModel {
         return panelStatus.independentVision
     }
     var restartIdentity: RuntimeRestart.Identity? {
-        guard let ticket = restartTicket, !restarting, controlAvailable,
-              ticket.identity.endpointRevision == endpointRevision,
-              ticket.valid(at: now),
+        guard let ticket = restartTicket, !restarting, robotAvailable,
+              ticket.identity.runtime.endpointRevision == endpointRevision,
+              ticket.valid(at: now) else { return nil }
+        if ticket.identity.service { return ticket.identity }
+        guard controlAvailable,
               !robotFollowing, !robotReturning, !robotRecording, !followIntentActive,
               !recordingPending, !pausePending, returnTask == nil else { return nil }
         return ticket.identity
+    }
+    var restartHint: String {
+        if let restartNotice { return restartNotice }
+        if !robotAvailable { return "等待 PC2 连接。" }
+        if serverRestarting { return "PC2 正在重启，请等待新进程。" }
+        if supportsServiceRestart == false { return "旧版 PC2 仅允许初始待命时重启。更新机载服务后可在任意状态重启。" }
+        if restartIdentity == nil { return "等待 PC2 返回有效的重启信息。" }
+        return "会中断持位和图传，重启后保持锁定。"
     }
     private var checkedHands = false
     var robotBatteryPercent: Int? {
@@ -653,7 +667,7 @@ final class TeleopModel {
         guard let snap else {
             powerPeer = nil
             panelStatus = nil
-            endMovementSession()
+            loseMovementStatus()
             homeTicket = nil
             serverSavingHome = false
             resumeTicket = nil
@@ -736,6 +750,8 @@ final class TeleopModel {
         loadedHomeRuntime = nil
         resumeTicket = nil
         restartTicket = nil
+        supportsServiceRestart = nil
+        serverRestarting = false
         restartNotice = nil
         resetFollowIntent()
         uplinkInterruption = nil
@@ -794,7 +810,8 @@ final class TeleopModel {
     // The local check may explain a blocked request. It does not arm the
     // stream or queue a start for when permission is eventually granted.
     var canCheckHands: Bool {
-        movementRequest == nil && isImmersive && !stopping && !restarting && !resuming && !emergencyStopped && !followIntentActive && !robotFollowing && !robotReturning && !pausePending
+        movementRequest == nil && modeAttempt == nil && isImmersive && !stopping && !restarting &&
+        !resuming && !emergencyStopped && !followIntentActive && !robotFollowing && !robotReturning && !pausePending
     }
     private var preparationIssue: String? {
         guard robotAvailable, let panelStatus else { return "请检查 PC2 状态连接和头显网络" }
@@ -826,7 +843,7 @@ final class TeleopModel {
         if stopping { return "已停止本机上行，正在核实 PC2 急停状态" }
         if resuming { return "正在核实 PC2 待命状态" }
         if emergencyStopped { return panelStatus?.reason(at: now) ?? "已急停" }
-        if restarting { return "正在等待 PC2 重启并进入维护状态" }
+        if restarting { return "正在等待 PC2 重启并确认新进程已锁定" }
         if pausePending { return "正在请求原位暂停" }
         if gate.stage == .requestingReturn {
             let pose = gate.requestedPose?.title ?? "回位"
@@ -902,6 +919,7 @@ final class TeleopModel {
 
     func prepareHands() {
         guard canCheckHands else { return }
+        movementNotice = nil
         if !isConnected && connectionText != "连接中…" && controlAvailable && !robotRecording {
             // Restore the transport only. A separate fresh press is required
             // after opening the socket, even if both hands are already visible.
@@ -925,12 +943,12 @@ final class TeleopModel {
     // Keep the confirmation bound to the displayed PC2 generation.
     // A stale confirmation never waits for readiness or retries.
     func movementConfirmation(_ action: VisionMotion.Action) -> VisionMotion.Confirmation? {
-        guard movementRequest == nil, !stoppingHead, !stopping, !resuming, !restarting, !savingHome,
+        guard movementRequest == nil, modeAttempt == nil, !stoppingHead, !stopping, !resuming, !restarting, !savingHome,
               !recordingPending, !pausePending, !robotReturning, !leavingVR, isImmersive,
               isConnected, motionReady, motion.worldTrackingReady else { return nil }
         if action == .headOn {
             guard showsFollowToolbar, motion.handsFresh else { return nil }
-        } else if followIntentActive || robotRecording || robotFollowing {
+        } else if !gate.allowsModeSelection || startTask != nil || robotRecording || robotFollowing {
             return nil
         }
         return movement?.confirmation(action, now: now)
@@ -938,8 +956,14 @@ final class TeleopModel {
 
     func confirmMovement(_ selection: VisionMotion.Confirmation) async {
         guard !Task.isCancelled, movementConfirmation(selection.action) == selection else { return }
+        if selection.action != .headOn && gate.stage == .prepared {
+            // Revoke local hand streaming before any suspension. No pause,
+            // start or recording command is emitted during the handover.
+            resetFollowIntent()
+        }
         let id = UUID()
         let revision = actionRevision
+        let connection = client.connectionRevision
         let address = robotClient
         movementRequest = (id, selection.action)
         movementNotice = nil
@@ -947,33 +971,68 @@ final class TeleopModel {
         let pressed = CACurrentMediaTime()
         if selection.action != .headOn {
             // Establish the initial pose only after the explicit confirmation.
-            guard await sendCurrentHead(pressed), CACurrentMediaTime() - pressed < 0.15 else {
-                if movementRequest?.id == id { movementNotice = "头姿追踪不可用，未申请切换。" }
+            guard await sendCurrentHead(pressed), await client.confirmPoseDelivery(),
+                  CACurrentMediaTime() - pressed < 0.15 else {
+                if movementRequest?.id == id { movementNotice = "未能及时确认头姿上行，未申请切换。请检查追踪和网络。" }
                 return
             }
         }
         guard movementRequest?.id == id, !Task.isCancelled, revision == actionRevision, isImmersive, !leavingVR,
-              !stopping, !emergencyStopped, isConnected, !pausePending, !recordingPending,
-              let latest = movement, latest.path(selection, now: now) != nil else { return }
+              !stopping, !emergencyStopped, isConnected, connection == client.connectionRevision,
+              !pausePending, !recordingPending, !resuming, !restarting, !savingHome, !robotReturning,
+              let latest = movement, latest.path(selection, now: now) != nil else {
+            if movementRequest?.id == id { movementNotice = "头显或机载状态已变化，未提交请求。请重新核对。" }
+            return
+        }
         if selection.action == .headOn {
             guard checkHandStream(), motion.headSample(at: pressed) != nil else { return }
         } else {
-            guard !followIntentActive else { return }
-            modeLease.request(selection, now: now)
+            guard !followIntentActive, !robotRecording, !robotFollowing, gate.allowsModeSelection else { return }
+            let sentAt = now
+            modeAttempt = VisionModeAttempt(selection, now: sentAt)
+            modeLease.request(selection, now: sentAt)
+            movementNotice = "正在核对 PC2 的模式切换结果。"
         }
         let reply = await address.setMotion(latest, confirmed: selection)
-        guard movementRequest?.id == id, revision == actionRevision else { return }
+        guard movementRequest?.id == id, selection.action != .headOn || revision == actionRevision else { return }
         if selection.action == .headOn && reply?.ok == nil {
             // A lost reply could mean that walking has already been enabled.
             stopHeadFollow()
             return
         }
-        if reply?.ok != true {
-            if reply?.ok == false { modeLease.cancelRequest() }
-            movementNotice = reply?.ok == false ? "PC2 未接受请求，请核对当前控制权和追踪状态。" :
-                "未确认请求结果，请核实机载状态。必要时请急停。"
+        // A concurrent poll may already have confirmed the outcome. Never
+        // replace that result with an HTTP acceptance or missing reply.
+        if let refusal = reply?.movementRejection, selection.action == .headOn || modeAttempt != nil {
+            modeLease.cancelRequest()
+            modeAttempt = nil
+            movementNotice = refusal
         }
         await refreshRobot()
+    }
+
+    private func checkModeOutcome(_ snap: RobotSnapshot, panel: RobotPanelStatus, startedAt: Double) {
+        guard var attempt = modeAttempt else { return }
+        let outcome = attempt.observe(snap, panel: panel, state: movement, revision: endpointRevision,
+                                      pollStarted: startedAt, now: now)
+        switch outcome {
+        case .waiting: return
+        case .entering(let progress):
+            modeAttempt = attempt
+            if modeLease.hasActiveLease { movementNotice = progress }
+            else { movementNotice = "头姿上行已停，等待 PC2 报告本次切换结果。" }
+            return
+        case .completed:
+            // The mode label itself now names the confirmed headset owner
+            // and mode. Never restart a stream that was already revoked.
+            movementNotice = modeLease.permitsHeadOnly(movement, now: now) ? nil :
+                "PC2 已切换，但本机头姿上行已停。请核对控制权。"
+        case .interrupted(let reason):
+            movementNotice = "切换至「\(attempt.target.title)」已中止。\(reason)"
+        case .unknown:
+            movementNotice = "未确认「\(attempt.target.title)」切换结果，请核对当前控制权和机载状态。"
+        }
+        modeLease.cancelRequest()
+        modeAttempt = nil
     }
 
     func stopHeadFollow() {
@@ -998,11 +1057,30 @@ final class TeleopModel {
         }
     }
 
-    func endMovementSession() {
+    // A missing poll revokes streaming. Keep the read-only result check
+    // separate: a later poll may still explain why PC2 exited the handoff.
+    private func loseMovementStatus() {
+        if modeLease.hasActiveLease && modeAttempt == nil {
+            movementNotice = "头姿上行已停，请核对机载模式和控制权。"
+        }
         modeLease = VisionModeLease()
         movement = nil
-        movementRequest = nil
         stoppingHead = false
+        if let attempt = modeAttempt {
+            if attempt.expired(at: now) {
+                modeAttempt = nil
+                movementNotice = "未确认「\(attempt.target.title)」切换结果，请核对当前控制权和机载状态。"
+            } else {
+                movementNotice = "头姿上行已停，等待 PC2 报告本次切换结果。"
+            }
+        } else {
+            movementRequest = nil
+        }
+    }
+
+    func endMovementSession() {
+        modeAttempt = nil
+        loseMovementStatus()
         movementNotice = nil
     }
 
@@ -1179,6 +1257,7 @@ final class TeleopModel {
     func resumeStandby(_ pressed: RuntimeIdentity) async {
         guard !Task.isCancelled, resumeIdentity == pressed, let ticket = resumeTicket else { return }
         pendingResume = (ticket, nil)
+        restartNotice = nil
         resumeTicket = nil
         resetFollowIntent()
         uplinkInterruption = nil
@@ -1197,20 +1276,34 @@ final class TeleopModel {
     }
 
     // The confirmation captures the previous runtime and epoch. Read the
-    // sample only at confirmation, once, without any implicit retries.
+    // latest ticket only at confirmation, once, without any implicit retries.
     func confirmRestart(_ identity: RuntimeRestart.Identity) async {
         guard !Task.isCancelled, restartIdentity == identity, let ticket = restartTicket else { return }
         let attempt = RuntimeRestart.Attempt(identity: identity, startedAt: now)
         restartAttempt = attempt
         restartTicket = nil
         restartNotice = nil
-        checkedHands = false
+        // Drop local streams and outstanding intents before suspension.
+        // No other command is needed and emergency stop remains independent.
+        endMovementSession()
+        resetFollowIntent()
+        gate = VisionGate()
+        pendingResume = nil
+        resumeTicket = nil
+        homeTicket = nil
+        pendingHome = nil
+        captureNotice = nil
+        uplinkInterruption = nil
+        robotMessage = ""
+        statusRevision &+= 1
+        readingStatusAt = nil
         let reply = await robotClient.restart(ticket, confirmed: identity)
         // Status polling continues concurrently and may already have verified the new process.
         guard restartAttempt == attempt else { return }
         if reply?.ok == false {
             restartAttempt = nil
-            restartNotice = "PC2 拒绝重启，请核实遥操状态。"
+            restartTicket = nil
+            restartNotice = "PC2 未接受重启，本机上行已停。请核对现场与机载状态。"
         } else if reply?.ok != true {
             restartNotice = "未收到重启回执，正在核对机载进程。不会重试。"
         }
@@ -1224,12 +1317,13 @@ final class TeleopModel {
         }
         panelStatus = panel
         movement = VisionMotion(snap, panel: panel, revision: endpointRevision, now: now)
-        modeLease.observe(movement, now: now)
-        if movement == nil {
-            movementRequest = nil
-            stoppingHead = false
-            movementNotice = nil
+        if modeAttempt == nil,
+           let issue = modeLease.interruption(snap, panel: panel, revision: endpointRevision, now: now) {
+            movementNotice = issue
         }
+        modeLease.observe(movement, now: now, pollStarted: startedAt)
+        checkModeOutcome(snap, panel: panel, startedAt: startedAt)
+        if movement == nil { loseMovementStatus() }
         if now < panel.expires {
             supportsEmergencyStop = snap.hb?.CAN_ESTOP == true
             supportsHomeCapture = snap.hb?.CAN_SET_HOME != nil
@@ -1268,12 +1362,14 @@ final class TeleopModel {
                 ? "已恢复待命。点「准备双手」，然后选择「开始跟随」或「回位」。"
                 : "已恢复待命。点「准备双手」，然后手动开始跟随。"
         }
+        supportsServiceRestart = snap.hasServiceRestart ? true : (snap.hb == nil ? nil : false)
+        serverRestarting = (snap.serviceRestart?.RESTART_PENDING ?? snap.hb?.RESTART_PENDING) == true
         restartTicket = RuntimeRestart(snap, panel: panel, revision: endpointRevision, now: now)
         if let attempt = restartAttempt, attempt.completed(
             snap, panel: panel, revision: endpointRevision, pollStarted: startedAt, now: now
         ) {
             restartAttempt = nil
-            restartNotice = "遥操服务已重启，已确认新进程处于维护状态。"
+            restartNotice = "PC2 服务已重启，新进程已锁定，未恢复动作。"
         }
         let wasArmed = gate.armed
         let wasReturning = gate.returnRequested
@@ -1311,11 +1407,12 @@ final class TeleopModel {
                 try? await Task.sleep(nanoseconds: UInt64(lifetime * 1_000_000_000))
                 guard !Task.isCancelled, let self else { return }
                 self.panelStatus = nil
-                self.endMovementSession()
+                self.loseMovementStatus()
                 self.homeTicket = nil
                 self.serverSavingHome = false
                 self.resumeTicket = nil
-                self.restartTicket = nil
+                // An expired motor sample does not expire a live service poll.
+                if self.restartTicket?.identity.service != true { self.restartTicket = nil }
                 self.resetFollowIntent(reason: "PC2 状态已过期")
                 self.gate = VisionGate()
                 self.robotReady = false

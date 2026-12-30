@@ -393,15 +393,26 @@ struct RobotBatteryIndicator: View {
 /// attachments. A second tap in the original position cancels the request.
 struct RuntimeRestartControl: View {
     @Environment(TeleopModel.self) private var model
+    @Environment(\.scenePhase) private var scenePhase
     @State private var confirmation: RuntimeRestart.Identity?
 
     var body: some View {
-        controls.onChange(of: model.restartIdentity) { _, current in
+        VStack(alignment: .leading, spacing: 8) {
+            if !model.restarting && !model.stopping && confirmation == nil {
+                resumeControls
+            }
+            restartControls
+        }
+        .onChange(of: model.restartIdentity) { _, current in
             if current != confirmation { confirmation = nil }
         }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { confirmation = nil }
+        }
+        .onDisappear { confirmation = nil }
     }
 
-    @ViewBuilder private var controls: some View {
+    @ViewBuilder private var resumeControls: some View {
         if model.resuming {
             ProgressView("等待机载状态确认")
         } else if model.emergencyStopped {
@@ -417,15 +428,18 @@ struct RuntimeRestartControl: View {
                 }
             }
             .fixedSize(horizontal: false, vertical: true)
-        } else if model.restarting {
-            if let notice = model.restartNotice {
-                Text(notice).foregroundStyle(.orange)
-            }
+        }
+    }
+
+    @ViewBuilder private var restartControls: some View {
+        if model.restarting {
+            ProgressView(model.restartNotice ?? "正在核对 PC2 新进程和锁定状态…")
         } else if let identity = confirmation, identity == model.restartIdentity {
             HStack(spacing: 12) {
                 Button("取消", role: .cancel) { confirmation = nil }.fixedSize()
-                Text("图传与遥操将中断。请确认已独立支撑、无人操作。重启后由现场人员核实维护状态。")
+                Text("请确认整机和双臂已有独立支撑，现场已清场。重启将请求停步、结束录制，中断持位和图传，双臂可能下落。重启后保持锁定。")
                     .font(.caption)
+                    .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
                 Button("确认重启", role: .destructive) {
@@ -436,10 +450,10 @@ struct RuntimeRestartControl: View {
             }
         } else {
             HStack(spacing: 12) {
-                Button("重启遥操服务…") { confirmation = model.restartIdentity }
+                Button("重启 PC2 服务…") { confirmation = model.restartIdentity }
                     .fixedSize()
                     .disabled(model.restartIdentity == nil)
-                Text(model.restartNotice ?? "仅在首次启用双臂前、未上报双手且未录制时可用。")
+                Text(model.restartHint)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -469,11 +483,11 @@ private struct VisionMotionControls: View {
                 } else if let selection = confirmation,
                           model.movementConfirmation(selection.action) == selection {
                     Button("取消", role: .cancel) { confirmation = nil }
-                    Text(warning(selection.action))
+                    Text(warning(selection))
                         .font(.caption)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
-                    Button(selection.action == .headOn ? "确认跟随移动" : "确认切换", role: .destructive) {
+                    Button(confirmTitle(selection), role: .destructive) {
                         confirmation = nil
                         Task { await model.confirmMovement(selection) }
                     }
@@ -486,8 +500,8 @@ private struct VisionMotionControls: View {
                         Text("开启后，走动和转头会带动机器人。").font(.caption).foregroundStyle(.secondary)
                         choice(.headOn, "跟随移动…")
                     } else if !model.showsFollowToolbar {
-                        if let state = model.movement, !state.ownsMode && state.mode != .off {
-                            Text("模式由 Mac 或 API 管理").font(.caption).foregroundStyle(.secondary)
+                        if let hint = model.movement?.selectionHint {
+                            Text(hint).font(.caption).foregroundStyle(.secondary)
                         }
                         choice(.upper, "仅上肢")
                         choice(.mobile, "移动 + 上肢")
@@ -496,7 +510,9 @@ private struct VisionMotionControls: View {
             }
             .frame(maxWidth: .infinity, minHeight: 48)
             if let notice = model.movementNotice {
-                Text(notice).font(.caption).foregroundStyle(.orange)
+                Text(notice).font(.caption)
+                    .foregroundStyle(model.checkingMode ? Color.primary : Color.orange)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .font(.callout)
@@ -515,13 +531,19 @@ private struct VisionMotionControls: View {
     private var modeText: String {
         guard let state = model.movement else { return "等待 PC2 提供模式状态" }
         if state.switching { return state.pending.map { "切换中 · " + $0.title } ?? "切换中" }
-        return "当前模式 · " + state.mode.title
+        return (state.ownsMode ? "头显控制 · " : "当前模式 · ") + state.mode.title
     }
 
-    private func warning(_ action: VisionMotion.Action) -> String {
-        switch action {
-        case .upper: return "切换至仅上肢。请确认机器人静止，机身和四肢有独立支撑，人员已远离。"
-        case .mobile: return "机器人可能主动站起。请确认双脚平稳着地，已做好防倒保护并清空活动范围。"
+    private func confirmTitle(_ selection: VisionMotion.Confirmation) -> String {
+        if selection.action == .headOn { return "确认跟随移动" }
+        return selection.takesOwnership ? "确认接管" : "确认切换"
+    }
+
+    private func warning(_ selection: VisionMotion.Confirmation) -> String {
+        let owner = selection.takesOwnership ? "控制权将从原控制端转交头显。" : ""
+        switch selection.action {
+        case .upper: return owner + "仅上肢。请确认机器人静止，机身和四肢有独立支撑，人员已远离。"
+        case .mobile: return owner + "移动 + 上肢可能解除低层持位并主动站起。请确认双脚平稳着地，已做好防倒保护并清场。"
         case .headOn: return "机器人将随头显平移和转向。请先站稳并面向前方，确认双方路径畅通、现场急停可用。"
         }
     }
@@ -549,12 +571,7 @@ struct ImmersivePanel: View {
                 VisionMotionControls()
             }
             if recovering {
-                HStack(spacing: 16) {
-                    if model.robotRecording { recordingButton }
-                    if !model.stopping { RuntimeRestartControl() }
-                    Spacer(minLength: 0)
-                }
-                .font(.callout)
+                if model.robotRecording { recordingButton.font(.callout) }
             } else if following {
                 followToolbar
                 if model.showReturnPresets { PresetReturnControls().font(.callout) }
@@ -574,12 +591,8 @@ struct ImmersivePanel: View {
             } else {
                 robotControls
             }
-            if showDetails {
-                status
-                if !recovering && !model.canPause && !model.robotRecording {
-                    RuntimeRestartControl().font(.callout)
-                }
-            }
+            if showDetails { status }
+            RuntimeRestartControl().font(.callout)
         }
         .frame(minWidth: 856, idealWidth: 856, maxWidth: 1100)
         .padding(.horizontal, 24)
