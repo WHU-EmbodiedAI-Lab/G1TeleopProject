@@ -16,6 +16,8 @@ Mac 上的「30sLive保存」将请求前最多 30 秒的缓存另存到 `live_<
 - `images.jsonl` 按真实时间索引每路独立编号的 `colors/NNNNNN_color_K.jpg`。K 为 0、1、2 时依次对应头部、左手腕、右手腕。
 - `ready.json` 在写入关闭后原子发布，给出来源、类型、帧数、缺失和丢弃统计。`referenceOnly` 表示有原始包但该指的力值无效。保持原始数据，不能将它当作正常力或零值。
 
+排查手臂抖动时，可对齐 `sensors.jsonl` 的 `action_source`、`actions` 和 `telemetry`。有有效发布指令时，`telemetry.commandGravityScale` 记录重力补偿比例，`telemetry.commandArmEffort` 记录双臂前馈力矩（左 7 轴、右 7 轴，单位 N·m）。`telemetry.tauEst` 来自 29 轴电机反馈。旧版录制和没有有效指令的采样会缺少这两个指令字段，缺失值不能当作零。
+
 Mac 在「录制资料库 → 机器人」中显示 PC2 已保存的会话。普通录制与急停片段均需勾选后点「下载所选」，支持多选。下载中断后，再次选择并发起下载即可续传。详见[下载机载录制](../../G1Controller/docs/Library.md#下载机载录制)。视频和关节记录保存在仓库之外，请关注两端存储空间。
 
 ### 停止与恢复

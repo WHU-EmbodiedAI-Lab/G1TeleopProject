@@ -6,8 +6,15 @@ namespace g1 {
 // Called on the recorder thread after copying a Reading. Keep TapePoint fields
 // at the top level, and retain the additional SDK channels for offline analysis.
 // DDS Unix times are distinct from PC2 monotonic times used for alignment.
-inline Json record_telemetry(const Reading &r, const Json &touch, double now) {
+inline Json record_telemetry(const Reading &r, const Json &touch, double now,
+                             const std::optional<Output> &command = std::nullopt) {
     Json out = Json::object();
+    // Match the same live, acknowledged command as actions.*.qpos.
+    // tauEst below is feedback, not the arm feedforward term.
+    if (command) {
+        out["commandGravityScale"] = command->gravity_scale;
+        out["commandArmEffort"] = command->effort;
+    }
     if (fresh(now, r.body.stamp, .1)) {
         out["feedbackAgeMs"] = (now - r.body.stamp) * 1000.;
         out["bodyMonotonic"] = r.body.stamp;

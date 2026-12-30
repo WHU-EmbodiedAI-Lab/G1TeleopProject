@@ -382,7 +382,7 @@ struct Runtime::State {
                 if (reading) {
                     const auto &r = *reading;
                     auto touch = dir.empty() ? Json::object() : tactile(dir, int64_t(now * 1e9), true);
-                    auto telemetry = record_telemetry(r, touch, now);
+                    auto telemetry = record_telemetry(r, touch, now, command);
                     for (auto key : {"epoch", "sample", "mode", "manual_mode", "reason", "finger_fault_mask",
                                      "finger_fault_paused_vla", "arm_sdk_weight"})
                         telemetry[key] = state.at(key);

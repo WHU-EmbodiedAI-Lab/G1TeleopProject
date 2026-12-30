@@ -45,6 +45,15 @@ int main() {
         return Json::parse(record_telemetry(r, touch, now).dump());
     };
     const auto full = sample(1.0625);
+    assert(!full.contains("commandGravityScale") && !full.contains("commandArmEffort"));
+    Output hold;
+    hold.source = "hold";
+    hold.gravity_scale = .5;
+    hold.effort[0] = -3.25;
+    hold.effort[7] = -2.1;
+    const auto supported = record_telemetry(r, touch, 1.0625, hold);
+    assert(supported.at("commandGravityScale") == .5 && supported.at("commandArmEffort") == hold.effort);
+    assert(supported.at("tauEst") == full.at("tauEst"));
     assert(full.at("joints").size() == 29 && full.at("joints")[28] == 28);
     assert(full.at("tauEst")[28] == 56 && full.at("temperature")[28][1] == 33);
     assert(full.at("dq")[28] == -28 && full.at("ddq").size() == 29);
