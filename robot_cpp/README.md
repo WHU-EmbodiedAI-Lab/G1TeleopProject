@@ -18,10 +18,11 @@ PC2 上的 `g1_server` 协调头显跟随、Mac 操作和模型动作。控制�
 
 [运动模块](docs/MOTION.md) 根据双腕目标解算两侧各 7 个关节，并将手部姿态映射到两只灵巧手。[控制器](src/control.cpp) 负责持位、回位、目标校验和动作授权。状态更新目标为 30 Hz，底层写入线程目标为 250 Hz。
 
-- **头显跟随**　Vision Pro 可以独立操作。跟随或回位期间，服务拒绝 API 动作。头显自定义回位保存 14 轴实测角，回位时不控制手指。
+- **头显跟随**　Vision Pro 可以独立操作。跟随或回位期间，服务拒绝其他来源的上肢目标。头显自定义回位保存 14 轴实测角，回位时不控制手指。
 - **Mac 与模型**　Mac 可单独请求启用双臂。模型目标需要双臂已启用、持位已确认且允许接管。模型起始姿态同时复位双手，垂臂预设只控制双臂。
 - **手动控制**　面板与 API 共用独占的手动会话。[直接切换模式](../G1Controller/docs/ManualControl.md#直接切换模式)由 PC2 管理原厂服务、步态和低层控制权交接，无需遥控器。仅上肢模式可调双臂和双手。全身模式可调 41 轴，不提供平衡控制。切换前请按[控制权交接步骤](../G1Controller/docs/ManualControl.md#在低层与原厂运动服务之间交接)分别核对双脚着地、防倒保护或独立悬挂条件。
 - **移动 + 上肢**　切换时机器人可主动站立，进入原厂常规步态后由原厂控制双腿和平衡。PC2 通过 `rt/arm_sdk` 控制双臂，并以接管时的实测角保持腰部三轴（12–14）。[手动状态接口](../G1Controller/docs/ManualControl.md#读取状态字段)提供 `waist_hold` 和 `waist_error_deg`。里程计中断时立即请求停步。若常规步态、关节反馈和会话仍有效，短暂保持腰臂，恢复后不会自动续走。
+- **全身运动控制**　`sport` 只控制原厂步态，交还腰部和双臂。与 `mobile` 共用点动、定距及 DeepSeek 限速限距。见[四种模式、头显跟随与机载密钥配置](docs/ASSISTED.md)。
 - **移动和转向速度**　[点动和定距指令](../G1Controller/docs/ManualControl.md#定距移动和点动)可选 `speed_m_s`（0.06–0.30 米/秒，默认 0.15）和 `turn_deg_s`（7–35 度/秒，默认 17）。横移上限为所选平移速度的 2/3。
 - **重新接管**　其他客户端占用手动会话或出现可恢复故障时，先确认现场安全、实机静止和反馈稳定。核对 `GET /v1/manual/status` 返回的 `retake_available`、`retake_reason` 和 `retake_mode`，再通过面板右上角或 [`POST /v1/manual/retake`](../G1Controller/docs/ManualControl.md#通过-api-重新接管)接管。PC2 从实测姿态建立新会话，不重放旧动作，不切换硬件模式，不清除急停或严重故障。
 - **急停**　收到软件急停后，控制器取消当前动作、请求持位并拒绝新动作。检查 `hold_confirmed` 和实机状态。恢复待命不会自动继续跟随。详见[三端操作](../SUPERVISED.md)。
@@ -57,7 +58,7 @@ PC2 上的 `g1_server` 协调头显跟随、Mac 操作和模型动作。控制�
 
 ## 构建与本地验证
 
-以下命令从 `robot_cpp/` 运行。需要 CMake、C++17 编译器、Boost.Asio / Beast 头文件、Eigen3、libxml2、OpenSSL、ZeroMQ、libjpeg-turbo 的开发包。已附带 [nlohmann/json 3.11.3](vendor/nlohmann/LICENSE.MIT)。使用非系统路径安装依赖时可设置 `CMAKE_PREFIX_PATH`。
+以下命令从 `robot_cpp/` 运行。需要 CMake、C++17 编译器、Boost.Asio / Beast 头文件、Eigen3、libxml2、OpenSSL、libcurl、ZeroMQ、libjpeg-turbo 的开发包。已附带 [nlohmann/json 3.11.3](vendor/nlohmann/LICENSE.MIT)。使用非系统路径安装依赖时可设置 `CMAKE_PREFIX_PATH`。
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DG1_WITH_LEGACY=ON

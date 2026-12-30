@@ -1,8 +1,10 @@
 # G1 手动控制与关节 API
 
-在 G1Controller 连接真机后打开「手动控制」（⌘J）。可以直接在面板、Mac API 或 PC2 API 选择三个模式，无需遥控器。面板顶部显示 PC2 返回的当前模式、切换进度、移动和锁定状态。单独打开面板、刷新或读取 API 状态不会启动电机。
+在 G1Controller 连接真机后打开「手动控制」（⌘J）。可以直接在面板、Mac API 或 PC2 API 选择四种模式，无需遥控器。面板顶部显示 PC2 返回的当前模式、切换进度、移动和锁定状态。单独打开面板、刷新或读取 API 状态不会启动电机。
 
 **操作前先停止头显跟随、回位和模型任务，核对支撑、运动范围与现场硬件急停。** 低层持位没有步态平衡。全身控制要求机身和四肢有独立支撑。控制器会检查单轴角度、速度与跟踪误差，仍需在现场检查自碰撞、负载和障碍物。
+
+参见[头显跟随、Mac 急停与 DeepSeek 单次限距](../../robot_cpp/docs/ASSISTED.md)。Vision Pro 面板只能切入「仅上肢」和「移动 + 上肢」。已有「全身控制」会话时，头显或 VLA 可控制上肢，腿腰保持最后已下发目标。切换上肢来源前先暂停当前来源，原会话所有者须继续保活。
 
 ## 选择模式与调整关节
 
@@ -11,6 +13,7 @@
 | 仅上肢 | `upper` | 双臂和双手 | 从低层待机首次启用时只启用双臂，已有腿腰持位则保留。原厂常规步态下由原厂控制下盘 |
 | 移动 + 上肢 | `mobile` | 双臂、双手、前后移动、横移和转向 | 原厂控制双腿和步态平衡，PC2 保持腰部三轴角度并按里程计跟踪位移 |
 | 全身控制 | `full` | 全部 41 轴 | PC2 直接控制腿和腰，不执行步态平衡 |
+| 全身运动控制 | `sport` | 方向、速度、定距与转向，关节只读 | 原厂常规步态，交还腰臂控制权 |
 | 退出接管 | `off` | 不接收手动关节或移动目标 | 低层请求持位，原厂步态下逐步交还已接管的腰部和双臂 |
 
 选择关节组，再选中一行。点 **− / +** 立即调整目标，步长可选 0.1°、1° 或 5°。拖动滑块时预览目标角，松开后才发送。请对照「实际」和「目标」判断运动进度。灰色控件表示此轴当前不可调。
@@ -57,7 +60,7 @@
 
 先停止移动，等机器人静止，再选择目标模式。按界面提示核对现场条件，确认切换一次即可。PC2 会执行所需步骤并逐项核对反馈。切换期间请保持防倒保护和连接，等到顶部显示目标模式且所需关节已可写，再开始调角或发送移动指令。
 
-- **移动 + 上肢**　若原厂常规步态尚未就绪，切换会让机器人主动伸腿、站立并开始平衡。请先摆好可站立姿势，确认双脚平稳接触平整地面、防倒保护到位、关节能自由活动且运动范围已清空。双脚悬空时不要启动。PC2 按需解除低层持位、恢复原厂服务，依次确认阻尼（FSM 1）、锁定站立（FSM 4）、常规步态（本机三腰轴 G1 为 FSM 501）和里程计反馈，最后接管上肢。切换本身不发送前进或转向指令。锁定站立阶段仍需扶稳，详见[宇树 G1 操作说明](https://oss-global-cdn.unitree.com/static/da72214a63d44dc893de363de7c17d1c.pdf#page=2)。
+- **移动 + 上肢、全身运动控制**　若原厂常规步态尚未就绪，切换会让机器人主动伸腿、站立并开始平衡。请先摆好可站立姿势，确认双脚平稳接触平整地面、防倒保护到位、关节能自由活动且运动范围已清空。双脚悬空时不要启动。PC2 按需解除低层持位、恢复原厂服务，依次确认阻尼（FSM 1）、锁定站立（FSM 4）、常规步态（本机三腰轴 G1 为 FSM 501）和里程计反馈。「移动 + 上肢」随后接管上肢，「全身运动控制」交还腰臂。切换本身不发送前进或转向指令。锁定站立阶段仍需扶稳，详见[宇树 G1 操作说明](https://oss-global-cdn.unitree.com/static/da72214a63d44dc893de363de7c17d1c.pdf#page=2)。
 - **仅上肢**　若原厂常规步态已就绪，保留下盘平衡，只接管上肢。若原厂处于零力矩（FSM 0）、阻尼或锁定站立，须先确认机身和四肢有独立支撑。PC2 确认阻尼后释放原厂服务，再启用双臂。已在低层时直接限制可写范围，原有腿腰持位会保留。
 - **全身控制**　始终先独立悬挂机身并支撑四肢。切换会解除步态平衡。PC2 按需交还上肢、进入阻尼、释放原厂服务，按实测角接管全部关节。已在低层时直接申请全身控制。
 
@@ -135,11 +138,14 @@ sed 's/^/Authorization: Bearer /' "$token" |
 | `direct_modes`、`standby_ready` | 是否支持直接切换、机载预检是否就绪。传感器预检不能确认双脚实际着地或防倒保护 |
 | `preflight`、`roll_deg`、`pitch_deg` | 常规步态预检原因和实测横滚、俯仰角。起身前要求姿态反馈有效、关节静止、里程计有效且静止。平衡检查从锁定站立阶段开始 |
 | `locked_stance` | 仅在 FSM 4 识别到符合上述条件的屈膝前倾姿态时为 `true`。是否通过整体预检请看 `standby_ready` |
-| `pending_mode` | 交接中的目标为 `upper`、`mobile` 或 `full`，没有待处理目标时为 `null`。交接中 `mode` 可能为 `off` |
+| `pending_mode` | 交接中的目标为 `upper`、`mobile`、`full` 或 `sport`，没有待处理目标时为 `null`。交接中 `mode` 可能为 `off` |
 | `ready`、`locked`、`switching`、`reason` | 手动控制是否可写、机载锁定、交接中、当前原因码。进入模式前 `ready=false` 属于正常现象 |
 | `retake_available`、`retake_reason`、`retake_mode` | 能否重新接管、接管条件诊断、允许接管的模式。提交前核对最新状态 |
 | `mobile_ready`、`moving`、`gait_reason` | 常规步态是否就绪、是否正在执行移动、步态诊断或移动结果 |
-| `vla_supported`、`vla_enabled`、`vla_active` | 机载端支持移动模式上肢授权、已授予上肢控制权、当前有生效的上肢轨迹。模型预热完成不代表已授权 |
+| `upper_supported`、`upper_ready`、`arm_target_supported` | 是否支持上肢授权、当前上肢就绪、是否支持双臂目标接口。就绪时仍需检查控制来源 |
+| `sport_supported`、`vision_following`、`head_follow` | 是否支持全身运动控制、头显是否跟随上肢、是否已开启跟随移动 |
+| `deepseek_available`、`deepseek_pending`、`deepseek_state`、`travel_m` | 模型配置可用、等待回复、单次动作状态与累计行程（米） |
+| `vla_supported`、`vla_enabled`、`vla_active` | 机载端支持上肢授权、已授予上肢控制权、当前有生效的上肢轨迹。模型预热完成不代表已授权 |
 | `model_positioning`、`model_positioned` | 正在摆位、最近一次完整到位。收到警告时不报告已到位 |
 | `model_pose_phase`、`model_pose_joint` | 复位双手 `hands`、抬臂 `arms`、确认稳定 `settling` 和当前偏差最大的未到位关节 ID，无对应值时为 `null` |
 | `model_pose_ready`、`model_pose_warning` | 起姿是否符合要求、摆位是否有警告。两项均只供显示，不阻止 VLA 授权 |
@@ -175,12 +181,14 @@ sed 's/^/Authorization: Bearer /' "$token" |
 | 请求 | 请求内容 | 行为 |
 | --- | --- | --- |
 | `GET /status` | 无请求体 | 只读，不保活 |
-| `POST /mode` | 公共字段、`mode`、`direct`，按需传 `supported`、`grounded` | 选择 `upper`、`mobile`、`full` 或 `off`。参见下方直接切换条件 |
+| `POST /mode` | 公共字段、`mode`、`direct`，按需传 `supported`、`grounded` | 选择 `upper`、`mobile`、`full`、`sport` 或 `off`。参见下方直接切换条件 |
 | `POST /retake` | 公共字段、`mode` | 重新接管手动会话，成功后返回新的 `epoch` |
 | `POST /joint` | 公共字段、整数 `joint`、`angle_deg` | 设置一轴绝对目标角。必须满足该轴 `writable=true` 和角度范围 |
-| `POST /pose` | 公共字段、`preset` | 在静止的 `mobile` 会话中让双臂和双手摆回模型起始姿态 |
-| `POST /hold` | 仅公共字段，使用本次动作受理后的新样本 | 停止当前上肢摆位或定距移动，保留手动接管。停止定距移动不会撤销并行的 VLA 授权 |
-| `POST /vla` | 公共字段、布尔值 `enabled`，三相机授权需带 `profile` | 在当前 `mobile` 会话中授予或撤销上肢控制权 |
+| `POST /target` | 公共字段、严格递增的正整数 `seq` 和 `q` | 双臂 14 个弧度值，先左后右各 7 轴。要求 `arm_target_supported=true`，使用 200 毫秒内的新样本，目标自样本时间起最多有效 250 毫秒。相对样本与最新实测角的单轴偏差均不得超过 0.12 弧度 |
+| `POST /deepseek` | 公共字段、`instruction`、`speed_m_s`、`turn_deg_s` 和 `max_travel_m` | 仅 `mobile` 与 `sport`，见[限额与取消](../../robot_cpp/docs/ASSISTED.md#服务端接口) |
+| `POST /pose` | 公共字段、`preset` | 在静止的 `upper`、`mobile` 或 `full` 会话中让双臂和双手摆回模型起始姿态 |
+| `POST /hold` | 仅公共字段，使用本次动作受理后的新样本 | 取消待处理的 DeepSeek 请求、停止上肢摆位或定距移动，保留手动接管。停止定距移动不会撤销并行的 VLA 授权 |
+| `POST /vla` | 公共字段、布尔值 `enabled`，三相机授权需带 `profile` | 在当前 `upper`、`mobile` 或 `full` 会话中授予或撤销上肢控制权 |
 | `POST /move` | 公共字段、`distance_m`、`yaw_deg`，可选 `lateral_m`、`speed_m_s`、`turn_deg_s` | 定距移动，先平移再转向 |
 | `POST /jog` | 公共字段、`jog_id`、`forward`、`left`、`turn`，可选 `speed_m_s`、`turn_deg_s` | 开始、更新或停止点动 |
 | `POST /keepalive` | 仅公共字段 | 续期当前手动会话，不能延长点动 |
@@ -199,6 +207,8 @@ sed 's/^/Authorization: Bearer /' "$token" |
 | 仅上肢，当前原厂处于 FSM 0、1 或 4 | `{"mode":"upper","direct":true,"supported":true}` |
 | 移动 + 上肢，已有 `mobile_ready=true` | `{"mode":"mobile","direct":true}` |
 | 移动 + 上肢，需恢复原厂服务或主动站立进入常规步态 | `{"mode":"mobile","direct":true,"supported":true,"grounded":true}` |
+| 全身运动控制，已有 `mobile_ready=true` | `{"mode":"sport","direct":true}` |
+| 全身运动控制，需恢复原厂服务或主动站立 | `{"mode":"sport","direct":true,"supported":true,"grounded":true}` |
 | 全身控制，已独立悬挂并支撑四肢 | `{"mode":"full","direct":true,"supported":true}` |
 | 退出自己的手动会话或取消交接 | `{"mode":"off"}` |
 
@@ -234,17 +244,17 @@ POST /joint  { ...fields(s), joint: 18, angle_deg: s.joints[18].actual_deg }
 
 ### 移动模式的摆位和 VLA 授权
 
-Mac 和 PC2 都使用 `/v1/manual` 下的接口。以下 JSON 只列出应追加到公共字段的内容。由持有会话的同一客户端操作，持续独立保活。确认 `mode=mobile`、`ready=true`、`mobile_ready=true`、`waist_hold=true`、`vla_supported=true`、`finger_faults=[]`，且双手反馈有效。摆位和授权都需要新的递增样本号。
+Mac 和 PC2 都使用 `/v1/manual` 下的接口。以下 JSON 只列出应追加到公共字段的内容。由持有会话的同一客户端操作，持续独立保活。仅上肢、移动 + 上肢、全身控制均可使用。确认 `ready=true`、`upper_ready=true`、`vla_supported=true`、`finger_faults=[]`，且双手反馈有效。移动 + 上肢还要求 `mobile_ready=true` 和 `waist_hold=true`。摆位和授权都需要新的递增样本号。
 
 1. **可选摆位**　确认静止和现场条件后，向 `POST /pose` 追加 `{"preset":"checkpoint-12000"}`。PC2 按每个手指的标定范围换算目标。回执只表示受理。等 `model_positioning=false` 后核对到位状态和警告。手指反馈持续有效但 0.65 秒内未向目标接近至少 1% 行程、且仍在容差外时，PC2 跳过该通道。未完全到位不会撤销接管。实际动作仍检查首步偏差、反馈时效和跟踪误差。中途需要取消摆位并保留接管时，使用最新公共字段提交 `POST /hold`，继续手动保活。
-2. **发指令时授权**　执行器预热完成后，向 `POST /vla` 追加 `{"enabled":true,"profile":"checkpoint-12000"}`。单图模型只追加 `{"enabled":true}`。授权不改变 `epoch`，也不会启动模型。确认 `vla_enabled=true` 后，使用授权后的新观测向[机载推理接口](../../robot_cpp/docs/N17.md)提交目标。授权期间 `/joint` 不可用，`/jog` 和 `/move` 仍由会话持有者控制。
-3. **撤销 VLA 授权并保持接管**　正常结束、取消或执行器异常时，向 `POST /vla` 追加 `{"enabled":false}`，继续手动保活。确认 `epoch` 未变、`mode=mobile`、`waist_hold=true`、`vla_enabled=false` 和 `vla_active=false`。撤销不会停止移动或取消独立的摆位请求。`POST /stop` 会退出手动会话，需要锁定时使用 `POST /estop`。
+2. **发指令时授权**　执行器预热完成后，向 `POST /vla` 追加 `{"enabled":true,"profile":"checkpoint-12000"}`。单图模型只追加 `{"enabled":true}`。授权不改变 `epoch`，也不会启动模型。确认 `vla_enabled=true` 后，使用授权后的新观测向[机载推理接口](../../robot_cpp/docs/N17.md)提交目标。授权期间 `/joint` 不可用，仅在移动 + 上肢模式下仍可由会话持有者使用 `/jog` 和 `/move`。
+3. **撤销 VLA 授权并保持接管**　正常结束、取消或执行器异常时，向 `POST /vla` 追加 `{"enabled":false}`，继续手动保活。确认 `epoch` 和 `mode` 未变、`vla_enabled=false` 和 `vla_active=false`。移动 + 上肢模式还需核对 `waist_hold=true`。撤销不会停止移动或取消独立的摆位请求。`POST /stop` 会退出手动会话，需要锁定时使用 `POST /estop`。
 
 模型目标不能替代手动保活或点动续期。授权后或上一条目标获接收后，连续 3 秒未收到有效目标会撤销授权。手部反馈失效、步态丢失或手动租期届满也会中断上肢任务。收到 `target_too_far` 时，检查 `selected_joint`、`selected_delta_rad` 和 `step`。PC2 会核对轨迹中尚可执行的各步与采样姿态、当前姿态的偏差，上限均为 0.40 弧度。核对实机姿态后再重新授权。
 
 ### 定距移动和点动
 
-Mac 和 PC2 的接口相同。开始移动前确认本客户端持有控制权、`mode=mobile`、`ready=true`、`mobile_ready=true`、`waist_hold=true`、`moving=false`，并核对实机已静止。旧版 PC2 若未报告 `jog_supported=true`，请先更新机载服务再使用点动或横移。
+Mac 和 PC2 的接口相同。开始移动前确认本客户端持有控制权、模式为 `mobile` 或 `sport`、`ready=true`、`mobile_ready=true`、`moving=false`，并核对实机已静止。`mobile` 还要求 `waist_hold=true`。旧版 PC2 若未报告 `jog_supported=true`，请先更新机载服务再使用点动或横移。
 
 **速度参数**　若 `speed_control=true`，可在 `/move` 和非零 `/jog` 请求中分别指定 `speed_m_s`（0.06–0.30 米/秒，默认 0.15）和 `turn_deg_s`（7–35 度/秒，默认 17）。速度值均为正数，方向由目标或方向字段决定。每次请求省略的速度字段使用默认值，外部客户端不会继承 Mac 滑块设置。旧版服务未报告调速支持时请省略两个字段。
 
@@ -265,7 +275,7 @@ Mac 和 PC2 的接口相同。开始移动前确认本客户端持有控制权�
 | --- | --- |
 | HTTP 400、`invalid_fields`、`angle_out_of_range` | 核对字段、单位和当前轴范围。越界请求会被拒绝 |
 | HTTP 401 / 403 | 核对地址、令牌和角色。PC2 手动接口需要 `api.token` |
-| `manual_owned`、`controller_busy`、`manual_busy` | 先结束原任务。其他手动客户端占用时，可核对状态后[重新接管](#重新接管)。手动模式下请从「移动 + 上肢」内启动上肢 VLA，头显跟随和其他独立任务需先退出手动控制 |
+| `manual_owned`、`controller_busy`、`manual_busy` | 先结束原任务。其他手动客户端占用时，可核对状态后[重新接管](#重新接管)。上肢 VLA 或头显跟随可使用仅上肢、移动 + 上肢或全身控制会话，其他独立任务需先退出手动控制 |
 | `checkpoint_12000_unavailable`、`checkpoint_12000_stats_invalid`、`invalid_calibration` | 检查[三相机部署](../../robot_cpp/tools/native_n17/README.md#checkpoint-12000)中的服务端统计文件和双手 12 路标定 |
 | `pose_interrupted`、`hand_feedback_expired` | 检查双手反馈、步态和机身姿态，核实实际位置并等机器人停稳后再操作 |
 | `retake_busy`、`retake_unstable` | 等移动、任务和交接结束，确认实机静止、反馈稳定 |

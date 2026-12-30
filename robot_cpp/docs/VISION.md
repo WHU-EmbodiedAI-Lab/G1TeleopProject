@@ -7,8 +7,14 @@
 | 端口 | 兼容行为 |
 | --- | --- |
 | WSS 8012 | 根路径。二进制 MessagePack，每条消息一个事件。上行 `HAND_MOVE`、`CAMERA_MOVE`，不发送 `UPSERT` 或 JPEG。 |
-| HTTP 8099 | 保留 `GET /health`、`GET /state`、带当前代次和样本号的 `GET /cmd?c=CMD_START.E.S`、`GET /cmd?c=CMD_PAUSE`、`POST /cmd?c=CMD_ESTOP`、`POST /cmd?c=CMD_SET_HOME.E.S`、`POST /cmd?c=CMD_PAUSE_HOME.E.S`、`POST /cmd?c=CMD_RESUME.E.S`、`POST /cmd?c=CMD_RESTART.E.S`、`POST /record/start`、`POST /record/stop`。 |
+| HTTP 8099 | 保留 `GET /health`、`GET /state`、带当前代次和样本号的 `GET /cmd?c=CMD_START.E.S`、`GET /cmd?c=CMD_PAUSE`、`POST /cmd?c=CMD_ESTOP`、`POST /cmd?c=CMD_SET_HOME.E.S`、`POST /cmd?c=CMD_PAUSE_HOME.E.S`、`POST /cmd?c=CMD_PAUSE_MODEL.E.S`、`POST /cmd?c=CMD_PAUSE_SIDES.E.S`、`POST /cmd?c=CMD_RESUME.E.S`、`POST /cmd?c=CMD_RESTART.E.S`、`POST /record/start`、`POST /record/stop`。 |
 | WSS 8102 | 沿用原叶证书和 Bearer 配对令牌。提供 `/health` 和 `/v1/camera/front?fps=30&quality=auto`。支持 10、30、60 fps。每帧解码并交付后回复文本 `ack`。 |
+
+## 手动会话与头部移动
+
+配对头显可通过 HTTP 8099 的空请求体 POST 调用 `/cmd?c=CMD_UPPER.E.S`、`CMD_MOBILE.E.S`、`CMD_HEAD_ON.E.S` 和 `CMD_HEAD_OFF`。E/S 来自新鲜状态的代次和样本号。关闭跟随移动无需等待新样本。服务拒绝由头显选择其余模式，禁止切换其他客户端持有的会话。切换时要求现场确认和有效头姿。参见[四种模式](ASSISTED.md)。
+
+`/state` 的心跳提供 `MANUAL_MODE`、`PENDING_MODE`、`MODE_SWITCHING`、`CAN_VISION`、`VISION_OWNS_MODE` 与 `HEAD_FOLLOW`。手动会话下开始或暂停上肢跟随不改变原所有者的代次，旧样本不能在暂停后再次启动。头显只在确认机载进程和新代次后，随普通 `CAMERA_MOVE` 发送成对的 `manual_runtime` 与 `manual_epoch`，时间戳为单调毫秒。旧包不能续约新模式，回位包与普通手动包互斥。只允许头显为自己建立的模式续约。切换到其他跟踪连接会终止头显拥有的会话。
 
 ## 宿主约定
 
@@ -18,15 +24,17 @@
 - `parse_vuer` 将两种报文统一为原始布局。每手 25×16 个列主序 OpenXR 数字，米制，腕部保留完整位姿，其余关节可用整数 0 占位，只读各自的第 12–14 项平移。手部状态由 `leftState`、`rightState` 提供。头部矩阵在 `value.camera.matrix`。电机控制以服务端接收时刻判断时效，单独的头部事件不能续期手部追踪。运行时先检查头、腕、手部几何和时效，再更新追踪状态。
 - `vision_route` 接收原始请求路径、实际对端 IPv4、HTTP 头、仲裁快照、上下文和两个回调。HTTP 层保留原始查询串，拒绝重复头和实际请求体。头显 IP 使用 `context.vision_ip`，诊断端用 `monitor_ip`。诊断端只返回简化快照，本机只读。无地址配置时不会通过缺省地址给局域网客户端授权。沿用原系统的 Bonjour 服务广播 `_g1teleop._tcp` 的 8099 端口和 `path=/state`。
 - 传入与 8765 `GET /v1/status` 同一时刻的仲裁状态，以及 `context` 中的布尔 `teleop_port`、`ready`、`recording`、`record_pending`、`stopping`、`initializing` 等。若从缓存读取，传入秒制 `hb_age`。省略仅适合实时快照。录制模块提供 `raw_dir`、`dataset_dir`、`raw_episodes`、`lerobot_episodes` 和 `last_convert`。宿主原子处理 `CMD_*` 字符串，返回 `{"ok":true,"msg":"ok"}` 或带解释的否定回执。回调缺失返回失败。状态和变更在同一串行时序内处理，尤其避免并发录制请求重复翻转状态。
-- 客户端状态轮询超时 400 毫秒，要求心跳年龄加请求耗时小于 700 毫秒。准备后须获得新样本。跟随或回位请求发出后，客户端要在 800 毫秒内看到代次增加一次（最高 2⁵³−1 后回到 1）。重启完成须看到不同的 `RUNTIME_ID` 和维护锁。头显 `X-G1-Vision-Power` 通过电量回调传入 `VisionPower::record`，仅向 Mac 合并 `snapshot()`，3 秒后清空。摄像头和电机状态不能由电量推断。
+- 客户端状态轮询超时 400 毫秒，要求心跳年龄加请求耗时小于 700 毫秒。准备后须获得新样本。独立模式跟随或回位请求发出后，客户端要在 800 毫秒内看到代次增加一次（最高 2⁵³−1 后回到 1）。重启完成须看到不同的 `RUNTIME_ID` 和维护锁。头显 `X-G1-Vision-Power` 通过电量回调传入 `VisionPower::record`，仅向 Mac 合并 `snapshot()`，3 秒后清空。摄像头和电机状态不能由电量推断。
 - 默认配置在 8099 完整心跳中返回 `G1_SUPERVISED=true`、`MAC_STOP_ONLY=true`、`VISION_INDEPENDENT=true`。第一项标识机载协议，`MAC_ONLINE=false` 表示没有旧式监督心跳，无法据此判断 Mac 是否正在查看状态。头显 1.7.14 在 `CONTROL_PHASE=vision` 且服务就绪时可独立准备双手和手动开始跟随。
 - `AUTO_API=true` 表示服务支持[头显和 API 自动交接](MAC.md#头显与-api-交接)。在 `CONTROL_PHASE=api` 时，头显可准备双手，只有机载端受理新的 `CMD_START` 时才会将当前的 API 目标作废并切换为头显跟随。头显跟随和回位期间拒绝 API 目标。
 - `CAN_ESTOP=true` 表示支持配对头显单击急停。头显发送空请求体的 `POST /cmd?c=CMD_ESTOP`，无需最近样本或追踪。兼容字段 `MAC_ESTOP=true` 表示来自操作员的软件急停，`ESTOP_SOURCE` 为 `mac` 或 `vision`，分别对应 `mac_stop` 和 `vision_stop_emergency`。`HOLD_CONFIRMED` 单独表示双臂是否达到持位条件。`MAINTENANCE_LOCK` 标识机载维护，其他故障停止通过 `LOCKED` 和状态接口核对。
 - 头显的「恢复待命」发送空请求体的 `POST /cmd?c=CMD_RESUME.E.S`。其中 `E` 是 `CONTROL_EPOCH`，`S` 是 `CONTROL_SAMPLE`。仅当 `MAC_STOP_ONLY`、`MAC_ESTOP` 和 `CAN_RESUME` 都为真，且双臂未启动或已确认持位时，才可申请恢复。服务在执行时复核代次、样本时效、录制和落盘状态，拒绝过期请求。此操作不清除维护或故障停止。受理后代次更新，状态回到 `mode=vision`、`reason=vision_resume`，不会继续先前的跟随或回位。下一次跟随需要重新准备双手和手动开始。
 - 跟随中双臂连续停稳至少 0.12 秒且未录制时，`CAN_SET_HOME` 允许头显发送 `POST /cmd?c=CMD_SET_HOME.E.S`。服务复核最近 700 毫秒内的同代次样本以及此后是否一直稳定，用当前实测的 14 轴角度保存。手指不参与。仅收到 `ok` 表示受理，随后在同一 `RUNTIME_ID` 内核对 `HOME_REVISION` 与回执 `home_revision` 相等、`HOME_CUSTOM=true`、`HOME_SAVING=false`、`HOME_SAVE_ERROR=false`。
 - PC2 在服务的私有配置目录中保存独立签名的 `arm-home-custom.json`。它跨开机生效，优先于 `arm-home.json`。自定义文件损坏时回位不可用，需重新设置。保存成功前的旧样本不能用于前往替换后的姿态。
-- `HOME_AVAILABLE` 表示存在回位目标，`HOME_CUSTOM` 区分自定义目标和开机目标。跟随中或原位暂停后重新准备双手并确认持位时，按 `CAN_PAUSE_HOME` 请求回位。自定义回位使用平滑插值并在终点保留重力补偿，不发送手指目标。`RETURN_STATE` 透传控制器的 `return_state`，缺省为 `idle`。回位失去追踪时返回 `interrupted`。PC2 本地心跳的 `LAST_RETURN_INTERRUPTION` 记录最近一次原因，分别为 `invalid_tracking`、`tracking_timeout` 或 `disconnected`。这项历史记录不代表当前状态。
-- `RETURN_HEAD_SUPPORTED=true` 时，1.7.14 在最终双手校验通过、提交回位请求时即改发带 `return_runtime` 和 `return_epoch` 的 `CAMERA_MOVE`。后者为本次请求预期的新代次。PC2 只在同一进程、同一代次已有活动回位时接收该帧，不更新跟随或准备所需的头手缓存。首次收到有效专用帧后，普通手帧不再为回位续期。头姿不改变目标，不能触发任何动作。
+- `HOME_AVAILABLE` 表示存在回位目标，`HOME_CUSTOM` 区分自定义目标和开机目标。跟随中或原位暂停后重新准备双手并确认持位时，按 `CAN_PAUSE_HOME` 请求回位。自定义回位使用平滑插值并在终点保留重力补偿，不发送手指目标。`RETURN_STATE` 透传控制器的 `return_state`，缺省为 `idle`。回位失去追踪时返回 `interrupted`。PC2 本地心跳的 `LAST_RETURN_INTERRUPTION` 记录最近一次原因，包括 `invalid_tracking`、`tracking_timeout`、`disconnected`、`unsettled`、`cancelled`、`hand_lost` 和 `hand_unconfirmed`。这项历史记录不代表当前状态。
+- `CAN_PAUSE_MODEL` 和 `CAN_PAUSE_SIDES` 分别允许请求胸前摆位和垂臂两侧，均要求在头显确认。两者沿用 Mac 的 14 轴模型起始姿态和两侧姿态，不依赖保存的回位目标，也不修改它。胸前摆位还会平滑张开双手，必须有新鲜双手反馈。反馈丢失立即撤销轨迹，未确认张手不报完成。垂臂两侧和普通回位不写手指。三种回位都要求现场确认路径畅通、没有录制或保存任务，且仅受理已配对头显的带代次、样本号的 POST 请求。
+- 头显 1.8.0 在确认 PC2 受理前继续原先的有效追踪流，同时发送限定本次回位代次的头姿。拒绝请求不暂停原跟随，若要立即暂停请点「原位暂停」。系统不会自动重试动作。PC2 在新鲜追踪下可从确认持位进入停稳阶段，不复用过期的逆运动学目标。回位中取消、停稳失败或手指反馈异常时，低层控制在实测姿态保留最近已发布的重力支撑。急停及故障保护独立生效。
+- `RETURN_HEAD_SUPPORTED=true` 时，1.8.0 在机载端确认受理后只发送带 `return_runtime` 和 `return_epoch` 的 `CAMERA_MOVE`。后者为本次请求预期的新代次。PC2 只在同一进程、同一代次已有活动回位时接收该帧，不更新跟随或准备所需的头手缓存。首次收到有效专用帧后，普通手帧不再为回位续期。头姿不改变目标，不能触发任何动作。
 - 专用帧的 `ts` 为查询当前头姿的单调毫秒数。重复、倒序、错误代次和迟到的帧不续期，PC2 使用相对时间约束排队延迟。头显离开沉浸空间或失焦时停止发送。有效追踪超时仍是 250 毫秒。PC2 本地心跳 `RETURN_HEAD_FRAMES` 统计最近一次回位接收的专用帧数，受理下次回位时归零。
 - 8102 按叶证书 DER 的 SHA-256 指纹和 Bearer 令牌配对。`front`、`left`、`right` 对应头部广角、左腕和右腕。头显只订阅 `front`。机载录制直接读取原始帧，不占用预览连接。
 - 三路 USB 输入使用 1920×1080 MJPEG，预览缩至 848×480。采集线程按设备支持的帧率工作，预览关闭后仍可录制。

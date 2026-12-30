@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+subject=$(head -n 1 "$1")
+case "$subject" in
+    "Merge "*|'Revert "'*) exit 0 ;;
+esac
+if [ "${#subject}" -gt 72 ] || ! printf '%s\n' "$subject" |
+    grep -Eq '^(feat|fix|refactor|perf|test|docs|build|ci|chore|revert)(\([a-z0-9._/-]+\))?!?: [^[:space:]].*$'; then
+    echo '请使用不超过 72 字符的提交标题，例如 feat(pc2): 支持单次移动限距。详见 AGENT.md。' >&2
+    exit 1
+fi
