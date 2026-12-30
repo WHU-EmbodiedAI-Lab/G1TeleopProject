@@ -464,7 +464,15 @@ struct Filters {
         }
         if (recent.size() < 4)
             return q;
-        return .1 * recent[0] + .2 * recent[1] + .3 * recent[2] + .4 * recent[3];
+        Q result = .1 * recent[0] + .2 * recent[1] + .3 * recent[2] + .4 * recent[3];
+        require(result.allFinite(), "nonfinite filtered arm pose");
+        // A convex average cannot leave the input interval. On ARM64 a fused
+        // multiply-add can overshoot a saturated wrist by one ULP.
+        for (Eigen::Index i = 0; i < result.size(); ++i) {
+            const auto [lo, hi] = std::minmax({recent[0][i], recent[1][i], recent[2][i], recent[3][i]});
+            result[i] = std::clamp(result[i], lo, hi);
+        }
+        return result;
     }
 };
 } // namespace

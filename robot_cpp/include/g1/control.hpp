@@ -80,6 +80,8 @@ constexpr double hold_speed_limit = .15;
 // current pose; the writer's 0.35 rad/s bound still limits the motion.
 constexpr double move_ttl = 15.0;
 bool valid_arm(const Arm &);
+// Interpolate the headset startup pose without rounding past either endpoint.
+Arm vision_ramp(const Arm &anchor, const Arm &goal, double weight);
 // Produce the exact float positions sent to the G1 driver, or reject the entire command.
 std::optional<Arm> bounded_arm_command(const Arm &measured, const Arm &target, const Arm &effort);
 double distance(const Arm &, const Arm &);

@@ -933,8 +933,7 @@ struct Runtime::State {
                 Output result;
                 auto goal = v.at("q").get<Arm>();
                 result.gravity_scale = std::min(1., (count + 1) / 60.);
-                for (size_t i = 0; i < 14; i++)
-                    result.q[i] = anchor[i] + result.gravity_scale * (goal[i] - anchor[i]);
+                result.q = vision_ramp(anchor, goal, result.gravity_scale);
                 result.hands = std::array<Fingers, 2>{v.at("hand_left").get<Fingers>(),
                                                       v.at("hand_right").get<Fingers>()};
                 Lock guard(mu);

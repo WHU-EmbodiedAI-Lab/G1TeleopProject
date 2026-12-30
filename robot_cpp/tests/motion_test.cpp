@@ -93,6 +93,19 @@ int main(int argc, char **argv) {
     }
     m.reset();
     CHECK(m.solve(head, hands, q, rest) == out);
+    // A saturated left shoulder and wrist with a moving right arm. The four
+    // distinct solutions must keep a constant coordinate exactly constant,
+    // including on ARM64 where multiply-adds can round it outside the URDF.
+    m.reset();
+    J near_limit = {-.85, .18, -2.61, .94, 1.97, -1.09, -1.47,
+                    -.38, -.15, -.57, 1.26, .39, -.58, .46};
+    for (int i = 0; i < 8; ++i) {
+        near_limit[7] = -.38 + .001 * i;
+        const auto filtered = m.solve(head, hands, near_limit, rest).at("q");
+        CHECK(filtered.at(2) == -2.618);
+        CHECK(filtered.at(4) == 1.972222054);
+    }
+    m.reset();
     for (int i = 0; i < 4; ++i) {
         auto invalid = hands;
         auto &left = invalid["value"]["left"];

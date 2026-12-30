@@ -112,6 +112,20 @@ bool valid_arm(const Arm &q) {
             return false;
     return true;
 }
+Arm vision_ramp(const Arm &anchor, const Arm &goal, double weight) {
+    // Preserve invalid inputs for the controller to reject. At full weight
+    // adding the rounded difference back to the anchor can overshoot a limit.
+    if (!valid_arm(anchor))
+        return anchor;
+    if (weight == 1. || !valid_arm(goal))
+        return goal;
+    Arm result{};
+    for (size_t i = 0; i < result.size(); ++i) {
+        const auto [lo, hi] = std::minmax(anchor[i], goal[i]);
+        result[i] = std::clamp(anchor[i] + weight * (goal[i] - anchor[i]), lo, hi);
+    }
+    return result;
+}
 std::optional<Arm> bounded_arm_command(const Arm &measured, const Arm &target, const Arm &effort) {
     // The 250 Hz writer can see a newer feedback sample than the 30 Hz arbiter.
     if (!valid_arm(measured) || !valid_arm(target))

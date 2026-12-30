@@ -143,16 +143,24 @@ void driver_endpoints() {
 void vision_wrist_endpoint() {
     constexpr double yaw = 1.614429558;
     Arm initial{};
+    initial[2] = -2.605;
+    initial[4] = 1.969;
     initial[13] = 1.553958535194397;
+    Arm goal = initial;
+    goal[2] = -2.618;
+    goal[4] = 1.972222054;
+    goal[13] = yaw;
     Rig r(true, true, initial);
     r.follow();
     // Exercise the 60-frame startup blend through the real control and wire conversion paths.
-    for (int i = 1; i <= 60; ++i) {
+    for (int i = 1; i <= 64; ++i) {
         r.f.stamp = r.t += 1. / 30.;
         r.c.pulse(r.t, true, r.t);
         Output target;
-        target.gravity_scale = i / 60.;
-        target.q[13] = initial[13] + target.gravity_scale * (yaw - initial[13]);
+        target.gravity_scale = std::min(1., i / 60.);
+        target.q = vision_ramp(initial, goal, target.gravity_scale);
+        if (i >= 60)
+            assert(target.q == goal);
         assert(r.c.vision(r.c.epoch(), target, r.t, r.t));
         assert(r.c.step(r.f, r.t, [&](Output &o) {
             assert(o.source == "vision");
@@ -166,6 +174,23 @@ void vision_wrist_endpoint() {
     }
     assert(float(yaw) > yaw && r.last.q[13] == std::nextafter(float(yaw), 0.f));
     assert(r.c.following() && r.state()["reason"] == "vision_target" && !r.state()["locked"].get<bool>());
+
+    // The old anchor + (goal - anchor) loses one ULP for this opposite-sign pair.
+    Arm from{}, to{};
+    from[5] = .5;
+    to[5] = -yaw;
+    assert(vision_ramp(from, to, 1.) == to);
+    assert(vision_ramp(from, to, 0.) == from);
+    assert(std::abs(vision_ramp(from, to, .5)[5] - (.5 - yaw) / 2) < eps);
+
+    // Reject a real out-of-range input even if blending would hide it.
+    goal[4] = std::nextafter(goal[4], INFINITY);
+    Output bad;
+    bad.gravity_scale = .5;
+    bad.q = vision_ramp(initial, goal, bad.gravity_scale);
+    r.t += .001;
+    assert(!r.c.vision(r.c.epoch(), bad, r.t, r.t));
+    assert(!r.c.following() && r.state()["reason"] == "invalid_ik");
 }
 void authority() {
     Rig r;
