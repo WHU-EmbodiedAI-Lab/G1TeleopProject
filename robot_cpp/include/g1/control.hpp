@@ -1,4 +1,5 @@
 #pragma once
+#include "g1/head_follow.hpp"
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <array>
@@ -12,7 +13,9 @@
 
 namespace g1 {
 class Device;
+struct DeepSeekAction;
 class Gait;
+struct GaitState;
 struct Reading;
 using Json = nlohmann::json;
 using Reply = std::pair<int, Json>;
@@ -58,6 +61,7 @@ using Writer = std::function<Publication(Output &)>;
 constexpr Id max_id = (Id(1) << 53) - 1;
 // N1.7 validation and the API lease have separate deadlines. A trajectory
 // must still be live on arrival and must stop moving before the lease expires.
+constexpr double manual_lease = .85;
 constexpr double api_sample_ttl = .2;
 constexpr double api_target_ttl = .25;
 constexpr double n17_sample_ttl = 2.5;
@@ -110,7 +114,7 @@ class Control {
     bool mac_activation_pending() const { return activation_requested_; }
     bool activate(Id epoch, double now, const std::function<bool()> &start);
     bool started() const { return activated_; }
-    bool ready_for_io() const { return runtime_ready_; }
+    bool ready_for_io() const { return runtime_ready_ || manual_following(); }
     void fault(const std::string &, double now, bool fatal = false);
     bool vision(Id epoch, const Output &, double stamp, double now);
     bool step(const Frame &, double now, const Writer &emit = {});
@@ -125,13 +129,21 @@ class Control {
     std::optional<Arm> capture_pose(Id epoch, Id sample, double now);
     std::optional<Arm> home() const { return home_; }
     Id epoch() const { return epoch_; }
-    bool following() const { return following_; }
+    bool following() const { return following_ || manual_following(); }
+    bool manual_following() const { return manual_ && manual_->vision; }
+    bool tracking_authority() const { return following() || returning() || (manual_ && manual_->headset_owner); }
+    Id vision_revision() const { return vision_revision_; }
+    // Called under the runtime lock by the paired headset transport only.
+    bool headset_command(const std::string &, Id epoch, Id sample, double now, Device &, const Reading *);
+    bool headset_frame(const Json &, double received, double now);
+    void allow_deepseek(bool enabled) { deepseek_enabled_ = enabled; }
+    void finish_deepseek(Id epoch, Id sample, const DeepSeekAction &, double now, const Reading *);
     bool returning() const { return path_.has_value(); }
     void on_revoke(std::function<void()> f) { revoke_ = std::move(f); }
     void on_manual_hold(std::function<void()> f) { manual_hold_ = std::move(f); }
     bool permits(const Output &command, double now);
     Reply manual(const std::string &action, const Json &body, double now, Device &, const Reading *,
-                 const std::optional<Hands> &pose_hands = std::nullopt);
+                 const std::optional<Hands> &pose_hands = std::nullopt, bool headset = false);
     void manual_watchdog(double now, Device &, const Reading *);
     void shutdown_manual(double now, const Writer &emit);
 
@@ -155,8 +167,22 @@ class Control {
             bool blending = false;
         };
         std::optional<Handover> handover;
-        // Model plans can only supply upper-body targets within the
-        // existing owner's mobile session. They never renew its lease.
+        // Upper-body streams use the operator's existing writer. An SDK
+        // locomotion-only mode must never acquire the arms implicitly.
+        bool upper_mode() const { return mode == "upper" || mode == "mobile" || mode == "full"; }
+        bool locomotion() const { return mode == "mobile" || mode == "sport"; }
+        bool vision = false, head_follow = false, head_jog = false, headset_owner = false;
+        HeadFollow head;
+        double vision_since = -INFINITY, vision_target = -INFINITY;
+        Id vision_barrier = 0, arm_sequence = 0, base_barrier = 0, camera_ms = 0;
+        double camera_offset = INFINITY;
+        double arm_deadline = -INFINITY;
+        // One user request can consume exactly one bounded move.
+        std::string ai_state = "idle";
+        double ai_limit = 0, ai_speed = 0, ai_turn = 0, ai_deadline = 0;
+        Id ai_sample = 0;
+        bool ai_busy() const { return ai_state == "pending" || ai_state == "moving"; }
+        // Model plans never renew the operator's lease.
         bool vla = false, three_views = false, positioning = false, positioned = false;
         Id vla_revision = 0, vla_grant_sample = 0, motion_sample = 0;
         bool holding_fingers = false;
@@ -175,6 +201,14 @@ class Control {
         double deadline = 0;
     };
     std::optional<Manual> manual_;
+    bool deepseek_enabled_ = false;
+    Id vision_revision_ = 0;
+    double camera_stamp_ = -INFINITY;
+    bool headset_available(double) const;
+    void stop_head();
+    void pause_headset();
+    void check_tracking(double now, const Reading *);
+    bool apply_headset(const Output &, double stamp, double now);
     // Sticky across retakes and changes of manual mode. A faulty encoder is
     // not a safe hold target, even for an already queued command.
     std::uint16_t finger_faults_ = 0;
@@ -193,7 +227,8 @@ class Control {
     int feedback_joint_ = -1;
     double feedback_value_ = 0, feedback_limit_ = 0;
     Id manual_stop_sample_ = 0;
-    void cancel_mobile_plan(bool hold = false);
+    bool manual_upper_ready(const GaitState &, double now) const;
+    void cancel_upper_plan(bool hold = false);
     void leave_manual(double now, const char *reason);
     bool manual_step(double now, const Writer &emit);
     void advance_handoff(double now, Device &, const Reading *);

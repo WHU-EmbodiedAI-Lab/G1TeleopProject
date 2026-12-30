@@ -1,4 +1,5 @@
 #include "g1/control.hpp"
+#include "manual_fixture.hpp"
 #include <cassert>
 #include <iostream>
 using namespace g1;
@@ -1191,8 +1192,135 @@ void plan_revocation() {
         assert(r.last.source == "hold" && r.last.q == r.f.q && !r.last.hands);
     }
 }
+#ifndef G1_WITH_DDS
+void manual_upper_timeout() {
+    ManualRig r("full");
+    assert(r.request("manual_vla", {{"enabled", true}}).first == 200);
+    // Operator keepalives must not keep a stalled model grant alive.
+    for (int i = 0; i < 105; ++i) {
+        r.tick();
+        if (i % 12 == 10)
+            assert(r.request("manual_keepalive").first == 200);
+    }
+    assert(r.status()["vla_enabled"] == false && r.status()["upper_ready"] == true);
+
+    // Conversely, fresh predictions must not keep a disconnected owner's
+    // manual session alive. No lower-body target survives the lost grant.
+    assert(r.request("manual_vla", {{"enabled", true}}).first == 200);
+    ModelPlan plan{};
+    for (auto &point : plan)
+        point.hands.emplace();
+    const auto epoch = r.c.epoch();
+    for (int i = 1; i <= 27; ++i) {
+        r.tick();
+        const Json ids{{"epoch", epoch}, {"sample", r.fields()["sample"]}, {"seq", i}};
+        assert(r.c.model_plan(ids, r.t, plan, r.reading.fingers, r.t).first == 200);
+    }
+    r.tick();
+    r.tick();
+    assert(r.c.epoch() != epoch && r.status()["mode"] == "off");
+    assert(!r.last.lower && r.last.source == "hold");
+}
+void manual_upper_streams(const std::string &mode, bool low, bool three_views) {
+    ManualRig r(mode, low);
+    const auto initial = r.status();
+    assert(initial["upper_supported"] == true && initial["upper_ready"] == true);
+    assert(initial["joints"][15]["writable"] == true && initial["joints"][40]["writable"] == true);
+    assert(initial["joints"][3]["writable"] == (mode == "full"));
+    assert(initial["waist_hold"] == (mode == "mobile"));
+    assert(r.device.arms_only == (low && mode == "upper"));
+    assert(r.device.all_joints == (mode == "full"));
+    assert(r.request("manual_joint", {{"joint", 15}, {"angle_deg", 1.}}).first == 200);
+    r.tick();
+    assert(r.last.q[0] > 0);
+    if (mode == "full") {
+        // An unfinished lower-body command must not continue during the grant.
+        assert(r.request("manual_joint", {{"joint", 3}, {"angle_deg", 25.}}).first == 200);
+        r.tick();
+        assert(r.last.lower && (*r.last.lower)[3] > .2);
+    }
+    const auto lower = r.last.lower;
+    const auto waist = r.last.waist;
+    Json grant{{"enabled", true}};
+    if (three_views)
+        grant["profile"] = "checkpoint-12000";
+    auto foreign = grant;
+    foreign["client"] = std::string(32, 'b');
+    assert(r.request("manual_vla", foreign).second.at("error") == "manual_owned");
+    assert(r.request("manual_vla", grant).first == 200);
+    assert(r.status()["vla_enabled"] == true && r.status()["joints"][15]["writable"] == false);
+    ModelPlan plan{};
+    for (auto &p : plan) {
+        p.q[1] = .08;
+        p.hands.emplace();
+        (*p.hands)[1][3] = .13;
+    }
+    const auto send = [&](int seq) {
+        Json ids{{"epoch", r.c.epoch()}, {"sample", r.fields()["sample"]}, {"seq", seq}};
+        if (three_views)
+            ids["profile"] = "checkpoint-12000";
+        return r.c.model_plan(ids, r.t, plan, r.reading.fingers, r.t);
+    };
+    assert(send(1).second.at("error") == "replay"); // pre-grant observation
+    r.tick();
+    assert(r.request("manual_joint", {{"joint", 15}, {"angle_deg", 2.}}).first == 409);
+    assert(r.request("manual_mode", {{"mode", "upper"}}).first == 409);
+    assert(r.request("manual_pose", {{"preset", "checkpoint-12000"}}).first == 409);
+    assert(send(1).first == 200 && send(1).second.at("error") == "replay");
+    assert(r.status()["vla_active"] == true);
+    for (int i = 0; i < 5; ++i) {
+        r.tick();
+        assert(r.last.source == "manual" && r.last.arm_sdk != low);
+        assert(r.last.lower == lower && r.last.waist == waist);
+        assert(low ? r.last.gravity_scale > 0 : r.last.arm_weight == 1);
+    }
+    assert(r.last.q[1] > 0 && r.last.hands && (*r.last.hands)[1][3] > 0);
+    assert(r.gait.moves == 0 && r.gait.jogs == 0);
+    assert(r.request("manual_vla", {{"enabled", false}}).first == 200);
+    const auto held = r.last.q;
+    r.tick();
+    assert(r.last.q == held && r.last.lower == lower && r.last.waist == waist);
+    assert(send(2).first == 409 && r.status()["vla_enabled"] == false);
+
+    // Positioning and its cancellation use the same manual writer, including
+    // on low-level devices with no walking odometer or gait-still signal.
+    assert(r.request("manual_pose", {{"preset", "checkpoint-12000"}}).first == 200);
+    for (int i = 0; i < 10; ++i)
+        r.tick();
+    assert(r.status()["model_positioning"] == true && r.last.lower == lower);
+    assert(r.request("manual_hold").first == 200);
+    r.tick();
+    assert(r.status()["model_positioning"] == false && r.status()["mode"] == mode);
+    assert(r.request("manual_vla", grant).first == 200);
+    r.tick();
+    plan.back().q[1] = .75;
+    assert(send(1).second.at("error") == "target_too_far");
+    assert(r.status()["vla_enabled"] == false && r.status()["ready"] == true);
+    r.tick();
+    assert(r.request("manual_vla", grant).first == 200);
+    r.tick();
+    plan.back().q[1] = .08;
+    assert(send(1).first == 200);
+    r.reading.finger_data[1]->reserve[3][1] = 1;
+    r.tick();
+    assert(r.status()["finger_fault_paused_vla"] == true && r.status()["vla_enabled"] == false);
+    assert(r.request("manual_vla", grant).second.at("error") == "finger_fault");
+    const auto issued = r.last;
+    assert(r.request("manual_estop").first == 200);
+    assert(!r.c.permits(issued, r.t) && r.status()["upper_ready"] == false);
+}
+#endif
 } // namespace
 int main() {
+#ifndef G1_WITH_DDS
+    manual_upper_timeout();
+    for (bool triple : {false, true}) {
+        manual_upper_streams("upper", true, triple);
+        manual_upper_streams("upper", false, triple);
+        manual_upper_streams("mobile", false, triple);
+        manual_upper_streams("full", true, triple);
+    }
+#endif
     driver_limits();
     driver_endpoints();
     vision_wrist_endpoint();

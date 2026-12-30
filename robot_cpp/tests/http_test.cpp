@@ -180,6 +180,11 @@ void routesAndLimits() {
     query(port, post(api, "/v1/api/target", chunk.substr(0, 8192)));
     query(port, post(api, "/v1/api/target", chunk.substr(0, 8193)), 413);
     CHECK(calls == 14);
+    for (const string op : {"target", "deepseek"}) {
+        const auto path = "/v1/manual/" + op;
+        CHECK(decodeReply(query(port, post(api, path)))["action"] == "manual_" + op);
+        query(port, post(mac, path), 403);
+    }
     server.stop();
     server.stop();
     fails([&] { server.start(); });
@@ -333,7 +338,7 @@ int main() {
         backendErrorsAndSizes();
         traffic();
         connectionLimits();
-        std::cout << "HTTP loopback, credentials, 12 routes, strict JSON, byte counters, limits and shutdown "
+        std::cout << "HTTP loopback, credentials, manual routes, strict JSON, byte counters, limits and shutdown "
                      "passed\n";
     } catch (const std::exception &e) {
         std::cerr << e.what() << '\n';

@@ -202,7 +202,7 @@ void Control::change(const std::string &mode, const std::string &why, double t, 
     if (manual_) {
         if (gait_)
             gait_->stop();
-        release_sdk_ = manual_->sdk && mode != "manual";
+        release_sdk_ = manual_->sdk && mode != "manual" && (manual_->mode != "sport" || manual_->weight > 0);
         if (manual_->sdk) {
             last_ = -INFINITY;
             published_support_ = 0;
@@ -462,7 +462,11 @@ Json Control::status(double t) {
         {"vision_independent", independent_},
         {"can_release_supervision",
          !operator_.empty() && mode_ == "hold" && !activated_ && (simulation_ || !ever_)},
-        {"vision_following", following_},
+        {"vision_following", following()},
+        {"can_vision", headset_available(t)},
+        {"vision_owns_mode", manual_ && manual_->headset_owner && !manual_->releasing},
+        {"head_follow", manual_ && manual_->head_follow},
+        {"mode_switching", release_sdk_ || (manual_ && (manual_->entering || manual_->releasing))},
         {"tracking_hold", mode_ == "vision" && (reason_ == "tracking_lost" || reason_ == "vision_timeout" ||
                                                 reason_ == "stale_ik" || reason_ == "tracking_wait")},
         {"tracking_recovery", std::isfinite(recovery_) && !need_pair_},
@@ -775,10 +779,8 @@ Reply Control::model_plan(const Json &ids, double stamp, const ModelPlan &plan,
                                [&](const auto &s) { return s.id == ids["sample"]; });
     if (manual_) {
         const auto &m = *manual_;
-        if (mode_ != "manual" || m.mode != "mobile" || !m.vla || m.three_views != three_views ||
-            m.releasing || m.entering || !m.sdk || !m.waist || m.weight < 1 || !gait_ ||
-            std::isfinite(m.gait_pause) || !gait_->status().ready || !hands ||
-            !active(t) || !ready(t) || !fresh(t, frame_->stamp, .1) || !measured_hands_ ||
+        if (!gait_ || !manual_upper_ready(gait_->status(), t) || !m.vla || m.vision || m.head_follow ||
+            m.three_views != three_views || !hands || !measured_hands_ ||
             !fresh(t, hand_feedback_at_, .15) || t >= m.vla_deadline)
             return error(409, "api_unavailable");
         if (ids["epoch"] != epoch_ || !positive(ids["seq"]) || !positive(ids["sample"]) ||
@@ -804,7 +806,7 @@ Reply Control::model_plan(const Json &ids, double stamp, const ModelPlan &plan,
                 Peak offset;
                 offset.include(sample->q, p.q);
                 offset.include(frame_->q, p.q);
-                cancel_mobile_plan(true);
+                cancel_upper_plan(true);
                 return {409, {{"error", "target_too_far"}, {"selected_delta_rad", offset.rad},
                                {"selected_joint", offset.name()}, {"limit_rad", n17_first_step_rad},
                                {"step", i}}};
@@ -815,7 +817,7 @@ Reply Control::model_plan(const Json &ids, double stamp, const ModelPlan &plan,
             break;
         }
     }
-    // The SDK writer is already owned by the operator. Only install a
+    // The manual writer is already owned by the operator. Only install a
     // bounded arm/hand trajectory. No mode, locomotion or lease changes.
     if (manual_) {
         auto &m = *manual_;
@@ -919,7 +921,8 @@ void Control::interpolate(Output &o, double t, double dt) {
 }
 
 void Control::replace_tracking(double t) {
-    const bool driving = following_ || path_.has_value();
+    const bool driving = tracking_authority();
+    camera_stamp_ = -INFINITY;
     expire(t);
     xr_ = -INFINITY;
     lost_ = false;
@@ -960,6 +963,13 @@ void Control::return_head(Id instance, Id epoch, Id ms, bool tracked, double rec
 void Control::pulse(double stamp, bool tracked, double t, bool missing) {
     expire(t);
     if (!tracked || !fresh(t, stamp, .25)) {
+        if (!missing) {
+            camera_stamp_ = -INFINITY;
+            if (manual_ && manual_->headset_owner && manual_->entering)
+                leave_manual(t, "transition_lease_lost");
+        }
+        if (manual_following())
+            pause_headset();
         if (missing && following_ && runtime_ready_ && std::isfinite(used_) && active(t) && ready(t)) {
             invalid_ = t;
             need_pair_ = true;
@@ -995,6 +1005,11 @@ bool Control::command(const std::string &verb, Id e, Id sample, double t, bool r
     expire(t);
     if (verb == "CMD_ESTOP") {
         stop("vision_stop_emergency", t);
+        xr_ = -INFINITY;
+        return true;
+    }
+    if (manual_ && verb == "CMD_PAUSE") {
+        pause_headset();
         xr_ = -INFINITY;
         return true;
     }
@@ -1110,6 +1125,8 @@ bool Control::activate(Id e, double t, const std::function<bool()> &start) {
 }
 bool Control::vision(Id e, const Output &out, double stamp, double t) {
     expire(t);
+    if (e == epoch_ && manual_following())
+        return apply_headset(out, stamp, t);
     if (epoch_ != e || !following_)
         return false;
     if (!fresh(t, stamp, gap))
@@ -1280,7 +1297,7 @@ Output Control::output(double t) {
     // freeze() selects feedback instead of the last goal, so publish() must
     // recompute gravity at the held pose. Only a successful vision write in
     // this epoch establishes support. Never replay its goal, hands or lease.
-    if (following_ && !vision_sdk_ && confirmed_write_)
+    if (following_ && confirmed_write_)
         o.gravity_scale = confirmed_write_->gravity_scale;
     else if (!std::isfinite(used_))
         o.gravity_scale = interrupted_support_;

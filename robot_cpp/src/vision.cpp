@@ -165,6 +165,14 @@ Json parse_vuer(const std::vector<std::uint8_t> &packet) {
     if (!time.is_number_integer() || time < 0 || !value.is_object())
         throw std::invalid_argument("invalid Vuer envelope");
     auto &type = field(root, "etype");
+    const bool scoped = root.contains("manual_epoch") || root.contains("manual_runtime");
+    if (scoped) {
+        auto identifier = [](const Json &n) { return n.is_number_integer() && n > 0 && n <= max_id; };
+        if (type != "CAMERA_MOVE" || !identifier(field(root, "manual_epoch")) ||
+            !identifier(field(root, "manual_runtime")) || !identifier(time) ||
+            root.contains("return_epoch") || root.contains("return_runtime"))
+            throw std::invalid_argument("invalid manual tracking envelope");
+    }
     if (root.contains("return_epoch") || root.contains("return_runtime")) {
         auto identifier = [](const Json &n) { return n.is_number_integer() && n > 0 && n <= max_id; };
         if (type != "CAMERA_MOVE" || !identifier(field(root, "return_epoch")) ||
@@ -285,7 +293,7 @@ Json vision_state(const Json &s, const Json &c) {
     const bool recording = flag(c, "recording");
     const bool port = flag(c, "teleop_port");
     const bool available = ready && !stopping && !recording && !flag(c, "record_pending");
-    const bool runtime = flag(s, "runtime_ready");
+    const bool runtime = flag(s, "runtime_ready") || flag(s, "can_vision");
     const bool returning = flag(s, "returning");
     const bool initializing =
         flag(c, "initializing", (following || flag(c, "activation_claimed")) && !runtime);
@@ -354,6 +362,12 @@ Json vision_state(const Json &s, const Json &c) {
               {"RECORD_RUNNING", recording},
               {"PAUSED", !following && flag(s, "hold_confirmed")},
               {"CONTROL_PHASE", mode},
+              {"MANUAL_MODE", optional(s, "manual_mode", "off")},
+              {"PENDING_MODE", field(s, "pending_mode")},
+              {"MODE_SWITCHING", flag(s, "mode_switching")},
+              {"VISION_OWNS_MODE", flag(s, "vision_owns_mode")},
+              {"HEAD_FOLLOW", flag(s, "head_follow")},
+              {"CAN_VISION", flag(s, "can_vision")},
               {"TRACKING_FRESH", flag(s, "vision_online")}};
     const auto &progress = field(c, "progress");
     const auto proc = port && fresh                                            ? "running"
@@ -451,6 +465,8 @@ Reply vision_route(const std::string &method, const std::string &target, const s
     // The paired headset can stop any control source without a fresh epoch or tracking.
     if (method == "POST" && target == "/cmd?c=CMD_ESTOP")
         return forward("CMD_ESTOP");
+    if (method == "POST" && target == "/cmd?c=CMD_HEAD_OFF")
+        return forward("CMD_HEAD_OFF");
     if (method == "GET" && target == "/cmd?c=CMD_PAUSE")
         return forward("CMD_PAUSE");
     if (method == "POST" && (target == "/record/start" || target == "/record/stop")) {
@@ -473,8 +489,10 @@ Reply vision_route(const std::string &method, const std::string &target, const s
     const auto token = wire.substr(0, dot);
     const bool restart = token == "CMD_RESTART";
     const bool resume = token == "CMD_RESUME";
+    const bool headset = token == "CMD_UPPER" || token == "CMD_MOBILE" ||
+                         token == "CMD_HEAD_ON" || token == "CMD_HEAD_OFF";
     if (!(method == "GET" && token == "CMD_START") &&
-        !(method == "POST" && (token == "CMD_PAUSE_HOME" || token == "CMD_SET_HOME" || resume || restart)))
+        !(method == "POST" && (token == "CMD_PAUSE_HOME" || token == "CMD_SET_HOME" || resume || restart || headset)))
         return deny;
     const auto next = wire.find('.', dot + 1);
     std::uint64_t epoch = 0, sample = 0;

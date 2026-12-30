@@ -3,6 +3,7 @@
 #include "g1/motion.hpp"
 #include "g1/vision.hpp"
 #include "tracking_fixture.hpp"
+#include "manual_fixture.hpp"
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -104,6 +105,65 @@ template <class Condition> void until(Condition fn) {
         std::this_thread::sleep_for(2ms);
     }
 }
+#ifndef G1_WITH_DDS
+// Exercise the actual runtime threads while the planner is intentionally
+// blocked. This test never reads a key or opens a network connection.
+void delayed_plan(const std::string &assets) {
+    Temp temp;
+    ManualRig::TestGait gait;
+    auto &g = gait.state;
+    g.known = g.ready = g.ai = g.still = g.odometry = g.sdk_authority = true;
+    g.fsm = 501;
+    struct Drive : ManualRig::TestDevice {
+        using TestDevice::TestDevice;
+        std::optional<Reading> poll() override {
+            Reading r;
+            r.body.stamp = monotonic();
+            r.body.joints.emplace();
+            r.body.rpy.emplace();
+            r.joint_data.emplace();
+            return r;
+        }
+    } drive(gait);
+    Storage storage(temp.path, std::string(64, 'a'), "81234567-0123-41ab-8389-000000000000");
+    static std::atomic<bool> entered{false}, resume{false};
+    auto waiting = [](const std::string &text, double limit) noexcept -> DeepSeekAction {
+        assert(text == "前进十厘米" && limit == .2);
+        entered = true;
+        const double deadline = monotonic() + 2;
+        while (!resume && monotonic() < deadline)
+            std::this_thread::sleep_for(1ms);
+        return {DeepSeekAction::Kind::move, .1, 0, 0};
+    };
+    Runtime runtime({{"assets", assets}, {"raw_dir", temp.path}}, drive, [](const auto &) { return Image{}; },
+                    storage, false, waiting);
+    runtime.start();
+    auto api = [&](const std::string &action, Json body = Json::object()) {
+        return runtime.api("api", "manual_" + action, body);
+    };
+    auto fields = [&] {
+        const auto s = api("status").second;
+        return Json{{"runtime_id", s.at("runtime_id")}, {"epoch", s.at("epoch")},
+                    {"sample", s.at("sample")}, {"client", std::string(32, 'b')}};
+    };
+    until([&] { return fields()["sample"] > 1; });
+    auto mode = fields();
+    mode["mode"] = "sport";
+    assert(api("mode", mode).first == 200);
+    until([&] { return fields()["sample"] > mode["sample"]; });
+    auto request = fields();
+    request.update(Json{{"instruction", "前进十厘米"}, {"max_travel_m", .2}, {"speed_m_s", .1}, {"turn_deg_s", 9}});
+    assert(api("deepseek", request).first == 200);
+    until([&] { return entered.load(); });
+    assert(api("status").second["deepseek_pending"] && api("deepseek", request).first == 409);
+    assert(runtime.api("mac", "stop", Json::object()).first == 200);
+    assert(api("status").second["locked"]);
+    resume = true;
+    std::this_thread::sleep_for(40ms);
+    runtime.stop();
+    assert(!gait.moves);
+}
+#endif
 enum class Miss { timeout, expired, late, consecutive, partial };
 void operator_actions(const std::string &assets, Miss kind) {
     Temp temp;
@@ -708,6 +768,9 @@ void presets(const std::string &assets) {
 int main(int argc, char **argv) {
     assert(argc == 2);
     hand_feedback_window();
+#ifndef G1_WITH_DDS
+    delayed_plan(argv[1]);
+#endif
     presets(argv[1]);
     for (auto miss : {Miss::timeout, Miss::expired, Miss::late, Miss::consecutive, Miss::partial})
         operator_actions(argv[1], miss);

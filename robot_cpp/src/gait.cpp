@@ -148,6 +148,7 @@ struct Walk {
     double best = 0, next_write = 0, settle = 0;
     bool turning = false;
     Velocity velocity{};
+    gait_detail::TravelLimit travel{};
 
     // Each leg is one-way. Stop at or just before the goal, never hunt
     // backwards for an exact coordinate after crossing it.
@@ -230,13 +231,14 @@ struct Gait::Worker {
     std::atomic<bool> cancel{false}, exiting{false}, stationary{false};
     std::atomic<double> renewed{-INFINITY}, observed{-INFINITY}, measured{-INFINITY};
     std::atomic<double> hold_until{-INFINITY};
-    std::atomic<double> remaining{0}, remaining_lateral{0}, degrees{0};
+    std::atomic<double> remaining{0}, remaining_lateral{0}, degrees{0}, travel_m{0};
     std::atomic<Mode> mode{Mode{}};
     std::atomic<const char *> result{nullptr};
     // The runtime is the sole request producer. An occupied slot is not
     // reusable until the worker finishes braking or confirms the handoff.
     double requested = 0, distance = 0, lateral = 0, yaw = 0;
     SpeedLimits walk_limits;
+    std::optional<double> max_travel_m;
     // Keep each input and its deadline together. The worker never waits for
     // a vendor RPC while holding either snapshot lock.
     struct Input {
@@ -295,7 +297,7 @@ struct Gait::Worker {
         return m;
     }
     bool enqueue(Action task, double d = 0, double angle = 0, int initial = -1, double side = 0,
-                 SpeedLimits limits = {}) {
+                 SpeedLimits limits = {}, std::optional<double> travel_limit = {}) {
         if (action != idle || exiting)
             return false;
         const Mode m = current();
@@ -315,6 +317,9 @@ struct Gait::Worker {
         remaining_lateral = lateral = side;
         degrees = yaw = angle;
         walk_limits = limits;
+        max_travel_m = travel_limit;
+        if (task == walk)
+            travel_m = 0;
         requested = monotonic();
         action = task;
         return true;
@@ -621,9 +626,16 @@ struct Gait::Worker {
                 continue; // Require a writer renewal after acceptance.
             if (!driving) {
                 path = Walk{odom.pose, distance, lateral, yaw * rad, now, now, walk_limits};
+                path.travel = {max_travel_m, odom.pose.x, odom.pose.y};
                 driving = true;
             }
             if (job == walk) {
+                const bool within_limit = path.travel.observe(odom.pose.x, odom.pose.y);
+                travel_m = path.travel.travel_m();
+                if (!within_limit) {
+                    stop("travel_limit");
+                    continue;
+                }
                 double x = 0, y = 0, angle = 0;
                 const char *reason = path.step(odom.pose, now, x, y, angle);
                 remaining = x;
@@ -653,9 +665,17 @@ struct Gait::Worker {
                 pulse = std::min(pulse, std::min(writer_deadline, deadline) - send_at - rpc_timeout);
             if ((v.vx || v.vy || v.omega) && (pulse < .05 || send_at + pulse > writer_deadline))
                 continue;
+            const float vx = gait_detail::sdk_velocity(v.vx), vy = gait_detail::sdk_velocity(v.vy);
+            const float omega = gait_detail::sdk_velocity(v.omega);
+            if (job == walk && !path.travel.allow_pulse(send_at, send_at - odom.pose.stamp,
+                                                        std::hypot(double(vx), double(vy)), path.limits.linear,
+                                                        pulse, rpc_timeout)) {
+                stop("travel_limit");
+                continue;
+            }
             path.next_write = send_at + .05;
             sent = true; // An RPC timeout can still mean a velocity reached the robot.
-            if (loco.SetVelocity(v.vx, v.vy, v.omega, static_cast<float>(pulse)) != 0)
+            if (loco.SetVelocity(vx, vy, omega, static_cast<float>(pulse)) != 0)
                 stop("velocity_failed");
         }
         brake(loco, "move_stopped");
@@ -711,6 +731,7 @@ GaitState Gait::status() {
     s.remaining_m = worker_->remaining;
     s.remaining_lateral_m = worker_->remaining_lateral;
     s.remaining_deg = worker_->degrees;
+    s.travel_m = worker_->travel_m;
     const char *why = worker_->result;
     const std::string previous = why ? why : "";
     if (task == Worker::to_regular || task == Worker::to_low) {
@@ -722,7 +743,8 @@ GaitState Gait::status() {
     else if (previous.find("transition_") == 0 || previous == "unsupported_fsm" ||
              previous == "stand_not_level" || previous == "balance_not_stable" || previous == "odometry_unavailable" ||
              previous == "switch_unconfirmed" || previous == "switch_rejected" ||
-             previous == "switch_cancelled" || previous == "stop_unconfirmed" || previous == "gait_worker_failed")
+             previous == "switch_cancelled" || previous == "travel_limit" ||
+             previous == "stop_unconfirmed" || previous == "gait_worker_failed")
         s.reason = previous;
     else if (!m.known)
         s.reason = "mode_unknown";
@@ -736,11 +758,12 @@ GaitState Gait::status() {
         s.reason = !previous.empty() && previous != "service_restored" ? previous : "ready";
     return s;
 }
-bool Gait::move(double distance_m, double yaw_deg, double lateral_m, double speed_m_s, double turn_deg_s) {
+bool Gait::move(double distance_m, double yaw_deg, double lateral_m, double speed_m_s, double turn_deg_s,
+                std::optional<double> max_travel_m) {
     return valid_speed(speed_m_s, turn_deg_s) &&
-           std::hypot(distance_m, lateral_m) <= 1 && std::abs(yaw_deg) <= 90 &&
-           (distance_m != 0 || lateral_m != 0 || yaw_deg != 0) &&
-           worker_->enqueue(Worker::walk, distance_m, yaw_deg, -1, lateral_m, {speed_m_s, turn_deg_s * rad});
+           gait_detail::TravelLimit::accepts(distance_m, lateral_m, yaw_deg, max_travel_m) &&
+           worker_->enqueue(Worker::walk, distance_m, yaw_deg, -1, lateral_m,
+                            {speed_m_s, turn_deg_s * rad}, max_travel_m);
 }
 bool Gait::jog(int forward, int left, int turn, bool start, double speed_m_s, double turn_deg_s) {
     if (!valid_speed(speed_m_s, turn_deg_s) ||

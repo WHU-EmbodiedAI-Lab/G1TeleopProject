@@ -1,4 +1,6 @@
 #include "g1/runtime.hpp"
+#include "g1/deepseek.hpp"
+#include <condition_variable>
 #include "g1/vision.hpp"
 #include "g1/motion.hpp"
 #include "g1/n17.hpp"
@@ -154,7 +156,16 @@ struct Runtime::State {
     std::mutex mu;
     bool capture_home = false, maintenance = false;
     std::atomic<bool> running{false}, reboot_service{false}, convert_pending{false};
-    std::thread motor, solver, archive, sampler;
+    std::thread motor, solver, archive, sampler, planner;
+    struct Request {
+        Id epoch, sample;
+        std::string instruction;
+        double limit;
+    };
+    std::condition_variable plan_ready;
+    std::optional<Request> request;
+    bool planning = false;
+    Planner plan;
     Json head, hands, context = Json::object();
     Json first_write_fault;
     const double boot = monotonic();
@@ -173,11 +184,12 @@ struct Runtime::State {
     std::deque<Measurement> history;
     std::deque<Json> observations;
     double n17_since = -INFINITY;
-    State(Json c, Device &d, CameraSource f, Storage &key, bool managed)
+    State(Json c, Device &d, CameraSource f, Storage &key, bool managed, Planner provider)
         : cfg(std::move(c)), device(d), camera(std::move(f)), storage(key),
           ctrl(d.simulation(), monotonic(), 0, 0, cfg.value("vision_independent", true),
                cfg.value("mac_stop_only", true)),
-          motion(cfg.at("assets")), recorder(cfg.at("raw_dir")), recordings(cfg.at("raw_dir")) {
+          motion(cfg.at("assets")), recorder(cfg.at("raw_dir")), recordings(cfg.at("raw_dir")),
+          plan(provider ? provider : deepseek_plan) {
         if (cfg.value("n17_enabled", false)) {
             const auto path = cfg.at("n17_stats").get<std::string>();
             model = std::make_unique<N17>(path);
@@ -252,6 +264,7 @@ struct Runtime::State {
         if (!managed)
             context["systemd_unit"] = nullptr;
         context["write_faults"] = 0;
+        ctrl.allow_deepseek(!device.simulation() && (provider || deepseek_available()));
     }
     ~State() { stop(); }
     void stop() {
@@ -269,7 +282,8 @@ struct Runtime::State {
             }
             running = false;
         }
-        for (auto p : {&motor, &solver, &archive, &sampler})
+        plan_ready.notify_one();
+        for (auto p : {&motor, &solver, &archive, &sampler, &planner})
             if (p->joinable())
                 p->join();
         if (!latch.empty()) {
@@ -288,6 +302,22 @@ struct Runtime::State {
         solver = std::thread([this] { solve(); });
         archive = std::thread([this] { maintenance_loop(); });
         sampler = std::thread([this] { sample_loop(); });
+        planner = std::thread([this] {
+            std::unique_lock<std::mutex> lock(mu);
+            while (running) {
+                plan_ready.wait(lock, [&] { return !running || request.has_value(); });
+                if (!running)
+                    break;
+                const Request job = std::move(*request);
+                request.reset();
+                lock.unlock();
+                const auto action = plan(job.instruction, job.limit);
+                lock.lock();
+                planning = false;
+                if (running)
+                    ctrl.finish_deepseek(job.epoch, job.sample, action, monotonic(), latest ? &*latest : nullptr);
+            }
+        });
     }
     // Call after revoking motor authority. Retries and requests from the other
     // console acknowledge the same latched stop without creating duplicate clips.
@@ -526,6 +556,8 @@ struct Runtime::State {
             return;
         }
         if (!hand) {
+            if (!ctrl.headset_frame(msg, received, t))
+                return;
             head = std::move(msg);
             head_t = received;
             return;
@@ -553,7 +585,7 @@ struct Runtime::State {
     }
     Json command(const std::string &msg, const std::string &path = "") {
         static const std::regex form(
-            R"(^(CMD_START|CMD_PAUSE_HOME|CMD_SET_HOME|CMD_RESTART|CMD_RESUME)\.([1-9][0-9]{0,15})\.([1-9][0-9]{0,15})$)");
+            R"(^(CMD_UPPER|CMD_MOBILE|CMD_HEAD_ON|CMD_HEAD_OFF|CMD_START|CMD_PAUSE_HOME|CMD_SET_HOME|CMD_RESTART|CMD_RESUME)\.([1-9][0-9]{0,15})\.([1-9][0-9]{0,15})$)");
         std::smatch m;
         bool with_id = std::regex_match(msg, m, form);
         Lock guard(mu);
@@ -575,10 +607,24 @@ struct Runtime::State {
         } else if (msg == "CMD_STOP") {
             ctrl.fault("ipc_stop", t);
             ok = true;
+        } else if (msg == "CMD_HEAD_OFF" && path == "/cmd?c=CMD_HEAD_OFF") {
+            ok = ctrl.headset_command(msg, 0, 0, t, device, latest ? &*latest : nullptr);
         } else if (msg == "CMD_PAUSE")
             ok = ctrl.command(msg, 0, 0, t);
         else if (with_id) {
             auto e = std::stoull(m[2]), s = std::stoull(m[3]);
+            const auto verb = m[1].str();
+            const bool select = verb == "CMD_UPPER" || verb == "CMD_MOBILE";
+            if (select || verb == "CMD_HEAD_ON" || verb == "CMD_HEAD_OFF" ||
+                (verb == "CMD_START" && ctrl.status(t).at("mode") == "manual")) {
+                const bool was_started = ctrl.started();
+                ok = running && !maintenance && path == "/cmd?c=" + msg && e <= max_id && s <= max_id &&
+                     (!select || (!recording && !pending_home && !convert_pending && !r.at("flushing").get<bool>())) &&
+                     ctrl.headset_command(verb, e, s, t, device, latest ? &*latest : nullptr);
+                if (!was_started && ctrl.started() && latest)
+                    activation_pose = latest->body.joints;
+                return {{"ok", ok}, {"msg", ok ? "ok" : "请核对控制权、追踪与机载就绪状态"}};
+            }
             bool resume = m[1] == "CMD_RESUME";
             if (m[1] == "CMD_SET_HOME") {
                 if (running && !maintenance && !pending_home && !recording && !convert_pending &&
@@ -782,7 +828,7 @@ struct Runtime::State {
         }
     }
     void solve() {
-        Id epoch = 0;
+        Id epoch = 0, revision = 0;
         double used = -INFINITY;
         Arm anchor{};
         unsigned count = 0;
@@ -791,7 +837,7 @@ struct Runtime::State {
             Json h, hands_copy;
             double stamp;
             Frame frame;
-            Id e;
+            Id e, grant;
             bool activate, persist, headset_activation;
             {
                 Lock guard(mu);
@@ -803,7 +849,8 @@ struct Runtime::State {
                     (track && (!fresh(t, hand_t, .25) || !fresh(t, head_t, .25))))
                     continue;
                 e = ctrl.epoch();
-                activate = !ctrl.started();
+                grant = ctrl.vision_revision();
+                activate = !ctrl.started() && !ctrl.manual_following();
                 headset_activation = track;
                 persist = activate && capture_home;
                 if (!activate && hand_t <= used)
@@ -870,7 +917,8 @@ struct Runtime::State {
                         storage.save_home(*home);
                     continue;
                 }
-                if (e != epoch) {
+                if (e != epoch || grant != revision) {
+                    revision = grant;
                     epoch = e;
                     count = 0;
                     motion.reset();
@@ -891,7 +939,7 @@ struct Runtime::State {
                 context["ik_peak_ms"] = std::max(context.value("ik_peak_ms", 0.), (t - start) * 1000);
                 context["ik_input_peak_ms"] =
                     std::max(context.value("ik_input_peak_ms", 0.), (start - frame.stamp) * 1000);
-                if (e != ctrl.epoch())
+                if (e != ctrl.epoch() || grant != ctrl.vision_revision())
                     continue;
                 if (!fresh(t, frame.stamp, .1) || !fresh(t, stamp, 2. / 30.)) {
                     // A slow solve must not replace a newer frame or cancel the next solve.
@@ -904,7 +952,7 @@ struct Runtime::State {
                 Lock guard(mu);
                 if (activate)
                     ctrl.fault("activation_failed", monotonic(), true);
-                else if (e == ctrl.epoch())
+                else if (e == ctrl.epoch() && grant == ctrl.vision_revision())
                     ctrl.pulse(stamp, false, monotonic(), true);
             }
             std::this_thread::sleep_for(29ms);
@@ -1149,6 +1197,10 @@ struct Runtime::State {
                  {"seq", seq}}};
     }
     Reply api(const std::string &role, const std::string &action, const Json &b) {
+        // The v1 streaming endpoint may opt into an existing manual session.
+        // Never route an unscoped legacy target into another owner's writer.
+        if (action == "target" && (b.contains("client") || b.contains("runtime_id")))
+            return api(role, "manual_target", b);
         if (action.compare(0, 7, "manual_") == 0) {
             if (role != "api")
                 return failure(403, "forbidden");
@@ -1159,7 +1211,15 @@ struct Runtime::State {
             Lock guard(mu);
             const double now = monotonic();
             const bool was_started = ctrl.started();
+            if (action == "manual_deepseek" && (!running || planning || maintenance))
+                return failure(409, "controller_busy");
             auto result = ctrl.manual(action, b, now, device, latest ? &*latest : nullptr, start12000);
+            if (result.first == 200 && action == "manual_deepseek") {
+                request = Request{ctrl.epoch(), b.at("sample").get<Id>(), b.at("instruction").get<std::string>(),
+                                  b.at("max_travel_m").get<double>()};
+                planning = true;
+                plan_ready.notify_one();
+            }
             if (result.first == 200 && action == "manual_vla") {
                 // The mobility lease's epoch survives VLA stop/start. Pin
                 // the next observation to a post-handoff joint sample.
@@ -1275,7 +1335,7 @@ struct Runtime::State {
         r.replace_tracking = [this] {
             Lock guard(mu);
             ++tracking_replacements;
-            const bool driving = ctrl.following() || ctrl.returning();
+            const bool driving = ctrl.tracking_authority();
             if (driving)
                 ++tracking_replacement_stops;
             const auto now = monotonic();
@@ -1324,8 +1384,8 @@ struct Runtime::State {
         return r;
     }
 };
-Runtime::Runtime(const Json &cfg, Device &d, CameraSource f, Storage &key, bool managed)
-    : s(std::make_unique<State>(cfg, d, std::move(f), key, managed)) {}
+Runtime::Runtime(const Json &cfg, Device &d, CameraSource f, Storage &key, bool managed, Planner plan)
+    : s(std::make_unique<State>(cfg, d, std::move(f), key, managed, plan)) {}
 Runtime::~Runtime() = default;
 void Runtime::start() { s->start(); }
 void Runtime::stop() { s->stop(); }

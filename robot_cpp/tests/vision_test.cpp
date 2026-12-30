@@ -78,6 +78,14 @@ void protocol() {
                  {"key", "defaultCamera"},
                  {"value", {{"camera", {{"matrix", std::vector<double>(16, 0.1)}}}}}};
     CHECK(g1::parse_vuer(Json::to_msgpack(head)) == head);
+    auto scoped = head;
+    scoped["manual_epoch"] = 42;
+    rejected(Json::to_msgpack(scoped));
+    scoped["manual_runtime"] = 123456;
+    CHECK(g1::parse_vuer(Json::to_msgpack(scoped)) == scoped);
+    scoped["return_runtime"] = 123456;
+    scoped["return_epoch"] = 42;
+    rejected(Json::to_msgpack(scoped));
     auto tagged = head;
     tagged["return_epoch"] = 42;
     rejected(Json::to_msgpack(tagged));
@@ -390,6 +398,16 @@ Json controls(const std::string &dir) {
     CHECK(commands.back() == "CMD_RESUME.25.43");
     s["reason"] = "writer_failed";
     CHECK(req("POST", resume, peer).second.at("ok") == false);
+    for (const std::string action : {"CMD_UPPER", "CMD_MOBILE", "CMD_HEAD_ON", "CMD_HEAD_OFF"}) {
+        const auto path = "/cmd?c=" + action + ".25.43";
+        CHECK(req("GET", path, peer).first == 403);
+        CHECK(req("POST", path, monitor).first == 403);
+        CHECK(req("POST", path, peer).second.at("ok") == true);
+        CHECK(commands.back() == action + ".25.43");
+    }
+    for (const std::string action : {"CMD_FULL", "CMD_SPORT"})
+        CHECK(req("POST", "/cmd?c=" + action + ".25.43", peer).first == 403);
+    CHECK(req("POST", "/cmd?c=CMD_HEAD_OFF", peer).second.at("ok") == true);
     if (!dir.empty())
         std::ofstream(dir + "/active.json") << active;
     return status;

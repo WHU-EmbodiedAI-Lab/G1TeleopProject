@@ -1,5 +1,6 @@
 #pragma once
 #include "g1/net.hpp"
+#include "g1/deepseek.hpp"
 #include "g1/device.hpp"
 #include "g1/storage.hpp"
 #include <memory>
@@ -11,7 +12,9 @@ class Runtime {
     std::unique_ptr<State> s;
 
   public:
-    Runtime(const Json &cfg, Device &device, CameraSource camera, Storage &storage, bool managed);
+    using Planner = DeepSeekAction (*)(const std::string &, double) noexcept;
+    Runtime(const Json &cfg, Device &device, CameraSource camera, Storage &storage, bool managed,
+            Planner plan = nullptr);
     ~Runtime();
     Routes routes();
     void image(const std::string &name, const Image &image);
