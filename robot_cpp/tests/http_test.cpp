@@ -180,6 +180,10 @@ void routesAndLimits() {
     query(port, post(api, "/v1/api/target", chunk.substr(0, 8192)));
     query(port, post(api, "/v1/api/target", chunk.substr(0, 8193)), 413);
     CHECK(calls == 14);
+    const string service_restart = "/v1/mac/service-restart";
+    CHECK(decodeReply(query(port, post(mac, service_restart)))["action"] == "service_restart");
+    query(port, post(api, service_restart), 403);
+    query(port, get(mac, service_restart), 405);
     for (const string op : {"target", "deepseek"}) {
         const auto path = "/v1/manual/" + op;
         CHECK(decodeReply(query(port, post(api, path)))["action"] == "manual_" + op);

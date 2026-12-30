@@ -20,6 +20,12 @@
 
 切换响应中的 `ok` 表示请求是否受理。立即拒绝时返回 `reason` 与中文 `msg`。受理后查看 `MODE_PROGRESS`，包括心跳等待 `handoff_wait_lease`、双臂稳定等待 `hold_settling` 和站立确认等步骤。若交接中止，查看 `CONTROL_REASON`、`GAIT_REASON` 和可显示的 `MODE_ISSUE`。成功时 `MODE_ISSUE` 为空。客户端使用新代次的实际模式和归属核对结果。
 
+## 重启 PC2 服务
+
+配对头显在现场确认支撑与清场后，发送空正文的 `POST /cmd?c=CMD_SERVICE_RESTART.R.E.T`。三个值来自同一次完整心跳的 `RUNTIME_ID`、`CONTROL_EPOCH` 和 `SERVICE_RESTART_MS`。时间戳是 PC2 的单调毫秒值，最多有效 2 秒。此操作不要求电机样本、头姿或 Mac 在线。旧版 `CMD_RESTART.E.S` 保留此前的待命限制。
+
+PC2 正在运行且由匹配的 systemd 单元托管时才提供新接口。服务受理后撤销动作、请求停步、结束录制并持久化停止标记。重启会中断持位。新进程须保持锁定，操作员需另行确认才可恢复待命。详见[重启流程](../../SUPERVISED.md#重启遥操服务)。
+
 ## 宿主约定
 
 - 8012 只保留最新的已授权动捕连接。新连接通过地址校验并成功升级 WebSocket 后，PC2 清空旧手部和头部数据，关闭旧套接字。先到但握手较晚完成的连接不能反抢。旧会话正在跟随或回位时会触发软件急停，旧帧和旧指令失效。普通待命重连不会启动双臂，独立 API 动作不因空闲头显重连而被抢占。相机连接与状态查询不参与动捕交接。
@@ -28,7 +34,7 @@
 - `parse_vuer` 将两种报文统一为原始布局。每手 25×16 个列主序 OpenXR 数字，米制，腕部保留完整位姿，其余关节可用整数 0 占位，只读各自的第 12–14 项平移。手部状态由 `leftState`、`rightState` 提供。头部矩阵在 `value.camera.matrix`。电机控制以服务端接收时刻判断时效，单独的头部事件不能续期手部追踪。运行时先检查头、腕、手部几何和时效，再更新追踪状态。
 - `vision_route` 接收原始请求路径、实际对端 IPv4、HTTP 头、仲裁快照、上下文和两个回调。HTTP 层保留原始查询串，拒绝重复头和实际请求体。头显 IP 使用 `context.vision_ip`，诊断端用 `monitor_ip`。诊断端只返回简化快照，本机只读。无地址配置时不会通过缺省地址给局域网客户端授权。沿用原系统的 Bonjour 服务广播 `_g1teleop._tcp` 的 8099 端口和 `path=/state`。
 - 传入与 8765 `GET /v1/status` 同一时刻的仲裁状态，以及 `context` 中的布尔 `teleop_port`、`ready`、`recording`、`record_pending`、`stopping`、`initializing` 等。若从缓存读取，传入秒制 `hb_age`。省略仅适合实时快照。录制模块提供 `raw_dir`、`dataset_dir`、`raw_episodes`、`lerobot_episodes` 和 `last_convert`。宿主原子处理 `CMD_*` 字符串，返回 `{"ok":true,"msg":"ok"}` 或带解释的否定回执。回调缺失返回失败。状态和变更在同一串行时序内处理，尤其避免并发录制请求重复翻转状态。
-- 客户端状态轮询超时 400 毫秒，要求心跳年龄加请求耗时小于 700 毫秒。准备后须获得新样本。独立模式跟随或回位请求发出后，客户端要在 800 毫秒内看到代次增加一次（最高 2⁵³−1 后回到 1）。重启完成须看到不同的 `RUNTIME_ID` 和维护锁。头显 `X-G1-Vision-Power` 通过电量回调传入 `VisionPower::record`，仅向 Mac 合并 `snapshot()`，3 秒后清空。摄像头和电机状态不能由电量推断。
+- 客户端状态轮询超时 400 毫秒，要求心跳年龄加请求耗时小于 700 毫秒。准备后须获得新样本。独立模式跟随或回位请求发出后，客户端要在 800 毫秒内看到代次增加一次（最高 2⁵³−1 后回到 1）。重启完成须看到不同的 `RUNTIME_ID`、未激活动作及软件急停或维护锁。头显 `X-G1-Vision-Power` 通过电量回调传入 `VisionPower::record`，仅向 Mac 合并 `snapshot()`，3 秒后清空。摄像头和电机状态不能由电量推断。
 - 默认配置在 8099 完整心跳中返回 `G1_SUPERVISED=true`、`MAC_STOP_ONLY=true`、`VISION_INDEPENDENT=true`。第一项标识机载协议，`MAC_ONLINE=false` 表示没有旧式监督心跳，无法据此判断 Mac 是否正在查看状态。头显 1.7.14 在 `CONTROL_PHASE=vision` 且服务就绪时可独立准备双手和手动开始跟随。
 - `AUTO_API=true` 表示服务支持[头显和 API 自动交接](MAC.md#头显与-api-交接)。在 `CONTROL_PHASE=api` 时，头显可准备双手，只有机载端受理新的 `CMD_START` 时才会将当前的 API 目标作废并切换为头显跟随。头显跟随和回位期间拒绝 API 目标。
 - `CAN_ESTOP=true` 表示支持配对头显单击急停。头显发送空请求体的 `POST /cmd?c=CMD_ESTOP`，无需最近样本或追踪。兼容字段 `MAC_ESTOP=true` 表示来自操作员的软件急停，`ESTOP_SOURCE` 为 `mac` 或 `vision`，分别对应 `mac_stop` 和 `vision_stop_emergency`。`HOLD_CONFIRMED` 单独表示双臂是否达到持位条件。`MAINTENANCE_LOCK` 标识机载维护，其他故障停止通过 `LOCKED` 和状态接口核对。

@@ -253,6 +253,21 @@ Json controls(const std::string &dir) {
     CHECK(req("GET", "/state", "127.0.0.1").first == 200);
     const std::string start = "/cmd?c=CMD_START.25.43", home = "/cmd?c=CMD_PAUSE_HOME.25.43";
     const std::string restart = "/cmd?c=CMD_RESTART.25.43";
+    const std::string service = "/cmd?c=CMD_SERVICE_RESTART.75.25.12345";
+    CHECK(req("POST", service, peer).second.at("ok") == false);
+    c["service_restart_ms"] = 12346;
+    CHECK(req("GET", service, peer).first == 403);
+    CHECK(req("POST", service, peer, {{"Origin", "null"}}).first == 403);
+    CHECK(req("POST", service, peer, {{"Content-Length", "1"}}).first == 400);
+    for (const auto &suffix : {"", "0.25.12345", "075.25.12345", "75.025.12345", "75.25.12345.1",
+                               "75.25.012345", "75.25.9007199254740992", "75.25.12345&x=y"})
+        CHECK(req("POST", std::string("/cmd?c=CMD_SERVICE_RESTART.") + suffix, peer).first == 403);
+    CHECK(g1::service_restart_fields("CMD_SERVICE_RESTART.9007199254740991.9007199254740991.12345")
+              .at("epoch") == 9007199254740991ULL);
+    CHECK(req("POST", service, peer).second.at("ok") == true);
+    CHECK(commands.back() == service.substr(7));
+    commands.pop_back();
+    c.erase("service_restart_ms");
     auto outcome = s;
     outcome["reason"] = "transition_lease_lost";
     outcome["gait_reason"] = "transition_cancelled";
@@ -265,6 +280,7 @@ Json controls(const std::string &dir) {
     for (const auto &address : {monitor, std::string("127.0.0.1"), std::string("192.0.2.102")}) {
         CHECK(req("GET", start, address).first == 403);
         CHECK(req("POST", restart, address).first == 403);
+        CHECK(req("POST", service, address).first == 403);
         CHECK(req("POST", resume, address).first == 403);
         CHECK(req("POST", stop, address).first == 403);
         CHECK(req("POST", set_home, address).first == 403);

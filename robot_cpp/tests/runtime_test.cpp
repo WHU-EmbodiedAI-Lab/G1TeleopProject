@@ -106,6 +106,132 @@ template <class Condition> void until(Condition fn) {
     }
 }
 #ifndef G1_WITH_DDS
+// A managed service may have no motor samples at all. A restart must still
+// revoke control and persist the correct latch before the process can exit.
+void service_restart(const std::string &assets) {
+    const std::string peer = "192.0.2.100";
+    const auto empty = [](const auto &) { return Image{}; };
+    auto request = [](const Json &s, Id stamp) {
+        return Json{{"runtime_id", s.at("runtime_id")}, {"epoch", s.at("epoch")},
+                    {"service_restart_ms", stamp}, {"confirmed", true}};
+    };
+    auto path = [](const Json &b) {
+        return "/cmd?c=CMD_SERVICE_RESTART." + b.at("runtime_id").dump() + "." +
+               b.at("epoch").dump() + "." + b.at("service_restart_ms").dump();
+    };
+    auto run = [&](bool headset, bool estop, bool maintenance, bool late_fault = false) {
+        Temp temp;
+        ManualRig::TestGait gait;
+        ManualRig::TestDevice drive(gait);
+        Storage storage(temp.path, std::string(64, 'a'), "81234567-0123-41ab-8389-000000000000");
+        const Json cfg{{"assets", assets}, {"raw_dir", temp.path}, {"vision_ip", peer}};
+        if (maintenance)
+            storage.persist_lock();
+        Json ticket;
+        {
+            Runtime runtime(cfg, drive, empty, storage, true);
+            runtime.start();
+            const auto routes = runtime.routes();
+            const auto post = [&](const Json &b) { return runtime.api("mac", "service_restart", b); };
+            const auto vision = [&](const Json &b) {
+                return routes.launcher("POST", path(b), peer, {}).second.at("ok").get<bool>();
+            };
+            if (estop)
+                assert(routes.launcher("POST", "/cmd?c=CMD_ESTOP", peer, {}).second.at("ok"));
+            const auto status = runtime.api("mac", "status", Json::object()).second;
+            const auto hb = routes.launcher("GET", "/state", peer, {}).second.at("hb");
+            assert(status.at("sample") == 0 && hb.at("CONTROL_SAMPLE").is_null());
+            assert(status.at("service_restart_ms") > 0 && hb.at("SERVICE_RESTART_MS") > 0);
+            assert(status.at("runtime_id") == hb.at("RUNTIME_ID") && status.at("epoch") == hb.at("CONTROL_EPOCH"));
+            const Id stamp = (headset ? hb.at("SERVICE_RESTART_MS") : status.at("service_restart_ms")).get<Id>();
+            ticket = request(status, stamp);
+            assert(runtime.api("api", "service_restart", ticket).first == 403);
+            auto bad = ticket;
+            bad["confirmed"] = false;
+            assert(post(bad).first == 400);
+            bad = ticket;
+            bad["sample"] = 1;
+            assert(post(bad).first == 400);
+            for (const auto *key : {"runtime_id", "epoch"}) {
+                bad = ticket;
+                bad[key] = ticket.at(key) == 1 ? 2 : 1;
+                assert(post(bad).first == 409 && !vision(bad));
+            }
+            bad = request(status, stamp + 10000);
+            assert(post(bad).first == 409 && !vision(bad));
+            if (stamp > 2001) {
+                bad = request(status, stamp - 2001);
+                assert(post(bad).first == 409 && !vision(bad));
+            }
+            assert(!routes.command(path(ticket).substr(7)).at("ok").get<bool>());
+            assert(routes.launcher("POST", path(ticket), "127.0.0.1", {}).first == 403);
+            assert(!runtime.restart_requested() && !routes.heartbeat().at("RESTART_PENDING").get<bool>());
+            const Json record{{"runtime_id", ticket.at("runtime_id")}};
+            if (!maintenance) {
+                assert(runtime.api("mac", "record_start", record).first == 200);
+                assert(routes.heartbeat().at("RECORD_RUNNING"));
+            }
+            if (headset)
+                assert(vision(ticket));
+            else {
+                const auto accepted = post(ticket);
+                assert(accepted.first == 200 && accepted.second.at("restart_pending") &&
+                       accepted.second.at("locked"));
+            }
+            const auto pending = routes.heartbeat();
+            assert(pending.at("RESTART_PENDING") && pending.at("LOCKED") && !pending.at("CAN_RESUME"));
+            assert(!pending.at("RECORD_RUNNING") && runtime.api("mac", "record_start", record).first == 409);
+            assert(post(ticket).first == 409 && !vision(ticket));
+            const auto duplicate =
+                request(runtime.api("mac", "status", Json::object()).second, Id(monotonic() * 1000));
+            assert(post(duplicate).first == 409 && !vision(duplicate));
+            until([&] { return runtime.restart_requested(); });
+            assert(storage.locked() == maintenance);
+            if (!maintenance)
+                assert(storage.saved_emergency() == (headset || estop ? "vision_stop_emergency" : "mac_stop"));
+            if (late_fault)
+                assert(routes.command("CMD_STOP").at("ok"));
+            runtime.stop();
+            assert(storage.locked() == (maintenance || late_fault));
+        }
+        Runtime next(cfg, drive, empty, storage, true);
+        next.start();
+        const auto hb = next.routes().heartbeat();
+        assert(hb.at("RUNTIME_ID") != ticket.at("runtime_id") && hb.at("LOCKED") &&
+               !hb.at("RESTART_PENDING") && !hb.at("START") && !hb.at("MOVING"));
+        assert(hb.at("MAINTENANCE_LOCK") == (maintenance || late_fault));
+        if (!maintenance && !late_fault)
+            assert(hb.at("MAC_ESTOP") && hb.at("ESTOP_SOURCE") == (headset || estop ? "vision" : "mac"));
+        assert(next.api("mac", "service_restart", ticket).first == 409 && !next.restart_requested());
+        next.stop();
+        assert(!gait.moves && !gait.jogs && !gait.transitions && !drive.disarms);
+    };
+    run(false, false, false);
+    run(true, false, false);
+    run(false, true, false); // A Mac restart must not relabel an existing headset stop.
+    run(true, false, true);
+    run(false, false, false, true); // Fault after the acknowledgement and before shutdown.
+
+    for (const bool managed : {false, true}) {
+        Temp temp;
+        ManualRig::TestGait gait;
+        ManualRig::TestDevice drive(gait);
+        MemoryDrive sim;
+        Device &device = managed ? static_cast<Device &>(sim) : drive;
+        Storage storage(temp.path, std::string(64, 'a'), "81234567-0123-41ab-8389-000000000000");
+        Runtime runtime({{"assets", assets}, {"raw_dir", temp.path}, {"vision_ip", peer}},
+                        device, empty, storage, managed);
+        runtime.start();
+        auto s = runtime.api("mac", "status", Json::object()).second;
+        assert(s["service_restart_ms"].is_null() && runtime.routes().heartbeat()["SERVICE_RESTART_MS"].is_null());
+        const auto ticket = request(s, Id(monotonic() * 1000));
+        assert(runtime.api("mac", "service_restart", ticket).first != 200);
+        assert(!runtime.routes().launcher("POST", path(ticket), peer, {}).second.at("ok").get<bool>());
+        assert(!runtime.restart_requested() && !storage.locked() && storage.saved_emergency().empty());
+        runtime.stop();
+    }
+}
+
 // Exercise the paired headset route and the Mac's local API in one runtime.
 // Only the in-memory SDK writer is available. There is no Mac supervisor.
 void mode_handoff(const std::string &assets) {
@@ -202,7 +328,7 @@ void mode_handoff(const std::string &assets) {
 
 // Exercise the actual runtime threads while the planner is intentionally
 // blocked. This test never reads a key or opens a network connection.
-void delayed_plan(const std::string &assets) {
+void delayed_plan(const std::string &assets, bool restart) {
     Temp temp;
     ManualRig::TestGait gait;
     auto &g = gait.state;
@@ -221,6 +347,7 @@ void delayed_plan(const std::string &assets) {
     } drive(gait);
     Storage storage(temp.path, std::string(64, 'a'), "81234567-0123-41ab-8389-000000000000");
     static std::atomic<bool> entered{false}, resume{false};
+    entered = resume = false;
     auto waiting = [](const std::string &text, double limit) noexcept -> DeepSeekAction {
         assert(text == "前进十厘米" && limit == .2);
         entered = true;
@@ -230,7 +357,7 @@ void delayed_plan(const std::string &assets) {
         return {DeepSeekAction::Kind::move, .1, 0, 0};
     };
     Runtime runtime({{"assets", assets}, {"raw_dir", temp.path}}, drive, [](const auto &) { return Image{}; },
-                    storage, false, waiting);
+                    storage, restart, waiting);
     runtime.start();
     auto api = [&](const std::string &action, Json body = Json::object()) {
         return runtime.api("api", "manual_" + action, body);
@@ -250,7 +377,17 @@ void delayed_plan(const std::string &assets) {
     assert(api("deepseek", request).first == 200);
     until([&] { return entered.load(); });
     assert(api("status").second["deepseek_pending"] && api("deepseek", request).first == 409);
-    assert(runtime.api("mac", "stop", Json::object()).first == 200);
+    if (restart) {
+        const auto s = runtime.api("mac", "status", Json::object()).second;
+        assert(s.at("manual_mode") == "sport" && !s.at("can_restart"));
+        Json b{{"runtime_id", s.at("runtime_id")}, {"epoch", s.at("epoch")},
+               {"service_restart_ms", s.at("service_restart_ms")}, {"confirmed", true}};
+        assert(runtime.api("mac", "service_restart", b).first == 200);
+        until([&] { return runtime.restart_requested(); });
+        assert(storage.saved_emergency() == "mac_stop");
+    } else {
+        assert(runtime.api("mac", "stop", Json::object()).first == 200);
+    }
     assert(api("status").second["locked"]);
     resume = true;
     std::this_thread::sleep_for(40ms);
@@ -879,8 +1016,10 @@ int main(int argc, char **argv) {
     assert(argc == 2);
     hand_feedback_window();
 #ifndef G1_WITH_DDS
+    service_restart(argv[1]);
     mode_handoff(argv[1]);
-    delayed_plan(argv[1]);
+    delayed_plan(argv[1], false);
+    delayed_plan(argv[1], true);
 #endif
     presets(argv[1]);
     for (auto miss : {Miss::timeout, Miss::expired, Miss::late, Miss::consecutive, Miss::partial})

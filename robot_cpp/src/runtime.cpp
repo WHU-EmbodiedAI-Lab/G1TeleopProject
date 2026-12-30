@@ -155,6 +155,7 @@ struct Runtime::State {
     const char *profile12000_error = "checkpoint_12000_unavailable";
     std::mutex mu;
     bool capture_home = false, maintenance = false;
+    bool service_restart = false;
     std::atomic<bool> running{false}, reboot_service{false}, convert_pending{false};
     std::thread motor, solver, archive, sampler, planner;
     struct Request {
@@ -269,16 +270,22 @@ struct Runtime::State {
     ~State() { stop(); }
     void stop() {
         std::string latch;
+        bool needs_review = false;
         {
             Lock guard(mu);
             if (running) {
+                ctrl.shutdown_manual(monotonic(), [this](Output &o) { return publish(o, true); });
+                // The controller can still fault while the final HTTP reply
+                // is being delivered or the SDK writer is relinquished.
                 if (!device.simulation() && cfg.value("mac_stop_only", true) && !maintenance) {
                     const auto state = ctrl.status(monotonic());
                     const auto reason = state.at("reason").get<std::string>();
-                    if (state.at("locked") == true && (reason == "mac_stop" || reason == "vision_stop_emergency"))
+                    if (state.at("locked") == true && state.at("fatal") == false &&
+                        (reason == "mac_stop" || reason == "vision_stop_emergency"))
                         latch = reason;
+                    else
+                        needs_review = service_restart;
                 }
-                ctrl.shutdown_manual(monotonic(), [this](Output &o) { return publish(o, true); });
             }
             running = false;
         }
@@ -286,11 +293,14 @@ struct Runtime::State {
         for (auto p : {&motor, &solver, &archive, &sampler, &planner})
             if (p->joinable())
                 p->join();
-        if (!latch.empty()) {
+        if (needs_review || !latch.empty()) {
             try {
-                storage.keep_emergency(latch);
+                if (needs_review)
+                    storage.persist_lock();
+                else
+                    storage.keep_emergency(latch);
             } catch (const std::exception &e) {
-                std::fprintf(stderr, "Failed to persist software stop: %s\n", e.what());
+                std::fprintf(stderr, "Failed to persist shutdown lock: %s\n", e.what());
             }
         }
     }
@@ -457,11 +467,18 @@ struct Runtime::State {
         bool reported = false;
         while (running) {
             bool restarting = false;
+            std::string latch;
             Json report;
             std::optional<Arm> save;
             {
                 Lock guard(mu);
                 restarting = ctrl.restarting();
+                if (restarting && service_restart && !maintenance && cfg.value("mac_stop_only", true)) {
+                    const auto state = ctrl.status(monotonic());
+                    const auto reason = state.at("reason").get<std::string>();
+                    if (state.at("fatal") == false && (reason == "mac_stop" || reason == "vision_stop_emergency"))
+                        latch = reason;
+                }
                 save = pending_home;
                 if (!reported && !first_write_fault.is_null()) {
                     report = first_write_fault;
@@ -489,11 +506,35 @@ struct Runtime::State {
             }
             if (restarting) {
                 try {
-                    storage.persist_lock();
+                    if (!latch.empty()) {
+                        storage.keep_emergency(latch);
+                        if (storage.saved_emergency() != latch)
+                            throw std::runtime_error("restart_latch_mismatch");
+                    } else {
+                        // A legacy maintenance request or a driver fault must
+                        // never become a resumable software stop.
+                        storage.persist_lock();
+                    }
+                    // Closing a raw episode and emergency/live clips is async.
+                    // Don't run a new conversion while draining the writer.
+                    while (running) {
+                        const auto r = recorder.status();
+                        if (r.at("flushing") == false && r.at("emergency_flushing") == false &&
+                            r.at("live_flushing") == false)
+                            break;
+                        std::this_thread::sleep_for(25ms);
+                    }
+                    if (!latch.empty()) {
+                        Lock guard(mu);
+                        const auto state = ctrl.status(monotonic());
+                        if (state.at("fatal") == true || state.at("reason") != latch)
+                            continue; // Persist the stronger lock on the next pass.
+                    }
                     reboot_service = true;
                     return;
                 } catch (...) {
                     Lock guard(mu);
+                    service_restart = false;
                     ctrl.restart_failed(monotonic());
                 }
             }
@@ -566,6 +607,34 @@ struct Runtime::State {
         hand_t = received;
         ctrl.pulse(received, true, t);
     }
+    Json restart_ticket(double t) const {
+        return running && ctrl.service_restart_available() ? Json(Id(t * 1000)) : Json(nullptr);
+    }
+    // Both transports enter here with mu held. The timestamp is from PC2,
+    // not from the motor stream or a client clock.
+    Reply restart_request(const Json &b, bool headset, double now) {
+        if (!b.is_object() || b.size() != 4 || !b.contains("confirmed") || b.at("confirmed") != true)
+            return failure(400, "invalid_fields");
+        for (auto k : {"runtime_id", "epoch", "service_restart_ms"})
+            if (!b.contains(k) || !b.at(k).is_number_integer() || b.at(k) <= 0 || b.at(k) > max_id)
+                return failure(400, "invalid_fields");
+        const auto state = ctrl.status(now);
+        const auto ms = b.at("service_restart_ms").get<Id>();
+        const Id current = Id(now * 1000);
+        if (!running || state.at("runtime_id") != b.at("runtime_id") || ctrl.epoch() != b.at("epoch") ||
+            ms > current || current - ms > 2000 || !ctrl.request_service_restart(headset, now))
+            return failure(409, "restart_unavailable");
+        service_restart = true;
+        activation_pose.reset();
+        request.reset();
+        observations.clear();
+        history.clear();
+        hands = head = nullptr;
+        head_t = hand_t = -INFINITY;
+        if (recorder.status().at("recording") == true)
+            recorder.stop();
+        return {200, ctrl.status(now)};
+    }
     Json indicators(double t) {
         auto c = context;
         auto status = recorder.status();
@@ -578,6 +647,7 @@ struct Runtime::State {
         c["home_saving"] = pending_home.has_value();
         c["home_revision"] = home_revision;
         c["stopping"] = !running;
+        c["service_restart_ms"] = restart_ticket(t);
         c["ready"] = running && status.at("flushing") == false;
         if (status.contains("error") && !status["error"].is_null())
             c["error"] = status.at("error");
@@ -591,6 +661,11 @@ struct Runtime::State {
         Lock guard(mu);
         double t = monotonic();
         ctrl.expire(t);
+        if (msg.rfind("CMD_SERVICE_RESTART.", 0) == 0) {
+            const bool accepted = path == "/cmd?c=" + msg &&
+                                  restart_request(service_restart_fields(msg), true, t).first == 200;
+            return {{"ok", accepted}, {"msg", accepted ? "机载端已受理重启请求" : "状态已变化，请刷新后核对"}};
+        }
         if (msg == "CMD_ESTOP") {
             if (path != "/cmd?c=CMD_ESTOP")
                 return {{"ok", false}, {"msg", "unavailable"}};
@@ -1223,6 +1298,8 @@ struct Runtime::State {
             Lock guard(mu);
             const double now = monotonic();
             const bool was_started = ctrl.started();
+            if (ctrl.restarting() && action != "manual_stop" && action != "manual_estop" && action != "manual_status")
+                return failure(409, "restart_pending");
             if (action == "manual_deepseek" && (!running || planning || maintenance))
                 return failure(409, "controller_busy");
             if ((action == "manual_mode" && (!b.contains("mode") || b.at("mode") != "off")) ||
@@ -1293,7 +1370,11 @@ struct Runtime::State {
             double now = monotonic();
             if (action == "resume" && (role != "mac" || !may_resume()))
                 return failure(role != "mac" ? 403 : 409, "resume_unavailable");
-            if (record) {
+            if (action == "service_restart") {
+                if (role != "mac")
+                    return failure(403, "forbidden");
+                r = restart_request(b, false, now);
+            } else if (record) {
                 auto state = ctrl.status(now);
                 if (state.at("runtime_id") != b.at("runtime_id"))
                     return failure(409, "stale_runtime");
@@ -1334,6 +1415,8 @@ struct Runtime::State {
                     return failure(409, "review_clear_failed");
                 }
             }
+            if (role == "mac")
+                r.second["service_restart_ms"] = restart_ticket(now);
             if (role == "mac" && latest)
                 r.second.update(hands_for(*latest, now));
         }

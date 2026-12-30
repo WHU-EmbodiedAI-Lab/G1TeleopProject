@@ -67,6 +67,7 @@ constexpr Route routes[] = {
     {"/v1/api/move", "POST", "api", "move"},
     {"/v1/mac/reset", "POST", "mac", "reset"},
     {"/v1/mac/restart", "POST", "mac", "restart"},
+    {"/v1/mac/service-restart", "POST", "mac", "service_restart", 256},
     {"/v1/mac/mode", "POST", "mac", "mode"},
     {"/v1/api/target", "POST", "api", "target"},
     {"/v2/n17/observation", "GET", "api", "n17_observation"},

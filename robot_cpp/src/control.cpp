@@ -386,6 +386,16 @@ bool Control::reserve(double t) {
     restart_window_ = false;
     return true;
 }
+bool Control::request_service_restart(bool headset, double t) {
+    if (!service_restart_available())
+        return false;
+    // Revoke all writers under the arbiter lock. A second stop keeps the
+    // original incident (including any driver fault) and advances the epoch.
+    stop(headset ? "vision_stop_emergency" : "mac_stop", t);
+    restart_ = true;
+    restart_window_ = false;
+    return true;
+}
 void Control::restart_failed(double t) {
     restart_ = false;
     fault("restart_marker_failed", t, true);

@@ -332,6 +332,21 @@ const char *mode_message(const std::string &issue) {
     return nullptr;
 }
 
+Json service_restart_fields(const std::string &wire) {
+    constexpr std::string_view prefix = "CMD_SERVICE_RESTART.";
+    std::string_view v(wire);
+    if (v.substr(0, prefix.size()) != prefix)
+        return {};
+    v.remove_prefix(prefix.size());
+    const auto first = v.find('.');
+    const auto second = v.find('.', first + 1);
+    std::uint64_t runtime, epoch, ms;
+    if (first == v.npos || second == v.npos || !parse_id(v.substr(0, first), runtime) ||
+        !parse_id(v.substr(first + 1, second - first - 1), epoch) || !parse_id(v.substr(second + 1), ms))
+        return {};
+    return {{"runtime_id", runtime}, {"epoch", epoch}, {"service_restart_ms", ms}, {"confirmed", true}};
+}
+
 Json vision_state(const Json &s, const Json &c) {
     const bool following = flag(s, "vision_following");
     const bool ready = flag(c, "ready", flag(s, "ready"));
@@ -380,6 +395,7 @@ Json vision_state(const Json &s, const Json &c) {
                                  !flag(s, "restart_pending") && !flag(s, "fatal") && flag(s, "can_resume")},
               {"CAN_RESTART", available && flag(s, "can_restart") && mode == "vision"},
               {"RESTART_PENDING", flag(s, "restart_pending")},
+              {"SERVICE_RESTART_MS", field(c, "service_restart_ms")},
               {"RUNTIME_ID", field(s, "runtime_id")},
               {"CONTROL_EPOCH", field(s, "epoch")},
               {"CONTROL_SAMPLE", sample == 0 ? Json(nullptr) : sample},
@@ -537,6 +553,18 @@ Reply vision_route(const std::string &method, const std::string &target, const s
         return forward("CMD_RECORD_TOGGLE");
     }
     constexpr std::string_view prefix = "/cmd?c=";
+    if (method == "POST" && target.size() <= 80 && target.rfind("/cmd?c=CMD_SERVICE_RESTART.", 0) == 0) {
+        const auto wire = target.substr(prefix.size());
+        const auto fields = service_restart_fields(wire);
+        if (fields.empty())
+            return deny;
+        const auto &ms = field(context, "service_restart_ms");
+        if (!ms.is_number_integer() || fields.at("runtime_id") != field(status, "runtime_id") ||
+            fields.at("epoch") != field(status, "epoch") || fields.at("service_restart_ms") > ms ||
+            ms.get<std::uint64_t>() - fields.at("service_restart_ms").get<std::uint64_t>() > 2000)
+            return respond(false, "重启请求已过期或服务不可用，请刷新状态");
+        return forward(wire);
+    }
     if (target.compare(0, prefix.size(), prefix) != 0 || target.size() > 64)
         return deny;
     const auto wire = target.substr(prefix.size());

@@ -122,9 +122,12 @@ class Control {
     bool step(const Frame &, double now, const Writer &emit = {});
     void expire(double now);
     void allow_restart() {
+        managed_restart_ = !simulation_;
         if (!left_standby_ && !simulation_)
             restart_window_ = true;
     }
+    bool service_restart_available() const { return managed_restart_ && !restart_; }
+    bool request_service_restart(bool headset, double now);
     void restart_failed(double now);
     bool restarting() const { return restart_; }
     void boot_home(std::optional<Arm> home, bool custom = false);
@@ -273,6 +276,7 @@ class Control {
     bool fatal_ = false, following_ = false, lost_ = false, need_pair_ = false;
     bool runtime_ready_ = false, activated_ = false, ever_ = false, restart_ = false;
     bool left_standby_ = false, restart_window_ = false, capture_home_ = true;
+    bool managed_restart_ = false;
     bool activation_requested_ = false;
     bool move_target_ = false;
     bool model_reset_pending_ = false;
