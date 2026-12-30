@@ -12,7 +12,7 @@ struct ClientPreferences: Codable, Equatable {
     private var previewQuality: String?
     var sendRate: Double?
     var sendRotations: Bool?
-    var wristFix: String?
+    // Legacy wristFix is ignored. Motion always uses calibrated OpenXR axes.
     var manualHost: String?
     var videoPort: Int?
     var panelPort: Int?

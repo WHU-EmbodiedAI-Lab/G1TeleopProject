@@ -25,10 +25,21 @@ extension TeleopModel {
             showHandKeypoints = true
             sendRateHz = 60
             sendRotations = true
-            wristFixMode = .xPlus90
+            // Seed a previous installation that bypassed wrist alignment.
+            let defaults = UserDefaults(suiteName: "G1.simulator.preference-check")
+            let key = "G1.clientPreferences.v1"
+            guard let data = defaults?.data(forKey: key),
+                  var old = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+                print("[Prefs] FAIL legacy settings")
+                return
+            }
+            old["wristFix"] = "none"
+            defaults?.set(try? JSONSerialization.data(withJSONObject: old), forKey: key)
             savePlacement(for: .front, center: center, scale: 1.2)
             preferences.put(.front, size: size)
         case "read":
+            guard let data = try? JSONEncoder().encode(preferences.settings),
+                  check(!String(decoding: data, as: UTF8.self).contains("wristFix"), "ignore legacy axes") else { return }
             prepareImmersion()
             guard check(displayMode == .ego && !showsSurroundings && showHandKeypoints, "display"),
                   check(cameras.visible == [.front], "cameras"),
@@ -53,7 +64,7 @@ extension TeleopModel {
             guard check(displayMode == .immersive && !showsSurroundings && !showHandKeypoints, "display defaults"),
                   check(followingWindows.isEmpty && cameras.visible == Set(cameras.available), "windows"),
                   check(preferences.size(for: .front) == nil && savedPlacement(for: .front) == nil, "layout defaults"),
-                  check(sendRateHz == 60 && sendRotations && wristFixMode == .xPlus90, "preserve motion settings") else { return }
+                  check(sendRateHz == 60 && sendRotations, "preserve motion settings") else { return }
         default:
             print("[Prefs] FAIL unknown phase")
             return

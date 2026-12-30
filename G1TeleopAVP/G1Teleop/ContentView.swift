@@ -444,18 +444,11 @@ struct ContentView: View {
             }
 
             HStack {
-                Text("腕部朝向补偿")
+                Text("腕部自动校准")
                 Spacer()
                 Text(model.wrappedValue.wristFixText)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Picker("", selection: model.wristFixMode) {
-                    ForEach(WristFixMode.allCases) { mode in
-                        Text(mode.title).tag(mode)
-                    }
-                }
-                .pickerStyle(.menu)
-                .frame(width: 150)
             }
 
             Toggle("发送手指旋转分量（默认关闭，省带宽）", isOn: model.sendRotations)

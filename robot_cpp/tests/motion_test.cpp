@@ -29,6 +29,27 @@ int main(int argc, char **argv) {
     const J hands = tracking_fixture::hands();
     CHECK(g1::Motion::valid_event(head) && g1::Motion::valid_event(hands));
     CHECK(!g1::Motion::valid_event(tracking_fixture::collapsed()));
+    for (const auto *side : {"left", "right"}) {
+        auto raw = hands;
+        auto &wrist = raw["value"][side];
+        // Proper rotation, but +X rather than -Z points toward the fingers.
+        wrist[0] = wrist[10] = 0;
+        wrist[2] = wrist[5] = wrist[8] = -1;
+        CHECK(!g1::Motion::valid_event(raw));
+        auto reversed = hands;
+        reversed["value"][side][0] = reversed["value"][side][5] = -1;
+        CHECK(!g1::Motion::valid_event(reversed));
+        auto tips = hands;
+        auto &points = tips["value"][side];
+        for (int tip : {9, 14, 19, 24}) {
+            std::copy_n(points.begin() + 4 * 16 + 12, 3, points.begin() + tip * 16 + 12);
+            CHECK(g1::Motion::valid_event(tips) == (tip != 24));
+        }
+        auto missing = hands;
+        auto &joints = missing["value"][side];
+        std::copy_n(joints.begin() + 12, 3, joints.begin() + 14 * 16 + 12);
+        CHECK(!g1::Motion::valid_event(missing));
+    }
     auto invalid_camera = head;
     invalid_camera["value"]["camera"]["matrix"][0] = -1;
     CHECK(!g1::Motion::valid_event(invalid_camera));

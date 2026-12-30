@@ -299,17 +299,31 @@ struct HandGeometry {
     Pose wrist;
     Points offsets;
 };
-HandGeometry hand_geometry(const Json &values) {
+HandGeometry hand_geometry(const Json &values, bool left) {
     const auto points = numbers(values, 400);
     HandGeometry hand;
     hand.wrist = matrix(points);
+    // A native ARKit wrist is a valid rotation but has the wrong axes for
+    // both arm IK and DexPilot. Check the palm, independent of finger curl.
+    const V forward = points.segment<3>(16 * 11 + 12) - hand.wrist.translation();
+    const V radial = points.segment<3>(16 * 6 + 12) - points.segment<3>(16 * 21 + 12);
+    const auto &rotation = hand.wrist.linear();
+    require(forward.norm() >= .03 && forward.norm() <= .18 &&
+                -rotation.col(2).dot(forward) > .5 * forward.norm() &&
+                radial.norm() >= .015 && radial.norm() <= .13 &&
+                (left ? 1 : -1) * rotation.col(0).dot(radial) > .5 * radial.norm(),
+            "inconsistent OpenXR wrist axes");
     constexpr std::array<int, 6> selected{0, 4, 9, 14, 19, 24};
-    double extent = 0;
+    bool distinct = false;
     for (size_t j = 0; j < selected.size(); ++j) {
         hand.offsets[j] = points.segment<3>(16 * selected[j] + 12) - hand.wrist.translation();
-        extent = std::max(extent, hand.offsets[j].norm());
+        if (j == 0)
+            continue;
+        const double length = hand.offsets[j].norm();
+        require(length >= .015 && length <= .30, "invalid fingertip");
+        distinct |= (hand.offsets[j] - hand.offsets[1]).norm() >= .001;
     }
-    require(std::isfinite(extent) && extent >= .001, "collapsed hand");
+    require(distinct, "collapsed fingertips");
     return hand;
 }
 Pose camera_pose(const Json &head) { return matrix(numbers(head.at("value").at("camera").at("matrix"), 16)); }
@@ -332,7 +346,7 @@ Tracking transform(const Json &head, const Json &hands) {
     }
     Tracking result;
     for (int k = 0; k < 2; ++k) {
-        const auto hand = hand_geometry(hands.at("value").at(sides[k]));
+        const auto hand = hand_geometry(hands.at("value").at(sides[k]), k == 0);
         const auto &wrist = hand.wrist;
         const R world = basis * wrist.linear() * basis.transpose();
         const R align = Eigen::AngleAxisd((k ? -1 : 1) * std::acos(-1.0) / 2, V::UnitX()).toRotationMatrix();
@@ -473,8 +487,8 @@ bool Motion::valid_event(const Json &event) {
         if (type == "CAMERA_MOVE") {
             camera_pose(event);
         } else if (type == "HAND_MOVE") {
-            for (const auto &side : sides)
-                hand_geometry(event.at("value").at(side));
+            for (size_t k = 0; k < sides.size(); ++k)
+                hand_geometry(event.at("value").at(sides[k]), k == 0);
         } else {
             return false;
         }

@@ -6,9 +6,9 @@
 //
 //  为什么能替掉网页版的 WebXR：
 //  WebXR 交给网页的是 25 个关节的 4x4 位姿（OpenXR 约定：右手系、Y 朝上、
-//  -Z 朝前，local-floor 参考系，列主序 16 个 float）。ARKit 的世界坐标系是
-//  同一套约定，所以矩阵可以原样塞进 vuer 的 poses 数组，不需要任何变换——
-//  坐标系换算全部由PC2 的运动控制模块 完成。
+//  -Z 朝前，local-floor 参考系，列主序 16 个 float）。
+//  手腕旋转在发送前按掌指关节校正到 OpenXR，关节位置保持世界坐标。
+//  PC2 再将 OpenXR 变换到机器人坐标系。
 //
 //  关节顺序必须与 vuer 客户端 HAND_MODEL_JOINT_KEYS 完全一致：
 //    wrist, thumb×4, index×5, middle×5, ring×5, pinky×5
@@ -52,7 +52,7 @@ final class MotionSource {
     private(set) var leftTracked = false
     private(set) var rightTracked = false
 
-    /// 复用已计算的世界坐标。仅用于渲染的可见性掩码不改变上行数据。
+    /// 显示和校准共用追踪标志，关闭关键点显示不会关闭校准。
     struct KeypointFrame {
         let positions: [SIMD3<Float>]
         let visibleMask: UInt32
@@ -83,27 +83,15 @@ final class MotionSource {
 
     var isRunning = false
 
-    /// 腕部朝向补偿：ARKit 与 WebXR 的腕关节轴向如果整体差一个固定旋转，
-    /// 用它对「腕关节」的旋转做后乘修正（平移不受影响，手臂到达不会变）。
-    /// 手动模式下由界面下拉框指定，用于排查。
-    private var wristFix = matrix_identity_float3x3
+    private var leftCalibration = WristCalibration()
+    private var rightCalibration = WristCalibration()
 
-    /// 自动模式：从解剖结构量出腕关节本地轴向，吸附到轴对齐旋转后自动补偿。
-    /// ARKit 的关节轴向 Apple 没有公开文档，而PC2 运动控制模块 是按
-    /// WebXR/OpenXR 手部关节约定写的（-Z 沿骨骼指向指尖、-Y 从掌心向外），
-    /// 所以这里不猜，直接量。
-    var autoWristFix = true
-    private var autoFix: [Bool: simd_float3x3] = [:]
-    private(set) var autoFixText = "未校准"
-
-    func setWristFix(_ fix: simd_float3x3) {
-        wristFix = fix
-    }
-
-    /// 清掉已量出的结果，下次采样重新测量
-    func resetAutoWristFix() {
-        autoFix.removeAll()
-        autoFixText = "未校准"
+    var calibrationIssue: String? {
+        guard isRunning else { return nil }
+        if !leftCalibration.ready && !rightCalibration.ready { return "请摊开双手，让头显看清双腕和指根" }
+        if !leftCalibration.ready { return "请摊开左手，让头显看清左腕和指根" }
+        if !rightCalibration.ready { return "请摊开右手，让头显看清右腕和指根" }
+        return nil
     }
 
     // MARK: 生命周期
@@ -124,6 +112,8 @@ final class MotionSource {
         session = ARKitSession()
         handTracking = HandTrackingProvider()
         worldTracking = WorldTrackingProvider()
+        leftCalibration = WristCalibration()
+        rightCalibration = WristCalibration()
         leftKeypoints = nil
         rightKeypoints = nil
         leftPoses = nil
@@ -206,6 +196,8 @@ final class MotionSource {
         rightAnchorPresent = false
         handTrackingReady = false
         worldTrackingReady = false
+        leftCalibration = WristCalibration()
+        rightCalibration = WristCalibration()
         leftKeypoints = nil
         rightKeypoints = nil
         leftPoses = nil
@@ -238,12 +230,14 @@ final class MotionSource {
     var trackingIssue: String? {
         if let firstAnchorIssue { return firstAnchorIssue }
         guard isRunning, handTrackingReady, handTracking.state == .running else { return "手部追踪未运行" }
+        if let calibrationIssue { return calibrationIssue }
         return UplinkObservation.staleHands(left: lastLeftTimestamp, right: lastRightTimestamp,
                                             now: CACurrentMediaTime())
     }
 
     var handsFresh: Bool {
         isRunning && handTrackingReady && handTracking.state == .running &&
+        leftCalibration.ready && rightCalibration.ready &&
         leftAnchorPresent && rightAnchorPresent && leftTracked && rightTracked &&
         leftPoses != nil && rightPoses != nil &&
         VisionGate.freshPair(left: lastLeftTimestamp, right: lastRightTimestamp,
@@ -268,26 +262,23 @@ final class MotionSource {
                 if !VisionGate.continuousAnchor(removed: update.event == .removed,
                                                 stamp: anchor.timestamp, previous: previous) {
                     self.trackingGeneration &+= 1
+                    if update.event == .removed || !anchor.timestamp.isFinite || anchor.timestamp < previous {
+                        if left { self.leftCalibration = WristCalibration() }
+                        else { self.rightCalibration = WristCalibration() }
+                    }
                     if self.firstAnchorIssue == nil {
                         self.firstAnchorIssue = UplinkObservation.anchor(
                             left: left, removed: update.event == .removed, tracked: anchor.isTracked,
                             skeleton: anchor.handSkeleton != nil, timestamp: anchor.timestamp, previous: previous)
                     }
                 }
-                if left { self.leftAnchorPresent = valid } else { self.rightAnchorPresent = valid }
-                if !valid {
-                    if left {
-                        self.leftTracked = false
-                        self.leftPoses = nil
-                        self.leftKeypoints = nil
-                    } else {
-                        self.rightTracked = false
-                        self.rightPoses = nil
-                        self.rightKeypoints = nil
-                    }
-                    continue
+                if valid {
+                    self.absorb(anchor)
+                } else {
+                    self.clearPose(left)
+                    if left { self.leftCalibration.interrupt() } else { self.rightCalibration.interrupt() }
+                    if left { self.leftKeypoints = nil } else { self.rightKeypoints = nil }
                 }
-                self.absorb(anchor)
             }
             guard let self, !Task.isCancelled else { return }
             self.leftAnchorPresent = false
@@ -299,18 +290,21 @@ final class MotionSource {
     private(set) var leftAnchorPresent = false
     private(set) var rightAnchorPresent = false
 
+    private func clearPose(_ left: Bool) {
+        if left {
+            leftAnchorPresent = false
+            leftTracked = false
+            leftPoses = nil
+        } else {
+            rightAnchorPresent = false
+            rightTracked = false
+            rightPoses = nil
+        }
+    }
+
     private func absorb(_ anchor: HandAnchor) {
         let isLeft = anchor.chirality == .left
-        guard anchor.isTracked, let skeleton = anchor.handSkeleton else {
-            if isLeft {
-                leftTracked = false
-                leftKeypoints = nil
-            } else {
-                rightTracked = false
-                rightKeypoints = nil
-            }
-            return
-        }
+        guard let skeleton = anchor.handSkeleton else { return }
         let previous = isLeft ? lastLeftTimestamp : lastRightTimestamp
         // 手部锚点没更新就跳过重算（90 Hz 发、30~90 Hz 采，省 CPU）
         guard anchor.timestamp != previous else { return }
@@ -326,7 +320,7 @@ final class MotionSource {
             worlds[index] = anchorMatrix * joint.anchorFromJointTransform
             let p = worlds[index].columns.3
             positions[index] = SIMD3(p.x, p.y, p.z)
-            if collectsKeypoints && joint.isTracked && p.x.isFinite && p.y.isFinite && p.z.isFinite {
+            if joint.isTracked && p.x.isFinite && p.y.isFinite && p.z.isFinite {
                 visibleMask |= 1 << index
             }
         }
@@ -335,37 +329,18 @@ final class MotionSource {
             if isLeft { leftKeypoints = frame } else { rightKeypoints = frame }
         }
 
-        // 中指指尖(14) 到腕(0) 的距离，手指伸直约 8~10 cm，握拳约 4~5 cm
+        // No invalid or uncalibrated pose can advance the accepted timestamp
+        // or complete a pair captured before a suspended camera send.
+        let aligned = isLeft
+            ? leftCalibration.correct(&worlds, tracked: visibleMask, isLeft: true, timestamp: anchor.timestamp)
+            : rightCalibration.correct(&worlds, tracked: visibleMask, isLeft: false, timestamp: anchor.timestamp)
+        guard aligned else {
+            interruptedPair &+= 1
+            clearPose(isLeft)
+            return
+        }
         let fingerCm = simd_length(positions[14] - positions[0]) * 100
         if isLeft { leftFingerCm = fingerCm } else { rightFingerCm = fingerCm }
-
-        // 腕关节朝向校正：先量（若还没量过），再后乘到腕关节矩阵上。
-        // 只改腕关节、不改其余 24 个关节的平移 —— 平移是物理点，
-        // 本身不含坐标系约定；手指重定向会因为腕部坐标系对齐而自动变正确。
-        let fix: simd_float3x3
-        if autoWristFix {
-            if let locked = autoFix[isLeft] {
-                fix = locked
-            } else if let measured = measureWristFix(wrist: worlds[0], positions: positions, isLeft: isLeft) {
-                autoFix[isLeft] = measured
-                let side = isLeft ? "左" : "右"
-                autoFixText = "左\(Self.describe(autoFix[true])) 右\(Self.describe(autoFix[false]))"
-                log("腕部自动校准[\(side)]：\(Self.describe(measured))")
-                fix = measured
-            } else {
-                fix = matrix_identity_float3x3
-            }
-        } else {
-            fix = wristFix
-        }
-
-        if fix != matrix_identity_float3x3 {
-            var fix4 = matrix_identity_float4x4
-            fix4.columns.0 = SIMD4(fix.columns.0, 0)
-            fix4.columns.1 = SIMD4(fix.columns.1, 0)
-            fix4.columns.2 = SIMD4(fix.columns.2, 0)
-            worlds[0] = worlds[0] * fix4
-        }
 
         for index in 0 ..< VuerProtocol.jointsPerHand {
             let base = index * 16
@@ -381,11 +356,13 @@ final class MotionSource {
 
         let state = Self.makeState(positions: positions)
         if isLeft {
+            leftAnchorPresent = true
             leftPoses = poses
             leftState = state
             leftTracked = true
             lastLeftTimestamp = anchor.timestamp
         } else {
+            rightAnchorPresent = true
             rightPoses = poses
             rightState = state
             rightTracked = true
@@ -412,128 +389,6 @@ final class MotionSource {
         state.tapValue = pinch
         state.tap = pinch < 0.01
         return state
-    }
-
-    // MARK: - 腕关节坐标系校准
-
-    /// 从解剖结构反解「腕关节本地坐标系」的实际轴向。
-    ///
-    /// 用两个与约定无关的解剖方向做基准：
-    ///   d = 腕 → 中指掌指关节   （沿骨骼，指向指尖）
-    ///   u = 食指掌骨 → 小指掌骨 （横跨掌面，指向拇指侧）
-    /// 把两者转到腕关节本地坐标系后，按 OpenXR/WebXR 的约定
-    /// （骨骼方向 = -Z，掌心向外 = -Y）组成目标基，取两者的差当作校正量。
-    ///
-    /// 实测（用 HandVector 仓库里 8 组真实 ARKit 关节变换离线验证）：
-    ///   ARKit 腕关节本地系是「+X 沿骨骼、掌心向外 = +Y」，
-    ///   与 WebXR 差一个绕 (1,0,-1) 轴 180° 的旋转 —— 不是单轴 90°，
-    ///   所以界面上那几个固定档位怎么试都对不上。
-    ///
-    /// 结果吸附到最近的「轴对齐旋转」（立方体旋转群 24 个元素，
-    /// 已经包含上面的面对角线 180°），这样测量噪声不会让画面抖。
-    private func measureWristFix(wrist: simd_float4x4,
-                                 positions: [SIMD3<Float>],
-                                 isLeft: Bool) -> simd_float3x3? {
-        let dWorld = positions[11] - positions[0]
-        let uWorld = positions[5] - positions[20]
-        guard simd_length(dWorld) > 0.03, simd_length(uWorld) > 0.02 else { return nil }
-
-        let r = simd_float3x3(
-            SIMD3(wrist.columns.0.x, wrist.columns.0.y, wrist.columns.0.z),
-            SIMD3(wrist.columns.1.x, wrist.columns.1.y, wrist.columns.1.z),
-            SIMD3(wrist.columns.2.x, wrist.columns.2.y, wrist.columns.2.z)
-        )
-        let rt = r.transpose
-
-        let d = simd_normalize(rt * dWorld)
-        var u = rt * uWorld
-        u -= d * simd_dot(u, d)                    // 去掉沿骨骼的分量，只留横跨掌面
-        guard simd_length(u) > 1e-3 else { return nil }
-        u = simd_normalize(u)
-
-        // 掌心向外：右手 = -(d × u)，左手 = +(d × u)（左右手互为镜像）
-        let palmOut = (isLeft ? 1.0 : -1.0) * simd_normalize(simd_cross(d, u))
-
-        // 目标约定：Z = -骨骼方向，Y = -掌心向外，X = Y × Z
-        let zAxis = -d
-        let yAxis = -palmOut
-        let xAxis = simd_normalize(simd_cross(yAxis, zAxis))
-
-        // 吸附并要求贴合：手指张开程度不理想时这一帧不可信，等下一帧再来
-        let measured = simd_float3x3(columns: (xAxis, yAxis, zAxis))
-        let snapped = Self.snapToAxisAligned(measured)
-        var residual: Float = 0
-        for i in 0 ..< 3 { residual = max(residual, simd_length(snapped[i] - measured[i])) }
-        guard residual < 0.25 else {
-            log("腕部校准取样不理想（残差 \(String(format: "%.2f", residual))），继续等下一帧")
-            return nil
-        }
-        return snapped
-    }
-
-    /// 在 24 个「带符号置换且行列式为 +1」的旋转里挑最贴合的那个
-    private static func snapToAxisAligned(_ m: simd_float3x3) -> simd_float3x3 {
-        let perms: [[Int]] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]]
-        var best = matrix_identity_float3x3
-        var bestScore = -Float.greatestFiniteMagnitude
-        for p in perms {
-            for mask in 0 ..< 8 {
-                let signs = [Float(mask & 1 == 0 ? 1 : -1),
-                             Float(mask & 2 == 0 ? 1 : -1),
-                             Float(mask & 4 == 0 ? 1 : -1)]
-                var cols = [SIMD3<Float>]()
-                for i in 0 ..< 3 {
-                    var v = SIMD3<Float>(repeating: 0)
-                    v[p[i]] = signs[i]
-                    cols.append(v)
-                }
-                let cand = simd_float3x3(columns: (cols[0], cols[1], cols[2]))
-                // 行列式必须为 +1（纯旋转，不含镜像）
-                guard simd_determinant(cand) > 0.5 else { continue }
-                var score: Float = 0
-                for i in 0 ..< 3 { score += simd_dot(cand[i], m[i]) }
-                if score > bestScore { bestScore = score; best = cand }
-            }
-        }
-        return best
-    }
-
-    /// 把校正量写成可读文字：坐标轴上的写成「X+90°」，斜轴写成「斜轴180°(+1,0,-1)」
-    private static func describe(_ m: simd_float3x3?) -> String {
-        guard let m else { return "—" }
-        if m == matrix_identity_float3x3 { return "无" }
-
-        let tr = m[0][0] + m[1][1] + m[2][2]
-        let cosT = max(-1, min(1, (tr - 1) / 2))
-        let deg = acos(cosT) * 180 / .pi
-        if deg < 1 { return "无" }
-
-        // 轴角提取。sinθ 接近 0（即 180°）时改用对角元取轴
-        let v = SIMD3<Float>(m[1][2] - m[2][1], m[2][0] - m[0][2], m[0][1] - m[1][0])
-        let sinT = simd_length(v) / 2
-        var axis: SIMD3<Float>
-        if sinT > 0.01 {
-            axis = simd_normalize(v)
-        } else {
-            let diag = SIMD3<Float>(m[0][0], m[1][1], m[2][2])
-            let k = diag.x >= diag.y ? (diag.x >= diag.z ? 0 : 2) : (diag.y >= diag.z ? 1 : 2)
-            var n = SIMD3<Float>(repeating: 0)
-            n[k] = max(0, ((diag[k] + 1) / 2)).squareRoot()
-            guard n[k] > 1e-4 else { return "复合" }
-            for j in 0 ..< 3 where j != k { n[j] = m[k][j] / (2 * n[k]) }
-            axis = simd_normalize(n)
-        }
-
-        let names = ["X", "Y", "Z"]
-        for i in 0 ..< 3 {
-            if abs(abs(axis[i]) - 1) < 0.01 {
-                if abs(deg - 180) < 1 { return "\(names[i])180°" }
-                let sign = (axis[i] > 0 ? "+" : "−")
-                return "\(names[i])\(sign)\(Int(deg.rounded()))°"
-            }
-        }
-        let a = String(format: "%+.0f,%+.0f,%+.0f", axis.x, axis.y, axis.z)
-        return "斜轴\(Int(deg.rounded()))°(\(a))"
     }
 
     /// 布局和动捕共用同一个 provider，读取布局位姿不会改变上行帧或消费手部样本。

@@ -15,7 +15,6 @@
 import Foundation
 import SwiftUI
 import CoreGraphics
-import simd
 
 enum DisplayMode: String, CaseIterable, Identifiable {
     case immersive
@@ -43,38 +42,6 @@ enum DisplayMode: String, CaseIterable, Identifiable {
 
     var showsVideo: Bool { self != .passThrough }
 
-}
-
-/// ARKit 与 WebXR 腕关节轴向若有固定偏差，用这里补偿（平移不受影响）。
-/// 默认「自动」：App 从解剖结构量出实际轴向后自己补偿，不用试。
-enum WristFixMode: String, CaseIterable, Identifiable {
-    case auto, none, xPlus90, xMinus90, yPlus90, yMinus90, z180
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .auto: return "自动校准"
-        case .none: return "不补偿"
-        case .xPlus90: return "X+90°"
-        case .xMinus90: return "X-90°"
-        case .yPlus90: return "Y+90°"
-        case .yMinus90: return "Y-90°"
-        case .z180: return "Z 180°"
-        }
-    }
-
-    var matrix: simd_float3x3 {
-        let h = Float.pi / 2
-        switch self {
-        case .auto, .none: return matrix_identity_float3x3
-        case .xPlus90: return simd_float3x3(simd_quatf(angle: h, axis: [1, 0, 0]))
-        case .xMinus90: return simd_float3x3(simd_quatf(angle: -h, axis: [1, 0, 0]))
-        case .yPlus90: return simd_float3x3(simd_quatf(angle: h, axis: [0, 1, 0]))
-        case .yMinus90: return simd_float3x3(simd_quatf(angle: -h, axis: [0, 1, 0]))
-        case .z180: return simd_float3x3(simd_quatf(angle: .pi, axis: [0, 0, 1]))
-        }
-    }
 }
 
 @MainActor
@@ -162,22 +129,11 @@ final class TeleopModel {
 
     var sendRateHz: Double = 90 { didSet { savePreferences() } }
     var sendRotations = false { didSet { savePreferences() } }
-    var wristFixMode: WristFixMode = .auto {
-        didSet {
-            savePreferences()
-            motion.autoWristFix = (wristFixMode == .auto)
-            if wristFixMode != .auto {
-                motion.setWristFix(wristFixMode.matrix)
-            } else {
-                motion.resetAutoWristFix()
-            }
-        }
+    var wristFixText: String {
+        guard motionReady else { return "进入沉浸空间后自动校准" }
+        return motion.calibrationIssue ?? (motion.handsFresh ? "双腕已校准" : "双腕已校准，等待有效手势")
     }
 
-    /// 界面上显示腕部补偿的实际状态（自动模式下显示量出来的角度）
-    var wristFixText: String {
-        wristFixMode == .auto ? motion.autoFixText : wristFixMode.title
-    }
     var immersionStyle: any ImmersionStyle = .full
 
     // MARK: 状态
@@ -370,7 +326,6 @@ final class TeleopModel {
         cameras.profile = saved.cameraProfile
         if let rate = saved.sendRate, [30, 60, 90].contains(rate) { sendRateHz = rate }
         sendRotations = saved.sendRotations ?? false
-        wristFixMode = saved.wristFix.flatMap(WristFixMode.init(rawValue:)) ?? .auto
         #if targetEnvironment(simulator)
         if let value = env["G1_SIM_HANDS"], ["0","1"].contains(value) { showHandKeypoints = value == "1" }
         #else
@@ -403,7 +358,6 @@ final class TeleopModel {
         }
         saved.sendRate = sendRateHz
         saved.sendRotations = sendRotations
-        saved.wristFix = wristFixMode.rawValue
         #if !targetEnvironment(simulator)
         let env = ProcessInfo.processInfo.environment
         if env["G1_HOST"] == nil { saved.manualHost = automaticAddress ? nil : host }
@@ -465,9 +419,6 @@ final class TeleopModel {
     func startTeleop() async {
         guard !motion.isRunning else { return }
         viewerUnavailable = false
-        // 每次都重新量一遍腕部坐标系（换了佩戴者/换了手姿，量一次就够）
-        motion.autoWristFix = (wristFixMode == .auto)
-        if wristFixMode == .auto { motion.resetAutoWristFix() }
         do {
             try await motion.start()
             guard !Task.isCancelled else {
@@ -853,7 +804,7 @@ final class TeleopModel {
         if !isImmersive { return "请进入沉浸界面准备双手" }
         if !isConnected { return connectionText == "连接中…" ? "动捕正在连接" : "动捕连接已断开，点「准备双手」重连" }
         if !motionReady { return "手部追踪未就绪，请检查动捕权限" }
-        return nil
+        return motion.calibrationIssue
     }
     var handCheckNotice: String? {
         guard checkedHands && canCheckHands else { return nil }
@@ -868,7 +819,7 @@ final class TeleopModel {
         !robotFollowing && !robotReturning && !robotRecording && !followIntentActive && !pausePending
     }
     var canStart: Bool {
-        gate.startable(now) && controlAvailable &&
+        motion.handsFresh && gate.startable(now) && controlAvailable &&
         !robotFollowing && !robotRecording && !pausePending
     }
     var phaseText: String {

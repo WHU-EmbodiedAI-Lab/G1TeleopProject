@@ -70,15 +70,15 @@ func makeHand(time t: Double, side: Double) -> [Float] {
     var poses = [Float](repeating: 0, count: VuerProtocol.floatsPerHand)
     for joint in 0 ..< VuerProtocol.jointsPerHand {
         let base = joint * 16
-        // 单位旋转 + 手指链沿 -y 依次排开（只为让数值有变化，不追求解剖学正确）
+        // OpenXR 双手镜像，手指沿腕部 -Z 伸展。
         poses[base + 0] = 1
         poses[base + 5] = 1
         poses[base + 10] = 1
         poses[base + 15] = 1
-        let reach = Float(joint) * 0.02
-        poses[base + 12] = Float(side) * 0.15 + Float(sin(t)) * 0.1
-        poses[base + 13] = 1.1 - reach + Float(cos(t * 0.7)) * 0.05
-        poses[base + 14] = -0.30 - Float(joint % 5) * 0.05
+        let reach = joint == 0 ? 0 : Float(joint % 5 + 1) * 0.025
+        poses[base + 12] = Float(side) * (0.15 + reach * Float(joint / 5 - 2) * 0.16) + Float(sin(t)) * 0.1
+        poses[base + 13] = 1.1 + Float(cos(t * 0.7)) * 0.05
+        poses[base + 14] = -0.30 - reach
     }
     return poses
 }

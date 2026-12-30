@@ -142,12 +142,22 @@ def run(info):
             pass
         tracking.ping()
         wrist = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 1.5, 0, 1]
-        compact = wrist + [0.1, 0.2, 0.3] * 24
+
+        def compact(side):
+            # Use the same OpenXR palm axes as the motion and vision fixtures.
+            hand = wrist[:12] + [side * .22, 1.25, -.35, 1]
+            for i in range(1, 25):
+                length = (i % 5 + 1) * .025
+                hand.extend([side * (.22 + length * (i // 5 - 2) * .16), 1.25 + length * .15, -.35 - length])
+            return hand
+
         tracking.send(2, pack(dict(etype="CAMERA_MOVE", key="defaultCamera", ts=1,
                                    value=dict(camera=dict(matrix=wrist)))))
         tracking.send(2, pack(dict(etype="HAND_MOVE", key="hands", ts=2,
-                                   value=dict(left=compact, right=compact, leftState={}, rightState={}))))
+                                   value=dict(left=compact(-1), right=compact(1), leftState={}, rightState={}))))
         tracking.ping()
+        mac = (info["dir"] / "mac.token").read_text().strip()
+        check(request(info["port"], "/v1/status", token=mac)["vision_online"], "compact wrist pair rejected")
         # A 15 fps preference from a previous client must not lift the 10 fps limit.
         fast = sessions.enter_context(connect(info, tls, "/v1/camera/front?fps=15", version=COMPACT))
         slow = sessions.enter_context(connect(info, tls, FRONT))
