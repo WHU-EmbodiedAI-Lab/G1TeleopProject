@@ -525,20 +525,21 @@ void check(std::string assets, bool enabled, bool targets, bool interrupt, bool 
         payload["actions"] = Json(16, Json(row));
         return payload;
     };
+    auto next_observation = [&](Id prev_sample) {
+        for (;;) {
+            auto p = observation();
+            if (p.at("sample").get<Id>() != prev_sample)
+                return p;
+            std::this_thread::sleep_for(20ms);
+        }
+    };
     auto a = observation();
     assert(model("prediction", a).second["executed"] == false && d.commands == 0);
     a["seq"] = 1;
     auto invalid = a;
     invalid["image_id"] = std::string(64, 'f');
     assert(model("target", invalid).second["error"] == "unknown_observation");
-    invalid = a;
-    invalid["actions"][0][6] = .45; // left elbow: in-percentile, beyond .40 rad
-    auto large = model("target", invalid);
-    assert(large.second.at("error") == "target_too_far" && large.second.at("step") == 0);
-    assert(large.second.at("selected_joint") == "left_elbow_joint" && large.second.at("limit_rad") == .40);
     if (mac_activate) {
-        // Exercise every possible selected horizon step, including a lower
-        // bound whose float encoding is slightly less than the JSON limit.
         for (auto &row : a["actions"]) {
             for (int j : {14, 20}) {
                 row[j] = 1.45f;
@@ -554,46 +555,35 @@ void check(std::string assets, bool enabled, bool targets, bool interrupt, bool 
             auto response = model("target", bad);
             assert(response.first == 400 && response.second.at("error") == reason);
         };
-        for (int j : {14, 20}) {
-            rejected(j, std::nextafter(1.45, 2.), "invalid_finger");
-            rejected(j + 1, std::nextafter(.55, 1.), "invalid_finger");
-            rejected(j + 2, std::nextafter(.7f, 0.f), "invalid_finger");
-            rejected(j + 3, std::nextafter(1.f, 2.f), "invalid_finger");
-            rejected(j, std::nextafter(1.45f, 2.f), "out_of_distribution");
-        }
+        // Non-finite predictions are still strictly rejected.
         rejected(14, std::numeric_limits<double>::quiet_NaN(), "invalid_prediction");
         rejected(21, std::numeric_limits<double>::infinity(), "invalid_prediction");
         a = Json::parse(a.dump()); // Same JSON round trip as the native client.
-        auto last = a;
-        last["actions"][15][21] = std::nextafter(.55, 1.);
-        assert(model("target", last).second.at("error") == "invalid_finger");
-        last = a;
-        last["actions"][15][6] = .45;
-        auto future = model("target", last);
-        assert(future.second.at("error") == "target_too_far" && future.second.at("step") == 15);
-        auto later = a;
-        for (int i = 1; i < 16; ++i)
-            later["actions"][i][6] = .45;
-        std::this_thread::sleep_for(65ms);
-        const auto rejection = model("target", later);
-        assert(rejection.second.at("error") == "target_too_far" && rejection.second.at("step") > 0);
-        assert(rejection.second.at("selected_joint") == "left_elbow_joint");
-        assert(rejection.second.at("selected_delta_rad") > rejection.second.at("limit_rad"));
         // The delayed right-arm target occurs after the step selected at admission.
         for (int i = 8; i < 16; ++i)
             a["actions"][i][1] = .05;
     }
     assert(d.commands == 0);
     const auto ack = model("target", a);
-    assert(ack.second.at("accepted") == true && ack.second.at("hands") == true);
+    assert(ack.first == 200 && ack.second.at("accepted") == true && ack.second.at("hands") == true);
     if (mac_activate)
         assert(ack.second.at("step") < 8);
     assert(model("target", a).second.at("error") == (automatic ? "stale_epoch" : "replay"));
     until([&] { return d.commands > 0; });
     if (mac_activate)
         until([&] { return progressed.load(); });
-    auto expired = observation();
-    expired["seq"] = 2;
+    // Large arm steps (> 0.40 rad) and out-of-range finite finger targets warn
+    // and continue instead of rejecting/stopping VLA.
+    if (!mac_activate) {
+        auto large = next_observation(a.at("sample").get<Id>());
+        large["seq"] = 2;
+        large["actions"][0][6] = .45;
+        auto large_ack = model("target", large);
+        assert(large_ack.first == 200 && large_ack.second.at("accepted") == true);
+        assert(!status().at("joint_warnings").empty());
+    }
+    auto expired = next_observation(a.at("sample").get<Id>());
+    expired["seq"] = 3;
     // The relaxed N1.7 sample window outlives the 1.2 s legacy supervision
     // lease. Keep renewing the lease while the observation ages out.
     if (!automatic) {

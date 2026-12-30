@@ -978,12 +978,23 @@ void timed_model() {
     r.tick(.005);
     const auto no_feedback = r.c.model_plan(ids, stamp, plan, std::nullopt, r.t);
     assert(no_feedback.second["error"] == "hand_feedback_expired");
+    auto large = plan;
+    large[15].q[13] = .41;
+    // Large finite steps warn via joint_warnings and stay rate-limited rather than stopping VLA.
+    {
+        Rig warn_rig(true, true);
+        warn_rig.activate_api();
+        const auto w_ids = warn_rig.plan_ids();
+        const double w_stamp = warn_rig.t;
+        for (int i = 0; i < 10; ++i)
+            warn_rig.tick(.05);
+        warn_rig.tick(.005);
+        auto ok = warn_rig.c.model_plan(w_ids, w_stamp, large, Hands{}, warn_rig.t);
+        assert(ok.first == 200);
+        const auto warnings = warn_rig.state().at("joint_warnings");
+        assert(warnings.is_array() && !warnings.empty() && warnings[0].at("kind") == "vla_step_clamped");
+    }
     auto bad = plan;
-    bad[15].q[13] = .41;
-    auto denied = r.c.model_plan(ids, stamp, bad, Hands{}, r.t);
-    assert(denied.second["error"] == "target_too_far" && denied.second["step"] == 15);
-    assert(r.state()["mode"] == "vision" && r.state()["epoch"] == ids["epoch"]);
-    bad = plan;
     (*bad.back().hands)[1][5] = NAN;
     assert(r.c.model_plan(ids, stamp, bad, Hands{}, r.t).second["error"] == "invalid_finger");
     assert(r.c.model_plan(ids, r.t - .801, plan, Hands{}, r.t).second["error"] == "horizon_elapsed");
