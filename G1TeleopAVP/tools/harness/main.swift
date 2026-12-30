@@ -16,6 +16,7 @@
 //
 
 import Foundation
+import QuartzCore
 
 let args = CommandLine.arguments
 let host = args.count > 1 ? args[1] : "127.0.0.1"
@@ -114,7 +115,7 @@ timer.setEventHandler {
         await client.send(data)
         if tick % 3 == 0 {
             let head = makeHand(time: t, side: 0) // 复用一下，只当 16 个数用
-            let cam = VuerProtocol.cameraMove(timestampMS: nowMS, matrix: Array(head[0..<16]))
+            let cam = VuerProtocol.cameraMove(timestampMS: Int64(CACurrentMediaTime() * 1000), matrix: Array(head[0..<16]))
             camMessages += 1
             camBytesOut += cam.count
             await client.send(cam)

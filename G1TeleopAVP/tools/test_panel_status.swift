@@ -281,7 +281,116 @@ struct PanelStatusCheck {
         }
     }
 
+    static func checkMotionModes() throws {
+        let capable: [String: Any] = [
+            "MANUAL_MODE": "off", "CAN_VISION": false, "VISION_OWNS_MODE": false,
+            "MODE_SWITCHING": false, "HEAD_FOLLOW": false, "MAC_STOP_ONLY": true,
+            "VISION_INDEPENDENT": true, "RUNTIME_ID": 10, "CAN_ESTOP": true,
+            "RETURNING": false, "RECORD_RUNNING": false
+        ]
+        func snap(_ fields: [String: Any], following: Bool = false) throws -> RobotSnapshot {
+            var data = capable.merging(fields) { _, next in next }
+            data["START"] = following
+            return try snapshot(data, state: ["following": following])
+        }
+        func movement(_ s: RobotSnapshot, revision: Int = 1) -> VisionMotion? {
+            let panel = RobotPanelStatus(s, startedAt: 1, now: 1.05)
+            return VisionMotion(s, panel: panel, revision: revision, now: 1.05)
+        }
+        let legacy = movement(try snapshot([:]))
+        precondition(legacy == nil)
+        let idle = movement(try snap([:]))!
+        precondition(idle.manualSession(revision: 1, now: 1.08) == nil)
+        let upper = idle.confirmation(.upper, now: 1.08)!
+        let mobile = idle.confirmation(.mobile, now: 1.08)!
+        let latest = movement(try snap(["CONTROL_SAMPLE": 9]))!
+        precondition(latest.path(upper, now: 1.1) == "/cmd?c=CMD_UPPER.11.9")
+        precondition(latest.path(mobile, now: 1.1) == "/cmd?c=CMD_MOBILE.11.9")
+        precondition(latest.path(mobile, now: 1.36) == nil)
+        precondition(latest.confirmation(.headOn, now: 1.1) == nil)
+        let invalid: [[String: Any]] = [
+            ["CONTROL_EPOCH": 12], ["RUNTIME_ID": 11], ["LOCKED": true], ["STOP": true],
+            ["MODE_SWITCHING": true], ["RECORD_RUNNING": true], ["INITIALIZING": true],
+            ["CAN_ESTOP": false], ["CONTROL_PHASE": "api"], ["MANUAL_MODE": "unknown"]
+        ]
+        for changes in invalid {
+            let denied = movement(try snap(changes))
+            precondition(denied?.path(mobile, now: 1.1) == nil)
+        }
+        let changed = movement(try snap([:]), revision: 2)
+        precondition(changed?.path(upper, now: 1.1) == nil)
+
+        var lease = VisionModeLease()
+        let pending = movement(try snap(["CONTROL_PHASE": "manual", "MODE_SWITCHING": true,
+                                         "VISION_OWNS_MODE": true, "PENDING_MODE": "mobile",
+                                         "CONTROL_EPOCH": 12]))!
+        let session = pending.manualSession(revision: 1, now: 1.1)!
+        precondition(session.runtime == 10 && session.epoch == 12)
+        precondition(pending.manualSession(revision: 2, now: 1.1) == nil)
+        precondition(pending.manualSession(revision: 1, now: 1.7) == nil)
+        lease.observe(pending, now: 1.1)
+        precondition(!lease.permitsHeadOnly(pending, now: 1.1))
+        lease.request(mobile, now: 1.1)
+        precondition(lease.permitsHeadOnly(idle, now: 1.11))
+        lease.observe(pending, now: 1.2)
+        precondition(lease.permitsHeadOnly(pending, now: 1.21))
+        let owned = movement(try snap(["CONTROL_PHASE": "manual", "MANUAL_MODE": "mobile",
+                                       "VISION_OWNS_MODE": true, "CONTROL_EPOCH": 12]))!
+        precondition(owned.manualSession(revision: 1, now: 1.3)?.epoch == 12)
+        lease.observe(owned, now: 2.5)
+        precondition(lease.permitsHeadOnly(owned, now: 2.6))
+        precondition(owned.confirmation(.upper, now: 1.1) != nil)
+        precondition(owned.confirmation(.mobile, now: 1.1) == nil)
+        lease.observe(nil, now: 2.7)
+        lease.observe(owned, now: 2.8)
+        precondition(!lease.permitsHeadOnly(owned, now: 2.8))
+
+        for name in ["upper", "mobile", "full", "sport"] {
+            var data: [String: Any] = ["CONTROL_PHASE": "manual", "MANUAL_MODE": name, "CAN_VISION": true]
+            let waiting = try snap(data)
+            let other = movement(waiting)!
+            precondition(other.confirmation(.upper, now: 1.1) == nil && other.confirmation(.mobile, now: 1.1) == nil)
+            var gate = VisionGate()
+            observe(&gate, waiting)
+            if name == "sport" {
+                precondition(!gate.prepare(now: 1.05, generation: 1))
+                continue
+            }
+            precondition(gate.prepare(now: 1.05, generation: 1))
+            data["CONTROL_SAMPLE"] = 4
+            data["TRACKING_FRESH"] = true
+            observe(&gate, try snap(data))
+            precondition(gate.requestOnce(now: 1.06, hands: true, generation: 1) == .start(epoch: 11, sample: 4))
+            let requesting = gate
+            let live = try snap(data, following: true)
+            observe(&gate, live)
+            precondition(gate.showsFollowToolbar(1.07) && !gate.canReturn(1.07))
+            let panel = movement(live)!
+            let borrowed = panel.manualSession(revision: 1, now: 1.1)!
+            precondition(borrowed.runtime == 10 && borrowed.epoch == 11)
+            let on = panel.confirmation(.headOn, now: 1.1)
+            if name == "mobile" {
+                precondition(panel.path(on!, now: 1.1) == "/cmd?c=CMD_HEAD_ON.11.4")
+                for field in ["TRACKING_HOLD", "TRACKING_RECOVERY", "HEAD_FOLLOW", "MODE_SWITCHING", "MAC_ESTOP"] {
+                    let denied = movement(try snap(data.merging([field: true]) { _, new in new }, following: true))
+                    precondition(denied?.path(on!, now: 1.1) == nil)
+                }
+            } else {
+                precondition(on == nil)
+            }
+            data["CAN_VISION"] = false
+            observe(&gate, try snap(data))
+            precondition(!gate.armed && !gate.available(1.1))
+            gate = requesting
+            data["CAN_VISION"] = true
+            data["CONTROL_EPOCH"] = 12
+            observe(&gate, try snap(data, following: true))
+            precondition(!gate.armed)
+        }
+    }
+
     static func main() throws {
+        try checkMotionModes()
         try checkOperatorControls()
         try checkBriefOcclusion()
         @discardableResult

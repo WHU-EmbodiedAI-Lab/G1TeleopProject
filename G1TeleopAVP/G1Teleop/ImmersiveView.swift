@@ -82,6 +82,7 @@ struct ImmersiveView: View {
         .onChange(of: scenePhase) { _, phase in
             if phase != .active {
                 screen.cancelDrag()
+                model.endMovementSession()
                 model.resetFollowIntent(reason: "沉浸空间失去活动状态")
             }
         }
@@ -388,6 +389,84 @@ struct RuntimeRestartControl: View {
     }
 }
 
+/// Shared by the native panel and its head-relative RealityKit attachment.
+/// Leave pause and emergency stop available throughout inline confirmation.
+private struct VisionMotionControls: View {
+    @Environment(TeleopModel.self) private var model
+    @State private var confirmation: VisionMotion.Confirmation?
+
+    var body: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 12) {
+                if model.movement?.headFollow == true || model.awaitingHeadStart {
+                    Label(model.movement?.headFollow == true ? "机器人正跟随头显移动和转向" : "正在确认跟随移动",
+                          systemImage: "figure.walk.motion")
+                        .foregroundStyle(.orange)
+                    Spacer()
+                    Button("停止跟随移动") { model.stopHeadFollow() }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                } else if let selection = confirmation,
+                          model.movementConfirmation(selection.action) == selection {
+                    Button("取消", role: .cancel) { confirmation = nil }
+                    Text(warning(selection.action))
+                        .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Button(selection.action == .headOn ? "确认跟随移动" : "确认切换", role: .destructive) {
+                        confirmation = nil
+                        Task { await model.confirmMovement(selection) }
+                    }
+                    .fixedSize()
+                } else {
+                    Label(modeText, systemImage: "figure.stand")
+                        .fontWeight(.medium)
+                    Spacer(minLength: 0)
+                    if model.showsFollowToolbar && model.movement?.mode == .mobile {
+                        Text("开启后，走动和转头会带动机器人。").font(.caption).foregroundStyle(.secondary)
+                        choice(.headOn, "跟随移动…")
+                    } else if !model.showsFollowToolbar {
+                        if let state = model.movement, !state.ownsMode && state.mode != .off {
+                            Text("模式由 Mac 或 API 管理").font(.caption).foregroundStyle(.secondary)
+                        }
+                        choice(.upper, "仅上肢")
+                        choice(.mobile, "移动 + 上肢")
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 48)
+            if let notice = model.movementNotice {
+                Text(notice).font(.caption).foregroundStyle(.orange)
+            }
+        }
+        .font(.callout)
+        .onChange(of: confirmation.flatMap { model.movementConfirmation($0.action) }) { _, current in
+            if current != confirmation { confirmation = nil }
+        }
+    }
+
+    private func choice(_ action: VisionMotion.Action, _ title: String) -> some View {
+        let selection = model.movementConfirmation(action)
+        return Button(title) { confirmation = selection }
+            .fixedSize()
+            .disabled(selection == nil)
+    }
+
+    private var modeText: String {
+        guard let state = model.movement else { return "等待 PC2 提供模式状态" }
+        if state.switching { return state.pending.map { "切换中 · " + $0.title } ?? "切换中" }
+        return "当前模式 · " + state.mode.title
+    }
+
+    private func warning(_ action: VisionMotion.Action) -> String {
+        switch action {
+        case .upper: return "切换至仅上肢。请确认机器人静止，机身和四肢有独立支撑，人员已远离。"
+        case .mobile: return "机器人可能主动站起。请确认双脚平稳着地，已做好防倒保护并清空活动范围。"
+        case .headOn: return "机器人将随头显平移和转向。请先站稳并面向前方，确认双方路径畅通、现场急停可用。"
+        }
+    }
+}
+
 struct ImmersivePanel: View {
     @Environment(TeleopModel.self) private var model
     @Environment(\.openWindow) private var openWindow
@@ -406,6 +485,9 @@ struct ImmersivePanel: View {
                     Divider()
                 }
             }
+            if !recovering && (!following || model.movement?.mode == .mobile || model.movement?.headFollow == true) {
+                VisionMotionControls()
+            }
             if recovering {
                 HStack(spacing: 16) {
                     if model.robotRecording { recordingButton }
@@ -419,7 +501,7 @@ struct ImmersivePanel: View {
                     HStack {
                         metrics
                         Spacer()
-                        CaptureHomeButton().fixedSize()
+                        if model.showPauseHome { CaptureHomeButton().fixedSize() }
                     }
                     .font(.callout)
                 } else if let warning = model.trackingNotice ?? model.uplinkInterruption {
@@ -463,7 +545,7 @@ struct ImmersivePanel: View {
         let expanded = model.followDetailsExpanded
         let row = HStack(spacing: 20) {
             PauseControls(compact: true)
-            ReturnHomeButton()
+            if model.showPauseHome { ReturnHomeButton() }
             recordingButton
             Divider().frame(height: 30)
             Button {

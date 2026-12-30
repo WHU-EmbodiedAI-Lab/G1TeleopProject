@@ -93,7 +93,7 @@ struct RobotPanelStatus {
               age.isFinite, age >= 0, startedAt <= now, startedAt + 0.7 - age > now,
               (1...VisionGate.maxID).contains(h.CONTROL_EPOCH),
               (1...VisionGate.maxID).contains(h.CONTROL_SAMPLE),
-              ["stopped", "hold", "vision", "api"].contains(h.CONTROL_PHASE)
+              ["stopped", "hold", "vision", "api", "manual"].contains(h.CONTROL_PHASE)
         else {
             expires = -.infinity
             independentVision = false
@@ -116,7 +116,7 @@ struct RobotPanelStatus {
             !h.START && !s.following && h.RETURNING != true && h.FATAL != true && !s.maintenanceLock && !h.STOP
         takeover = h.apiTakeover && !h.stopped && h.RESTART_PENDING != true
         independentVision = h.independentVision && !h.stopped && h.RESTART_PENDING != true
-        if h.CONTROL_PHASE != "vision" || !h.permitsVision || h.stopped || h.RESTART_PENDING == true {
+        if !h.visionSource || !h.permitsVision || h.stopped || h.RESTART_PENDING == true {
             tracking = nil
         } else if h.RETURN_STATE == "interrupted" && !h.START && h.RETURNING != true && !h.TRACKING_FRESH {
             tracking = h.interruptedReturnNotice
@@ -365,6 +365,18 @@ struct RobotClient: Sendable {
         return try? JSONDecoder().decode(RobotReply.self, from: data)
     }
 
+    func setMotion(_ ticket: VisionMotion, confirmed: VisionMotion.Confirmation) async -> RobotReply? {
+        guard !Task.isCancelled,
+              let path = ticket.path(confirmed, now: ProcessInfo.processInfo.systemUptime),
+              let data = try? await request(path, method: "POST", timeout: 0.7) else { return nil }
+        return try? JSONDecoder().decode(RobotReply.self, from: data)
+    }
+
+    func stopHeadFollow() async -> RobotReply? {
+        guard let data = try? await request("/cmd?c=CMD_HEAD_OFF", method: "POST", timeout: 0.5) else { return nil }
+        return try? JSONDecoder().decode(RobotReply.self, from: data)
+    }
+
     func captureHome(_ ticket: HomeCapture, pressed: RuntimeIdentity) async -> RobotReply? {
         guard !Task.isCancelled,
               let path = ticket.path(pressed: pressed, now: ProcessInfo.processInfo.systemUptime),
@@ -433,6 +445,16 @@ struct SupervisorHeartbeat: Decodable {
     let RUNTIME_ID: Int?
     let TRACKING_HOLD, TRACKING_RECOVERY: Bool?
     let VISION_INDEPENDENT, CAN_RESUME, AUTO_API: Bool?
+    let MANUAL_MODE, PENDING_MODE: String?
+    let CAN_VISION, HEAD_FOLLOW, MODE_SWITCHING, VISION_OWNS_MODE: Bool?
+
+    // The PC2 manual session retains its owner and epoch. Only the upper
+    // limbs are delegated to the headset, never the legs or waist.
+    var manualVision: Bool {
+        CONTROL_PHASE == "manual" && CAN_VISION == true && MODE_SWITCHING == false &&
+        VISION_INDEPENDENT == true && ["upper", "mobile", "full"].contains(MANUAL_MODE ?? "")
+    }
+    var visionSource: Bool { CONTROL_PHASE == "vision" || manualVision }
 
     // Only legacy deployments may use a Mac lease. In the stop-only profile,
     // even a stale MAC_ONLINE=true cannot stand in for independent operation.
@@ -444,7 +466,10 @@ struct SupervisorHeartbeat: Decodable {
         AUTO_API == true && !START && RETURNING != true
     }
     var permitsVision: Bool {
-        independentVision || apiTakeover || (MAC_STOP_ONLY != true && MAC_ONLINE == true && CONTROL_PHASE == "vision")
+        guard MODE_SWITCHING != true else { return false }
+        if CONTROL_PHASE == "manual" { return manualVision }
+        guard MANUAL_MODE == nil || MANUAL_MODE == "off" else { return false }
+        return independentVision || apiTakeover || (MAC_STOP_ONLY != true && MAC_ONLINE == true && CONTROL_PHASE == "vision")
     }
     var stopped: Bool {
         STOP || LOCKED || CONTROL_PHASE == "stopped" || MAC_ESTOP == true || MAINTENANCE_LOCK == true || FATAL == true
@@ -468,6 +493,10 @@ struct SupervisorHeartbeat: Decodable {
         return nil
     }
     var connectionIssue: String? {
+        if MODE_SWITCHING == true { return "模式切换中，请等待 PC2 就绪" }
+        if CONTROL_PHASE == "manual", !manualVision {
+            return MANUAL_MODE == "sport" ? "全身运动控制由原厂步态接管，不能遥操上肢" : "请等待当前控制端释放上肢并确认就绪"
+        }
         if CONTROL_PHASE == "api" && !apiTakeover { return "API 正在控制，头显跟随不可用" }
         if CONTROL_PHASE == "hold" { return "原位保持中，头显跟随不可用" }
         if !permitsVision { return "PC2 未启用头显独立遥操，请核对机载配置" }
@@ -645,14 +674,14 @@ struct VisionGate {
         // Never grant a start or return using a held or cached pair.
         let preserveStream = stage == .active && epoch == previousEpoch && !hb.INITIALIZING &&
             supportsRecovery && hb.TRACKING_HOLD == true
-        serverFollowing = following && phase == "vision" && (trackingFresh || preserveStream) && !serverReturning
+        serverFollowing = following && hb.visionSource && (trackingFresh || preserveStream) && !serverReturning
         serverHeld = phase == "vision" && !following && !serverReturning && hb.HOLD_CONFIRMED &&
             hb.CAN_SET_HOME != nil
         initializing = serverFollowing && hb.INITIALIZING
-        supportsReturn = hb.CAN_PAUSE_HOME != nil
+        supportsReturn = phase == "vision" && hb.CAN_PAUSE_HOME != nil
         homeAvailable = hb.HOME_AVAILABLE
         homeCustom = hb.HOME_CUSTOM == true
-        homeAllowed = homeAvailable != false && hb.CAN_PAUSE_HOME == true && !serverReturning &&
+        homeAllowed = supportsReturn && homeAvailable != false && hb.CAN_PAUSE_HOME == true && !serverReturning &&
             ready && hb.READY && !recording && hb.HOME_SAVING != true && hb.TRACKING_HOLD != true
         returnState = phase == "vision" ? hb.RETURN_STATE : nil
         returnOutcome = nil
@@ -673,7 +702,7 @@ struct VisionGate {
             eligibility = !following && !recording && !hb.INITIALIZING && trackingFresh
         } else {
             eligibility = following ? serverFollowing :
-                (hb.READY && ready && !hb.INITIALIZING && (phase == "vision" || hb.apiTakeover) &&
+                (hb.READY && ready && !hb.INITIALIZING && (hb.visionSource || hb.apiTakeover) &&
                  (returnState != "interrupted" || hb.HOLD_CONFIRMED))
         }
         if !eligibility { reset(); return }
@@ -684,13 +713,15 @@ struct VisionGate {
         case .requesting:
             if now >= acknowledgeBefore || !trackingFresh || serverReturning {
                 reset()
-            } else if serverFollowing && epoch == previousEpoch % Self.maxID + 1 {
+            } else if serverFollowing && (prior == "manual"
+                ? hb.manualVision && epoch == previousEpoch
+                : phase == "vision" && epoch == previousEpoch % Self.maxID + 1) {
                 stage = .active
             } else if following || phase != prior || epoch != previousEpoch {
                 reset()
             }
         case .active:
-            if !serverFollowing || epoch != previousEpoch { reset() }
+            if !serverFollowing || phase != prior || epoch != previousEpoch { reset() }
         case .requestingReturn:
             if now >= acknowledgeBefore || recording || !trackingFresh {
                 reset()
@@ -832,7 +863,7 @@ struct VisionPowerPeer {
               let hb = status.hb, hb.G1_SUPERVISED,
               (1...VisionGate.maxID).contains(hb.CONTROL_EPOCH),
               (1...VisionGate.maxID).contains(hb.CONTROL_SAMPLE),
-              ["hold", "stopped", "vision", "api"].contains(hb.CONTROL_PHASE),
+              ["hold", "stopped", "vision", "api", "manual"].contains(hb.CONTROL_PHASE),
               let age = status.hbAge, age.isFinite, age >= 0, startedAt <= now,
               startedAt + 0.7 - age > now else { return nil }
         host = client.host
@@ -843,5 +874,127 @@ struct VisionPowerPeer {
 
     func matches(_ client: RobotClient, revision: Int, now: Double) -> Bool {
         self.revision == revision && host == client.host && port == client.port && now < until
+    }
+}
+
+/// The read-only mode list is deliberately wider than the command list.
+struct VisionMotion {
+    enum Mode: String {
+        case off, upper, mobile, full, sport
+
+        var title: String {
+            switch self {
+            case .off: return "待命"
+            case .upper: return "仅上肢"
+            case .mobile: return "移动 + 上肢"
+            case .full: return "全身控制"
+            case .sport: return "全身运动控制"
+            }
+        }
+    }
+
+    enum Action: String {
+        case upper = "CMD_UPPER"
+        case mobile = "CMD_MOBILE"
+        case headOn = "CMD_HEAD_ON"
+    }
+
+    struct Confirmation: Equatable {
+        let action: Action
+        let identity: RuntimeIdentity
+        let mode: Mode
+    }
+
+    let identity: RuntimeIdentity
+    let mode: Mode
+    let pending: Mode?
+    let switching, ownsMode, headFollow: Bool
+    private let canSwitch, canEnableHead, manual: Bool
+    private let sample: Int
+    private let expires: Double
+
+    init?(_ s: RobotSnapshot, panel: RobotPanelStatus, revision: Int, now: Double) {
+        guard now < panel.expires, let h = s.hb, let runtime = h.RUNTIME_ID,
+              (1...VisionGate.maxID).contains(runtime), h.CAN_ESTOP == true,
+              h.VISION_INDEPENDENT == true, !h.stopped, h.RESTART_PENDING != true,
+              let current = h.MANUAL_MODE.flatMap(Mode.init(rawValue:)),
+              let changing = h.MODE_SWITCHING, let owned = h.VISION_OWNS_MODE,
+              let enabled = h.HEAD_FOLLOW, h.CAN_VISION != nil else { return nil }
+        mode = current
+        pending = h.PENDING_MODE.flatMap(Mode.init(rawValue:))
+        manual = h.CONTROL_PHASE == "manual" && (current != .off || (changing && pending != nil))
+        switching = changing
+        ownsMode = owned
+        headFollow = enabled
+        identity = RuntimeIdentity(endpointRevision: revision, runtimeID: runtime, epoch: h.CONTROL_EPOCH)
+        sample = h.CONTROL_SAMPLE
+        expires = panel.expires
+        let idle = !changing && !enabled && !h.INITIALIZING && h.RETURNING == false && h.HOME_SAVING != true
+        let source = (h.CONTROL_PHASE == "vision" && current == .off) ||
+            (h.CONTROL_PHASE == "manual" && owned && (current == .upper || current == .mobile))
+        canSwitch = idle && source && !s.recording && h.RECORD_RUNNING == false && !s.following && !h.START
+        canEnableHead = idle && h.manualVision && current == .mobile && h.TRACKING_FRESH &&
+            h.TRACKING_HOLD != true && h.TRACKING_RECOVERY != true && s.following && h.START && s.ready && h.READY
+    }
+
+    // Use only the generation observed on this endpoint. In particular,
+    // never guess the next epoch from an accepted switch request.
+    func manualSession(revision: Int, now: Double) -> (runtime: Int, epoch: Int)? {
+        guard manual, now < expires, identity.endpointRevision == revision else { return nil }
+        return (identity.runtimeID, identity.epoch)
+    }
+
+    func confirmation(_ action: Action, now: Double) -> Confirmation? {
+        guard now < expires - 0.25 else { return nil }
+        switch action {
+        case .upper: guard canSwitch && mode != .upper else { return nil }
+        case .mobile: guard canSwitch && mode != .mobile else { return nil }
+        case .headOn: guard canEnableHead else { return nil }
+        }
+        return Confirmation(action: action, identity: identity, mode: mode)
+    }
+
+    func path(_ confirmed: Confirmation, now: Double) -> String? {
+        guard confirmed == confirmation(confirmed.action, now: now) else { return nil }
+        return "/cmd?c=\(confirmed.action.rawValue).\(identity.epoch).\(sample)"
+    }
+}
+
+/// Only an explicit, local mode request may keep a headset-owned lease
+/// alive. A poll after a reconnect cannot start uploading head samples.
+struct VisionModeLease {
+    private var requested: (id: RuntimeIdentity, target: VisionMotion.Mode, until: Double)?
+    private var active: RuntimeIdentity?
+
+    mutating func request(_ confirmation: VisionMotion.Confirmation, now: Double) {
+        guard confirmation.action != .headOn else { return }
+        requested = (confirmation.identity, confirmation.action == .upper ? .upper : .mobile, now + 1.2)
+    }
+
+    mutating func cancelRequest() { requested = nil }
+
+    mutating func observe(_ status: VisionMotion?, now: Double) {
+        guard let status else { self = Self(); return }
+        let id = status.identity
+        if active != id || !status.ownsMode { active = nil }
+        if let request = requested {
+            guard now < request.until, request.id.runtimeID == id.runtimeID,
+                  request.id.endpointRevision == id.endpointRevision else {
+                requested = nil
+                return
+            }
+            if status.ownsMode && (status.pending ?? status.mode) == request.target {
+                active = id
+                if !status.switching { requested = nil }
+            } else if request.id != id {
+                requested = nil
+            }
+        }
+    }
+
+    func permitsHeadOnly(_ status: VisionMotion?, now: Double) -> Bool {
+        guard let status, !status.headFollow else { return false }
+        if let request = requested, request.id == status.identity, now < request.until { return true }
+        return status.ownsMode && active == status.identity
     }
 }

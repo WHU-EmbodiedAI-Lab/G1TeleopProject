@@ -8,8 +8,17 @@ struct CompactHandsCheck {
         let matrix = [Float](repeating: 0, count: 16)
         let camera = try MPReader.decode(VuerProtocol.cameraMove(timestampMS: ts, matrix: matrix))
         precondition(camera["return_runtime"] == nil && camera["return_epoch"] == nil)
+        precondition(camera["manual_runtime"] == nil && camera["manual_epoch"] == nil)
+        let manual = try MPReader.decode(VuerProtocol.cameraMove(timestampMS: 8572, matrix: matrix,
+                                                               manualSession: (75, 9_007_199_254_740_991)))
+        precondition(manual["ts"]?.intValue == 8572 && manual["manual_runtime"]?.intValue == 75)
+        precondition(manual["manual_epoch"]?.intValue == 9_007_199_254_740_991)
+        precondition(manual["return_runtime"] == nil && manual["return_epoch"] == nil)
+        precondition(manual["value"]?["camera"]?["matrix"]?.arrayValue?.count == 16)
         let scoped = try MPReader.decode(VuerProtocol.cameraMove(timestampMS: 8436, matrix: matrix,
-                                                              returnSession: (74, 9_007_199_254_740_991)))
+                                                              returnSession: (74, 9_007_199_254_740_991),
+                                                              manualSession: (75, 9)))
+        precondition(scoped["manual_runtime"] == nil && scoped["manual_epoch"] == nil)
         precondition(scoped["ts"]?.intValue == 8436 && scoped["return_runtime"]?.intValue == 74)
         precondition(scoped["return_epoch"]?.intValue == 9_007_199_254_740_991)
         precondition(scoped["value"]?["camera"]?["matrix"]?.arrayValue?.count == 16)

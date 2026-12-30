@@ -75,7 +75,8 @@ public enum VuerProtocol {
 
     /// 头部位姿 → CAMERA_MOVE 的 msgpack 字节
     public static func cameraMove(timestampMS: Int64, matrix: [Float],
-                                  returnSession: (runtime: Int, epoch: Int)? = nil) -> Data {
+                                  returnSession: (runtime: Int, epoch: Int)? = nil,
+                                  manualSession: (runtime: Int, epoch: Int)? = nil) -> Data {
         precondition(matrix.count == 16, "头部位姿应为 16 个 float")
         var fields: [(String, MPValue)] = [
             ("ts", .int(timestampMS)),
@@ -90,6 +91,9 @@ public enum VuerProtocol {
         if let session = returnSession {
             fields.append(("return_runtime", .int(Int64(session.runtime))))
             fields.append(("return_epoch", .int(Int64(session.epoch))))
+        } else if let session = manualSession {
+            fields.append(("manual_runtime", .int(Int64(session.runtime))))
+            fields.append(("manual_epoch", .int(Int64(session.epoch))))
         }
         return MPWriter.encode(.map(fields))
     }
