@@ -30,6 +30,7 @@ import Darwin
     var onN17Log: ((String) -> Void)?
     var onN17Key: ((String) -> Void)?
     var onMemory: ((Int64, Int64) -> Void)?
+    private(set) var connectedHost: String?
     private var process: Process?
     private var input: FileHandle?
     private var session: UUID?
@@ -439,7 +440,7 @@ import Darwin
     '
     """#
 
-    nonisolated static func arguments(host: String, port: UInt16, askpass: Bool) -> [String] {
+    nonisolated static func arguments(host: String, port: UInt16?, askpass: Bool) -> [String] {
         // Ask only for unknown keys via the bundled helper. OpenSSH refuses a
         // changed key in both modes. Never use "accept-new" or disable checking.
         var args = ["-T", "-o", askpass ? "StrictHostKeyChecking=ask" : "StrictHostKeyChecking=yes",
@@ -452,11 +453,16 @@ import Darwin
                     "-o", "ConnectTimeout=8", "-o", "ConnectionAttempts=1",
                     "-o", "ServerAliveInterval=3", "-o", "ServerAliveCountMax=2",
                     "-o", "LogLevel=ERROR", "-o", "EscapeChar=none"]
-        args += ["-L", "127.0.0.1:\(port):127.0.0.1:8765", "unitree@\(host)", remote]
+        if let port {
+            args += ["-L", "127.0.0.1:\(port):127.0.0.1:8765", "unitree@\(host)", remote]
+        } else {
+            // Separate SSH process. Audio backpressure cannot delay control commands.
+            args += ["-o", "ClearAllForwardings=yes", "unitree@\(host)", ChatAudioBridge.remote]
+        }
         return args
     }
 
-    private static func makeProcess(host: String, port: UInt16) -> Process {
+    static func makeProcess(host: String, port: UInt16?) -> Process {
         let ssh = Process()
         ssh.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
         let keep = Set(["HOME", "USER", "LOGNAME", "SSH_AUTH_SOCK", "TMPDIR"])
@@ -633,6 +639,7 @@ import Darwin
                 ssh.standardOutput = stdout
                 input = stdin.fileHandleForWriting
                 process = ssh
+                connectedHost = host.lowercased()
                 session = id
                 pending = wait
                 ssh.terminationHandler = { [weak self] proc in
@@ -722,6 +729,7 @@ import Darwin
     private func finish(_ id: UUID, reason: Error) {
         guard session == id else { return }
         session = nil
+        connectedHost = nil
         if let key = trashPending?.key { cancelTrash(key, reason: TrashFailure.unknown) }
         let wait = pending
         pending = nil

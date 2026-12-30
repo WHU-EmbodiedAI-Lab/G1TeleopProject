@@ -14,5 +14,7 @@
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSLocalNetworkUsageDescription</key><string>查看 G1 状态、发送急停请求并预览前向广角相机。</string>
+<key>NSMicrophoneUsageDescription</key><string>选择 Mac 麦克风并开启语音识别后，采集你的语音用于 DeepSeek 对话。</string>
+<key>NSSpeechRecognitionUsageDescription</key><string>将所选 Mac 或 G1 麦克风的语音转成文字用于 DeepSeek 对话。设备不支持本地识别时，音频可能发送给 Apple 处理。</string>
 <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
 </dict></plist>

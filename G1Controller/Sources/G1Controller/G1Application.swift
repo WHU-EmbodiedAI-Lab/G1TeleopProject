@@ -108,6 +108,7 @@ import Carbon.HIToolbox
                     .disabled(!app.monitoring)
                 Divider()
                 Button(Page.manual.rawValue) { app.page = .manual }.keyboardShortcut("j", modifiers: .command)
+                Button(Page.chat.rawValue) { app.page = .chat }.keyboardShortcut("d", modifiers: [.command, .shift])
                 ForEach(Array(Page.allCases.prefix(10).enumerated()),id:\.offset) { idx,p in
                     Button(p.rawValue) { app.page = p }
                         .keyboardShortcut(KeyEquivalent(Character("\((idx + 1) % 10)")))
@@ -204,6 +205,7 @@ private struct ManualSessionBanner: View {
 
 struct ContentView: View {
     @StateObject private var recordingSync = RobotRecordingSync()
+    @StateObject private var conversation = ChatModel()
     private var recordingContext: RecordingContext {
         RecordingContext(linkID: app.snapshot?.recorder == nil ? nil : app.recordingLink?.connectionID,
                          runtime: app.snapshot?.validRuntime,
@@ -216,7 +218,7 @@ struct ContentView: View {
         NavigationSplitView {
             List(selection:$app.page) {
                 Section("机器人") {
-                    ForEach([Page.dashboard,.manual,.joints,.hands,.vlaTasks]) { p in Label(p.rawValue,systemImage:p.icon).tag(p) }
+                    ForEach([Page.dashboard,.manual,.chat,.joints,.hands,.vlaTasks]) { p in Label(p.rawValue,systemImage:p.icon).tag(p) }
                 }
                 Section("采集") {
                     ForEach([Page.cameras,.calibration,.library]) { p in Label(p.rawValue,systemImage:p.icon).tag(p) }
@@ -288,6 +290,7 @@ struct ContentView: View {
                 switch app.page ?? .dashboard {
                 case .dashboard: Dashboard()
                 case .manual: ManualControlPanel(manual: app.manual)
+                case .chat: ChatPanel(chat: conversation, host: app.chatHost)
                 case .joints: JointList(joints: app.snapshot?.joints)
                 case .hands: HandPanel()
                 case .vlaTasks: VlaTasksPanel()

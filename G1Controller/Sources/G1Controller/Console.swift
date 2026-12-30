@@ -7,6 +7,7 @@ enum Page: String, CaseIterable, Identifiable {
     case calibration = "相机标定" // Keep the previous ⌘1…8 navigation shortcuts.
     case vlaTasks = "VLA 任务"
     case manual = "手动控制"
+    case chat = "DeepSeek 对话"
     var id: Self { self }
     var hostsManualControl: Bool { self == .dashboard || self == .manual }
     var icon: String {
@@ -14,6 +15,7 @@ enum Page: String, CaseIterable, Identifiable {
         case .dashboard: "square.grid.2x2"
         case .vlaTasks: "list.bullet.rectangle"
         case .manual: "switch.2"
+        case .chat: "bubble.left.and.bubble.right"
         case .joints: "slider.horizontal.3"
         case .cameras: "video"
         case .calibration: "camera.aperture"
@@ -242,6 +244,7 @@ struct StopToResume: Equatable {
     @Published var host = UserDefaults.standard.string(forKey:"robotHost") ?? "192.168.123.164"
     @Published private(set) var connecting = false
     private var tunnel:RobotTunnel?
+    var chatHost: String? { recordingLink != nil && online ? tunnel?.connectedHost : nil }
     private var connectionTask:Task<Void,Never>?
     private var session: (any BridgeSession)?
     var recordingLink: RobotLink? { live && !simulated ? session as? RobotLink : nil }
