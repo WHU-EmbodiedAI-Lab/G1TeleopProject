@@ -310,6 +310,7 @@ Json controls(const std::string &dir) {
     s["runtime_ready"] = true;
     s["home_available"] = true;
     s["can_pause_home"] = true;
+    s["can_pause_model"] = s["can_pause_sides"] = true;
     auto active = g1::vision_state(s, c);
     CHECK(active.at("following") == true && active.at("hb").at("CAN_PAUSE_HOME") == true);
     CHECK(active.at("hb").at("HOME_AVAILABLE") == true && active.at("hb").at("RETURN_STATE") == "idle");
@@ -318,6 +319,7 @@ Json controls(const std::string &dir) {
         s["can_set_home"] = true;
         auto heartbeat = [&] { return req("GET", "/state", peer).second.at("hb"); };
         CHECK(heartbeat().at("CAN_SET_HOME") == true);
+        CHECK(heartbeat().at("CAN_PAUSE_MODEL") && heartbeat().at("CAN_PAUSE_SIDES"));
         auto result = req("POST", "/cmd?c=CMD_SET_HOME.26.44", peer).second;
         CHECK(result.at("ok") == true && result.at("home_revision") == 4);
         CHECK(commands.back() == "CMD_SET_HOME.26.44");
@@ -331,12 +333,14 @@ Json controls(const std::string &dir) {
             s[key] = true;
             auto unavailable = heartbeat();
             CHECK(!unavailable.at("CAN_PAUSE_HOME") && !unavailable.at("CAN_SET_HOME"));
+            CHECK(!unavailable.at("CAN_PAUSE_MODEL") && !unavailable.at("CAN_PAUSE_SIDES"));
             s[key] = false;
         }
         for (auto key : {"recording", "record_pending", "home_saving"}) {
             c[key] = true;
             auto unavailable = heartbeat();
             CHECK(!unavailable.at("CAN_PAUSE_HOME") && !unavailable.at("CAN_SET_HOME"));
+            CHECK(!unavailable.at("CAN_PAUSE_MODEL") && !unavailable.at("CAN_PAUSE_SIDES"));
             CHECK(unavailable.at("HOME_SAVING") == (std::string(key) == "home_saving"));
             c[key] = false;
         }
@@ -364,6 +368,15 @@ Json controls(const std::string &dir) {
     CHECK(commands == std::vector<std::string>({"CMD_RESTART.25.43", "CMD_START.25.43", "CMD_SET_HOME.26.44",
                                                 "CMD_RECORD_TOGGLE", "CMD_RECORD_TOGGLE",
                                                 "CMD_PAUSE_HOME.26.44", "CMD_PAUSE"}));
+    for (std::string verb : {"CMD_PAUSE_MODEL", "CMD_PAUSE_SIDES"}) {
+        const auto path = "/cmd?c=" + verb + ".26.44";
+        CHECK(req("GET", path, peer).first == 403);
+        CHECK(req("POST", path, monitor).first == 403);
+        CHECK(req("POST", path + ".1", peer).first == 403);
+        CHECK(req("POST", path, peer).second.at("ok") == true);
+        CHECK(commands.back() == verb + ".26.44");
+        commands.pop_back();
+    }
     s = independent;
     s["mode"] = "stopped";
     s["locked"] = s["can_resume"] = true;

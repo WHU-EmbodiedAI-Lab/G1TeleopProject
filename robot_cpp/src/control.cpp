@@ -224,7 +224,7 @@ void Control::change(const std::string &mode, const std::string &why, double t, 
     }
     // Hand the last *published* support fraction to the headset's own ramp.
     // Normal API expiry/rejection retains support at the new measured pose.
-    if (following && api_support_)
+    if (following && (api_support_ || (mode_ == "vision" && source_ == "hold" && active(t))))
         interrupted_support_ = published_support_;
     else if (!(following && reason_ == "vision_return_interrupted"))
         interrupted_support_ = 0;
@@ -357,10 +357,16 @@ void Control::expire(double t) {
             history_.clear();
     }
     if (path_) {
-        if (t - since_ >= path_->duration + 3)
-            fault("return_timeout", t);
-        else if (!fresh(t, xr_, .25))
+        if (!fresh(t, xr_, .25))
             interrupt_return(t, "tracking_timeout");
+        else if (path_->open_hands && (!measured_hands_ || !fresh(t, hand_feedback_at_, .15)))
+            interrupt_return(t, "hand_lost");
+        else if (t - since_ >= path_->duration + 3) {
+            if (path_->open_hands && !reset_confirmed(t))
+                interrupt_return(t, "hand_unconfirmed");
+            else
+                fault("return_timeout", t);
+        }
     } else if (following_ && !fresh(t, xr_, .25))
         change("vision", "tracking_lost", t);
     else if (following_ && target_ && !fresh(t, target_time_, .25)) {
@@ -417,18 +423,24 @@ void Control::restart_failed(double t) {
     restart_ = false;
     fault("restart_marker_failed", t, true);
 }
-double Control::duration() const {
-    return home_ ? std::max(1., 1.875 * distance(sent_, *home_) / .35) : INFINITY;
+double Control::return_duration(const Arm &goal, bool open_hands) const {
+    // Peak speed of the quintic is 1.875 times its mean. Reserve enough
+    // time for even a fully closed hand to open after the settling phase.
+    return std::max(open_hands ? 1.875 / api_hand_speed : 1.,
+                    1.875 * distance(sent_, goal) / api_arm_speed);
 }
-bool Control::can_home(double t) const {
-    if (mode_ != "vision" || path_ || history_.empty() || !runtime_ready_ || !home_ || !active(t) || !ready(t) ||
-        (!independent_ && !fresh(t, mac_, 1.2)) || !fresh(t, xr_, .25) || duration() > 20)
+bool Control::can_return(double t, const Arm &goal, bool open_hands) const {
+    if (mode_ != "vision" || path_ || history_.empty() || !runtime_ready_ || !active(t) || !ready(t) ||
+        (!independent_ && !fresh(t, mac_, 1.2)) || !fresh(t, xr_, .25) || return_duration(goal, open_hands) > 20 ||
+        (open_hands && (!measured_hands_ || !fresh(t, hand_feedback_at_, .15))) ||
+        (vision_sdk_ && (!gait_ || !gait_->status().sdk_authority || vision_sdk_weight_ < 1.)))
         return false;
     if (!following_)
         return held(t) && xr_ > since_;
-    return !need_pair_ && std::isfinite(used_) && fresh(t, target_time_, gap) &&
-           (source_ == "vision" || held(t)) && distance(sent_, frame_->q) <= .04 &&
-           (confirmed_write_ || maxabs(frame_->dq) <= .15);
+    // A stale IK target must never be reused. A confirmed, stationary hold
+    // with live tracking can still enter the separate return settling phase.
+    return !need_pair_ && confirmed_write_ && distance(sent_, frame_->q) <= .04 &&
+           ((source_ == "vision" && fresh(t, target_time_, gap)) || held(t));
 }
 bool Control::can_capture(double t) const {
     if (!following_ || mode_ != "vision" || !runtime_ready_ || !active(t) || !ready(t) ||
@@ -466,14 +478,14 @@ std::string Control::return_state() const {
         return path_->settling ? "settling" : "moving";
     if (reason_ == "vision_home")
         return "completed";
-    if (reason_ == "vision_return_unsettled")
-        return "unsettled";
-    if (reason_ == "vision_return_rejected")
-        return "rejected";
-    if (reason_ == "vision_return_cancelled")
-        return "cancelled";
-    if (reason_ == "vision_return_interrupted")
+    if (reason_ == "return_timeout")
+        return "timeout";
+    if (reason_ == "vision_return_interrupted") {
+        const std::string cause = return_interruption_ ? return_interruption_ : "";
+        if (cause == "unsettled" || cause == "cancelled" || cause == "hand_unconfirmed" || cause == "hand_lost")
+            return cause;
         return "interrupted";
+    }
     return "idle";
 }
 Json Control::status(double t) {
@@ -523,7 +535,9 @@ Json Control::status(double t) {
         {"home_available", bool(home_)},
         {"home_custom", custom_home_},
         {"can_set_home", can_capture(t)},
-        {"can_pause_home", can_home(t)},
+        {"can_pause_home", home_ && can_return(t, *home_)},
+        {"can_pause_sides", can_return(t, sides_pose)},
+        {"can_pause_model", can_return(t, model_pose, true)},
         {"hold_error_rad", holding ? Json(error.rad) : Json(nullptr)},
         {"hold_error_joint", error.name()},
         {"hold_error_limit_rad", hold_error_limit},
@@ -757,7 +771,9 @@ void Control::hand_feedback(const std::optional<Hands> &measured, double t) {
         measured_hands_.reset();
         hand_feedback_at_ = -INFINITY;
         // Revoke before a 250 Hz repeat can publish either half of an old pair.
-        if (mode_ == "api" && target_ && target_->hands && (preset_ || playback_))
+        if (path_ && path_->open_hands)
+            interrupt_return(t, "hand_lost");
+        else if (mode_ == "api" && target_ && target_->hands && (preset_ || playback_))
             change(stop_only_ ? "vision" : "api", "hand_feedback_expired", t);
     }
 }
@@ -1066,7 +1082,7 @@ bool Control::command(const std::string &verb, Id e, Id sample, double t, bool r
         return false;
     if (verb == "CMD_PAUSE") {
         if (path_)
-            change("vision", "vision_return_cancelled", t);
+            interrupt_return(t, "cancelled");
         else if (following_ || (return_state() == "idle" && reason_ != "vision_stop"))
             change("vision", "vision_stop", t);
         xr_ = -INFINITY;
@@ -1128,20 +1144,20 @@ bool Control::command(const std::string &verb, Id e, Id sample, double t, bool r
         }
         return following_;
     }
-    if (verb == "CMD_PAUSE_HOME" && !path_) {
-        if (!current)
+    if (verb == "CMD_PAUSE_HOME" || verb == "CMD_PAUSE_MODEL" || verb == "CMD_PAUSE_SIDES") {
+        const bool saved = verb == "CMD_PAUSE_HOME";
+        const bool model = verb == "CMD_PAUSE_MODEL";
+        if (!current || recording || (saved && !home_))
             return false;
-        if (recording || !can_home(t)) {
-            if (!following_)
-                return false;
-            change("vision", "vision_return_rejected", t);
-            xr_ = -INFINITY;
+        const Arm &goal = saved ? *home_ : (model ? model_pose : sides_pose);
+        // A stale tap is not a pause. Only accepting a complete trajectory
+        // may revoke the current tracking writer and advance the epoch.
+        if (!can_return(t, goal, model))
             return false;
-        }
-        if (!following_)
-            blend_ = api_support_ ? published_support_ :
-                     (reason_ == "vision_home" && custom_home_ ? 1. : interrupted_support_);
-        Path path{sent_, *home_, duration(), blend_};
+        blend_ = published_support_;
+        Path path{sent_, goal, return_duration(goal, model), blend_};
+        path.open_hands = model;
+        path.goal_support = vision_sdk_ ? 0. : (!saved || custom_home_ ? 1. : blend_);
         change("vision", "vision_return", t);
         if (mode_ != "vision")
             return false;
@@ -1250,7 +1266,7 @@ bool Control::permits(const Output &c, double t) {
     if (c.source == "api")
         return mode_ == "api" && target_ && c.api_sample == used_sample_;
     if (c.source == "return")
-        return bool(path_);
+        return path_ && (!c.hands || (path_->open_hands && measured_hands_ && fresh(t, hand_feedback_at_, .15)));
     return c.source == "hold";
 }
 Output Control::output(double t) {
@@ -1303,10 +1319,11 @@ Output Control::output(double t) {
         auto &p = *path_;
         if (p.settling) {
             if (t - since_ >= .7) {
-                change("vision", "vision_return_unsettled", t);
+                interrupt_return(t, "unsettled");
                 xr_ = -INFINITY;
                 o.epoch = epoch_;
                 o.q = *hold_;
+                o.gravity_scale = interrupted_support_;
                 return o;
             }
             if (source_ != "return" || xr_ <= since_ || distance(frame_->q, p.origin) > .04 ||
@@ -1317,6 +1334,10 @@ Output Control::output(double t) {
             else if (frame_->stamp - p.settled >= .12) {
                 p.settled = -INFINITY;
                 p.settling = false;
+                if (p.open_hands) {
+                    p.initial_hands = *measured_hands_;
+                    sent_hands_ = p.initial_hands;
+                }
             }
             o.q = p.origin;
             o.source = "return";
@@ -1328,20 +1349,33 @@ Output Control::output(double t) {
         const double u = p.elapsed / p.duration;
         o.source = "return";
         const double ease = (1 - u) * (1 - u) * (1 + 2 * u);
-        o.gravity_scale = blend_ * ease + (custom_home_ ? 1 - ease : 0.);
+        o.gravity_scale = blend_ * ease + p.goal_support * (1 - ease);
+        const double b = std::clamp(u * u * u * (10 + u * (6 * u - 15)), 0., 1.);
+        if (p.open_hands) {
+            o.hands.emplace();
+            for (size_t side = 0; side < 2; ++side)
+                for (size_t j = 0; j < 6; ++j)
+                    (*o.hands)[side][j] = std::max((1 - b) * p.initial_hands[side][j],
+                                                    (*sent_hands_)[side][j] - dt * api_hand_speed);
+        }
         if (u < 1) {
-            double b = std::clamp(u * u * u * (10 + u * (6 * u - 15)), 0., 1.);
             for (size_t i = 0; i < 14; i++)
                 o.q[i] = p.origin[i] + b * (p.goal[i] - p.origin[i]);
         } else {
             o.q = p.goal;
             if (distance(sent_, p.goal) > 1e-6 || distance(frame_->q, p.goal) > .04 ||
-                maxabs(frame_->dq) > .15)
+                maxabs(frame_->dq) > .15 || (p.open_hands && !reset_confirmed(t)))
                 p.settled = -INFINITY;
             else if (!std::isfinite(p.settled))
                 p.settled = frame_->stamp;
             else if (frame_->stamp - p.settled >= .12) {
                 hold_ = p.goal;
+                interrupted_support_ = o.gravity_scale;
+                if (p.open_hands) {
+                    model_reset_pending_ = model_pose_warning_ = false;
+                    o.hands.reset();
+                    sent_hands_.reset();
+                }
                 path_.reset();
                 reason_ = "vision_home";
                 history_.clear();
@@ -1533,12 +1567,10 @@ bool Control::step(const Frame &input, double t, const Writer &emit) {
     published_support_ = o.gravity_scale;
     sent_ = o.q;
     source_ = o.source;
-    if (source_ == "api" && o.hands && (preset_ || playback_))
+    if (o.hands && ((source_ == "api" && (preset_ || playback_)) || source_ == "return"))
         sent_hands_ = o.hands;
     if (source_ == "return" && path_)
         path_->support = o.gravity_scale;
-    if (source_ == "hold" && reason_ == "vision_home" && custom_home_)
-        hold_effort_ = o.effort;
     if ((mode_ == "vision" || mode_ == "api") && !history_.empty() && history_.back().id == sample_)
         history_.back().held = held(t);
     if (source_ == "vision") {

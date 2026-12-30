@@ -226,7 +226,9 @@ class Control {
     struct Path {
         Arm origin, goal;
         double duration, support, elapsed = 0, settled = -INFINITY;
-        bool settling = true;
+        bool settling = true, open_hands = false;
+        Hands initial_hands{};
+        double goal_support = 0;
         Id head_ms = 0;
         double clock_offset = INFINITY;
     };
@@ -293,8 +295,8 @@ class Control {
     bool can_resume(double) const;
     bool can_restart(double) const;
     bool reserve(double);
-    bool can_home(double) const;
-    double duration() const;
+    bool can_return(double now, const Arm &goal, bool open_hands = false) const;
+    double return_duration(const Arm &goal, bool open_hands) const;
     std::string return_state() const;
     Output output(double);
     bool reset_confirmed(double now) const;

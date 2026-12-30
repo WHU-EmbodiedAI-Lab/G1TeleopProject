@@ -409,7 +409,8 @@ class Dds final : public Device {
             trace.late_completion = true;
             return false;
         }
-        if (out.hands && (out.source == "vision" || out.source == "api" || out.source == "manual") &&
+        if (out.hands && (out.source == "vision" || out.source == "api" || out.source == "manual" ||
+                          out.source == "return") &&
             t - last_hand >= .01) {
             // Leave room for the first DDS call (10 ms maximum blocking time) before
             // committing to the pair. A partial publication still requires a stop.
