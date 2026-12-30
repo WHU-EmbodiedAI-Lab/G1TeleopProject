@@ -140,7 +140,7 @@ struct ReturnGateCheck {
         stopped.reset()
         precondition(stopped.unconfirmedReturnEpoch(at: 2.12) == nil)
 
-        for outcome in ["rejected", "cancelled", "unsettled"] {
+        for outcome in ["rejected", "cancelled", "unsettled", "hand_unconfirmed", "hand_lost", "timeout"] {
             var denied = waiting
             observe(&denied, try heartbeat(33, 6, [
                 "RETURN_STATE": outcome, "START": false, "TRACKING_FRESH": false,
@@ -295,7 +295,71 @@ struct ReturnGateCheck {
         precondition(gate.beginReturnUpload(now: 1.62, connection: 4) && gate.returnHead == nil)
     }
 
+    static func checkPresetReturns() throws {
+        let client = RobotClient(host: "192.0.2.1", port: 8099)
+        let common: [String: Any] = [
+            "CAN_PAUSE_HOME": false, "HOME_AVAILABLE": false, "CAN_SET_HOME": false,
+            "CAN_PAUSE_SIDES": true, "CAN_PAUSE_MODEL": true,
+            "RETURN_HEAD_SUPPORTED": true, "RUNTIME_ID": 74,
+        ]
+        for held in [false, true] {
+            var base = VisionGate()
+            let initial = common.merging(["START": false, "HOLD_CONFIRMED": true]) { _, v in v }
+            observe(&base, try heartbeat(11, 1, initial), 1)
+            precondition(base.prepare(now: 1.01, generation: 7))
+            observe(&base, try heartbeat(11, 2, initial), 1.1)
+            if !held {
+                precondition(base.requestOnce(now: 1.11, hands: true, generation: 7) != nil)
+                observe(&base, try heartbeat(12, 3, common), 1.2)
+            }
+            let epoch = held ? 11 : 12
+            let sample = held ? 2 : 3
+            precondition(!base.canReturn(1.21) && base.supportsPresets)
+            precondition(base.returnIdentity(endpoint: 4) == RuntimeIdentity(endpointRevision: 4, runtimeID: 74, epoch: epoch))
+            for pose in [ReturnPose.model, .sides] {
+                var gate = base
+                let command = gate.requestReturnOnce(now: 1.21, hands: true, generation: 7, pose: pose)!
+                let req = try client.makeRequest(command.path, method: command.method, timeout: 0.4)
+                let token = pose == .model ? "CMD_PAUSE_MODEL" : "CMD_PAUSE_SIDES"
+                precondition(req.httpMethod == "POST" && req.httpBody == nil)
+                precondition(req.url?.query == "c=\(token).\(epoch).\(sample)")
+                precondition(gate.requestReturnOnce(now: 1.22, hands: true, generation: 7, pose: pose) == nil)
+                precondition(gate.beginReturnUpload(now: 1.22, connection: 8))
+                precondition(gate.needsHandStream && gate.permitsReturnHead(now: 1.23, connection: 8))
+                // A pre-acceptance poll must not starve the live hand stream.
+                observe(&gate, try heartbeat(epoch, 4, held ? initial : common), 1.26)
+                precondition(gate.needsHandStream && gate.requestedPose == pose)
+                var refused = gate
+                precondition(refused.declineReturn(now: 1.27, hands: true, generation: 7))
+                precondition(refused.stage == base.stage && refused.returnHead == nil)
+                precondition(refused.needsHandStream && !refused.returnRequested)
+                var stale = gate
+                precondition(!stale.declineReturn(now: 1.27, hands: true, generation: 9))
+                stale.reset()
+                precondition(!stale.declineReturn(now: 1.29, hands: true, generation: 7))
+                if held {
+                    gate.acknowledgeReturn()
+                    precondition(!gate.needsHandStream && gate.permitsReturnHead(now: 1.27, connection: 8))
+                }
+                let moving = common.merging(["START": false, "RETURNING": true]) { _, v in v }
+                observe(&gate, try heartbeat(epoch + 1, 5, moving), 1.3)
+                precondition(gate.stage == .returning && !gate.needsHandStream)
+                precondition(gate.permitsReturnHead(now: 1.31, connection: 8))
+                precondition(!gate.declineReturn(now: 1.31, hands: true, generation: 7))
+                precondition(!gate.permitsReturnHead(now: 1.32, connection: 9))
+            }
+            for change in [["CAN_PAUSE_MODEL": false], ["RECORD_RUNNING": true], ["HOME_SAVING": true]] {
+                var denied = base
+                let fields = (held ? initial : common).merging(change) { _, v in v }
+                observe(&denied, try heartbeat(epoch, 4, fields), 1.3)
+                precondition(!denied.canReturn(1.31, pose: .model))
+                precondition(denied.canReturn(1.31, pose: .sides) == (change["CAN_PAUSE_MODEL"] == false))
+            }
+        }
+    }
+
     static func main() throws {
+        try checkPresetReturns()
         try checkHeadReturn()
         try checkInterruptedReturn()
         try checkHoldReturnAndFrameGap()
@@ -317,6 +381,7 @@ struct ReturnGateCheck {
         observe(&gate, active, 1.3)
         precondition(gate.canReturn(1.3) && !gate.canReturn(1.8))
         let following = gate
+        precondition(!gate.supportsPresets && !gate.canReturn(1.3, pose: .model) && !gate.canReturn(1.3, pose: .sides))
         try checkReturnOutcomes(following, generation: generation)
         for hb in [
             try heartbeat(32, 5, legacy: true),

@@ -282,6 +282,66 @@ struct ReturnHomeButton: View {
     }
 }
 
+/// Inline confirmation also works in a RealityView attachment. Keep Pause
+/// and Emergency Stop reachable while the operator verifies the path.
+struct PresetReturnControls: View {
+    @Environment(TeleopModel.self) private var model
+    private struct Confirmation {
+        let pose: ReturnPose
+        let identity: RuntimeIdentity
+    }
+    @State private var confirmation: Confirmation?
+
+    var body: some View {
+        let identity = model.presetIdentity
+        Group {
+            if let confirmation, confirmation.identity == identity {
+                let opensHands = confirmation.pose == .model
+                VStack(alignment: .leading, spacing: 6) {
+                    Label(opensHands ? "双臂移到胸前并张开双手。请确认手中无物，路径无障碍。"
+                                     : "双臂垂放到身体两侧，不松手、不断电。请确认路径无障碍。",
+                          systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 12) {
+                        Button("取消", role: .cancel) { self.confirmation = nil }
+                        Button(opensHands ? "确认张手并摆位" : "确认垂臂两侧") {
+                            self.confirmation = nil
+                            model.pauseAndReturn(confirmation.pose, confirmed: confirmation.identity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .disabled(!model.canReturn(confirmation.pose))
+                    }
+                }
+            } else {
+                HStack(spacing: 12) {
+                    Button {
+                        if let identity { confirmation = Confirmation(pose: .model, identity: identity) }
+                    } label: {
+                        Label(ReturnPose.model.title, systemImage: "hand.raised.fingers.spread")
+                    }
+                    .disabled(!model.canReturn(.model))
+                    .accessibilityHint("双臂移到胸前并张开双手。需要再次确认。")
+                    Button {
+                        if let identity { confirmation = Confirmation(pose: .sides, identity: identity) }
+                    } label: {
+                        Label(ReturnPose.sides.title, systemImage: "figure.stand")
+                    }
+                    .disabled(!model.canReturn(.sides))
+                    .accessibilityHint("双臂移到身体两侧，不松手、不断电。需要再次确认。")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.blue)
+            }
+        }
+        .onChange(of: identity) { _, current in
+            if current != confirmation?.identity { confirmation = nil }
+        }
+    }
+}
+
 struct HomeControls: View {
     var body: some View {
         HStack(spacing: 10) {
@@ -415,6 +475,10 @@ struct ImmersivePanel: View {
                 .font(.callout)
             } else if following {
                 followToolbar
+                if model.showReturnPresets { PresetReturnControls().font(.callout) }
+                if !showDetails && !model.robotMessage.isEmpty {
+                    Text(model.robotMessage).font(.caption).foregroundStyle(.orange)
+                }
                 if showDetails {
                     HStack {
                         metrics
@@ -527,6 +591,7 @@ struct ImmersivePanel: View {
                 Spacer(minLength: 0)
                 metrics
             }
+            if model.showReturnPresets { PresetReturnControls() }
         }
         .font(.callout)
     }
