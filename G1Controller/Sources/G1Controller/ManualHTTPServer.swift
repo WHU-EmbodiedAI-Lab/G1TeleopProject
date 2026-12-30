@@ -107,6 +107,15 @@ import Security
     }
 }
 
+extension ManualHTTPServer {
+    // The loopback listener and PC2 transport must accept the same command paths.
+    nonisolated static func isCommand(_ path: String) -> Bool {
+        ["mode", "retake", "joint", "target", "move", "jog", "deepseek",
+         "keepalive", "vla", "pose", "hold", "stop", "estop"]
+            .contains { path == "/v1/manual/" + $0 }
+    }
+}
+
 /// One bounded HTTP/1.1 request per loopback connection. Only the PC2 manual
 /// controller interprets command fields and checks the current control epoch.
 private enum ManualRequest: Error {
@@ -128,9 +137,7 @@ private enum ManualRequest: Error {
         let path = parts[1]
         let status = path == "/v1/manual/status"
         let stop = path == "/v1/manual/stop" || path == "/v1/manual/estop"
-        let command = stop || ["/v1/manual/mode", "/v1/manual/retake", "/v1/manual/joint",
-                               "/v1/manual/vla", "/v1/manual/pose", "/v1/manual/hold",
-                               "/v1/manual/move", "/v1/manual/jog", "/v1/manual/keepalive"].contains(path)
+        let command = ManualHTTPServer.isCommand(path)
         guard (parts[0] == "GET" && status) || (parts[0] == "POST" && command) else { throw invalid }
         var headers: [String: String] = [:]
         for line in lines.dropFirst() {

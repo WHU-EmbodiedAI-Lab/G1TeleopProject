@@ -10,16 +10,17 @@ import SwiftUI
     @State private var forward = "0"
     @State private var left = "0"
     @State private var degrees = "0"
-    @AppStorage("g1.manual.speedMS") private var speed = ManualDriveSpeed().linear
-    @AppStorage("g1.manual.turnDegS") private var turnSpeed = ManualDriveSpeed().turn
+    @State private var instruction = ""
+    @AppStorage(ManualDriveLimits.travelKey) private var maxTravel = ManualDriveLimits.defaultTravel
+    @AppStorage(ManualDriveLimits.linearKey) private var speed = ManualDriveSpeed().linear
+    @AppStorage(ManualDriveLimits.turnKey) private var turnSpeed = ManualDriveSpeed().turn
     @FocusState private var editing: Axis?
-    private enum Axis { case forward, left, turn }
+    private enum Axis { case forward, left, turn, instruction }
 
     private var state: ManualStatus? { manual.connected ? manual.status : nil }
     private var ready: Bool {
         guard enabled, scenePhase == .active, let state else { return false }
-        return state.mode == "mobile" && state.ready && state.mobileReady && !state.switching &&
-               !state.locked && !manual.externalOwner && !manual.busy
+        return state.canDriveBase && !manual.externalOwner && !manual.busy
     }
     private var canJog: Bool {
         guard ready, let state, state.jogSupported == true else { return false }
@@ -28,12 +29,15 @@ import SwiftUI
     private var canPosition: Bool {
         ready && !manual.jogging && state?.moving == false && state?.jogging != true
     }
-    private var positioning: Bool { state?.moving == true && state?.jogging != true }
+    private var positioning: Bool { state?.moving == true && state?.jogging != true && state?.headFollow != true }
+    private var canHold: Bool { !manual.externalOwner && (positioning || state?.deepSeekBusy == true || state?.headFollow == true) }
     private var speedLimit: Double { min(0.30, max(0.06, state?.maxSpeedMS ?? 0.30)) }
     private var turnLimit: Double { min(35, max(7, state?.maxTurnDegS ?? 35)) }
+    private var limits: ManualDriveLimits {
+        ManualDriveLimits(linear: speed, turn: turnSpeed, travel: maxTravel)
+    }
     private var selectedSpeed: ManualDriveSpeed {
-        ManualDriveSpeed(linear: min(speedLimit, max(0.06, (speed * 100).rounded() / 100)),
-                         turn: min(turnLimit, max(7, turnSpeed.rounded())))
+        ManualDriveSpeed(linear: min(speedLimit, limits.speed.linear), turn: min(turnLimit, limits.speed.turn))
     }
     private var target: (forward: Double, left: Double, yaw: Double)? {
         guard let x = Double(forward), let y = Double(left), let yaw = Double(degrees),
@@ -58,7 +62,15 @@ import SwiftUI
                             Text("等待里程计反馈")
                         }
                     }.foregroundStyle(.secondary)
-                    if let state { waistStatus(state) }
+                    if let state {
+                        if state.mode == "sport" {
+                            StatusDot("原厂步态控制全身 · 关节只读", state.gaitReady ? .green : .secondary)
+                        } else if state.headFollow == true {
+                            StatusDot("头显正在控制移动和转向 · 可随时急停", .orange)
+                        } else {
+                            waistStatus(state)
+                        }
+                    }
                     if state?.speedControl == true {
                         speedControls
                     } else if state != nil {
@@ -69,6 +81,10 @@ import SwiftUI
                         directions
                         Divider()
                         positioningControls
+                    }
+                    if let state, state.controlsGait {
+                        Divider()
+                        deepSeekControls(state)
                     }
                 }
             }
@@ -124,7 +140,7 @@ import SwiftUI
                 Text(String(format: "%.2f m/s", selectedSpeed.linear))
                     .frame(minWidth: 66, alignment: .trailing)
             }
-            .help(String(format: "键盘、按住按钮和定距移动共用此速度。横移上限约 %.2f m/s。", selectedSpeed.linear * 2 / 3))
+            .help(String(format: "点动、定距和 DeepSeek 共用此速度。横移上限约 %.2f m/s。", selectedSpeed.linear * 2 / 3))
             Divider().frame(height: 18)
             HStack(spacing: 8) {
                 Slider(value: Binding(get: { selectedSpeed.turn }, set: { turnSpeed = $0 }),
@@ -132,10 +148,10 @@ import SwiftUI
                 Text(String(format: "%.0f°/s", selectedSpeed.turn))
                     .frame(minWidth: 52, alignment: .trailing)
             }
-            .help("按住 Q、E 或转向按钮，以及执行指定转角时的速度上限。")
+            .help("点动、定距和 DeepSeek 共用此转向速度上限。")
         }
         .font(.callout).monospacedDigit()
-        .disabled(manual.jogging || state?.moving == true || manual.busy || manual.externalOwner || state?.switching == true)
+        .disabled(!canPosition)
     }
 
     private var directions: some View {
@@ -145,12 +161,12 @@ import SwiftUI
                 Spacer(minLength: 2)
                 Button {
                     input.cancel()
-                    if positioning && !manual.externalOwner { manual.holdPose() }
+                    if canHold { manual.holdPose() }
                 } label: {
                     Label("停止移动", systemImage: "stop.fill")
                 }
                 .controlSize(.small)
-                .disabled(manual.externalOwner || (!manual.jogging && !positioning))
+                .disabled(!manual.jogging && !canHold)
             }
             HStack(spacing: 6) {
                 direction(.turnLeft)
@@ -169,10 +185,14 @@ import SwiftUI
                     Text("其他客户端正在控制，本面板只读。")
                 } else if state?.jogSupported != true {
                     Text("请更新 PC2 以启用键盘、方向键和横移。")
-                } else if state?.mode != "mobile" || state?.ready != true {
-                    Text("进入移动 + 上肢且控制就绪后可用。")
+                } else if state?.headFollow == true {
+                    Text("头显正在控制移动。")
+                } else if state?.deepSeekBusy == true {
+                    Text("DeepSeek 处理中，可点「停止移动」取消。")
+                } else if state?.gaitReady != true {
+                    Text("进入移动 + 上肢或全身运动控制后可用。")
                 } else if editing != nil {
-                    Text("正在编辑数值。按回车退出编辑后可用键盘。")
+                    Text("正在编辑。按回车退出编辑后可用键盘。")
                 } else {
                     Text("键盘可组合方向，或按住上方按钮。")
                 }
@@ -228,6 +248,45 @@ import SwiftUI
                 Label("执行移动", systemImage: "location.fill").frame(maxWidth: .infinity)
             }.buttonStyle(.borderedProminent).disabled(!canPosition || target == nil)
         }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func deepSeekControls(_ state: ManualStatus) -> some View {
+        let distance = limits.maxTravel
+        let command = DeepSeekCommand(instruction: instruction, speed: selectedSpeed, maxTravel: distance)
+        let available = canPosition && state.canRequestDeepSeek
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("DeepSeek 单次移动", systemImage: "text.bubble").font(.subheadline.weight(.medium))
+                Spacer()
+                Text(String(format: "限速  %.2f m/s  ·  %.0f°/s", selectedSpeed.linear, selectedSpeed.turn))
+                Divider().frame(height: 16)
+                Slider(value: Binding(get: { distance }, set: { maxTravel = $0 }),
+                       in: 0.05...1, step: 0.05) { Text("单次限距") }
+                    .frame(maxWidth: 240).disabled(!available)
+                Text(String(format: "%.2f m", distance)).frame(minWidth: 52)
+            }.font(.callout).monospacedDigit()
+            HStack {
+                TextField("例如，向前移动 10 厘米，再左转 15 度", text: $instruction)
+                    .textFieldStyle(.roundedBorder).focused($editing, equals: .instruction)
+                    .disabled(!available).onSubmit { editing = nil }
+                Button("发送并执行一次") {
+                    guard available else { return }
+                    manual.sendDeepSeek(command, epoch: state.epoch)
+                    instruction = ""
+                    editing = nil
+                }
+                .disabled(!available || command.fields(for: state) == nil)
+                Button("取消并停步", role: .destructive) { manual.holdPose() }
+                    .disabled(manual.externalOwner || !state.deepSeekBusy)
+            }
+            HStack {
+                Text(instruction.utf8.count > 512 ? "指令超过 512 字节，请缩短。" : state.deepSeekNotice)
+                Spacer(minLength: 0)
+                if let travel = state.travelM, state.deepseekState == "moving" || state.deepseekState == "travel_limit" {
+                    Text(String(format: "本次已移动 %.2f m", travel)).monospacedDigit()
+                }
+            }.font(.caption).foregroundStyle(.secondary)
+        }
     }
 
     private func field(_ title: String, _ axis: Axis, _ value: Binding<String>) -> some View {

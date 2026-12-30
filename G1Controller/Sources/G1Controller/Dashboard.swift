@@ -312,6 +312,7 @@ struct TelemetryPanel: View {
         guard let s=state else { return StatusDot("未知",.secondary) }
         if s.trackingHold == true { return StatusDot("跟随暂停",.orange) }
         guard s.visionOnline else { return StatusDot("无追踪",.secondary) }
+        if s.headFollow == true { return StatusDot("跟随移动",.orange) }
         if s.visionFollowing && s.trackingRecovery == true { return StatusDot("恢复跟随中",.orange) }
         return StatusDot(s.visionFollowing ? "跟随中" : "追踪在线",.green)
     }

@@ -3,15 +3,15 @@ import SwiftUI
 struct N17Panel: View {
     @EnvironmentObject var app: Console
     @ObservedObject var manual: ManualController
-    @State private var mobilePoseConfirmation: UInt64?
+    @State private var manualPoseConfirmation: UInt64?
     @Environment(\.scenePhase) private var scenePhase
     private var state: Snapshot? { app.snapshot }
     private var hardware: ManualStatus? { manual.connected ? manual.status : nil }
-    private var mobileSession: Bool {
-        hardware?.mode == "mobile" && !manual.externalOwner && state?.mode == .manual
+    private var upperSession: Bool {
+        hardware?.controlsUpper == true && !manual.externalOwner && state?.mode == .manual
     }
     private var useGait: Bool {
-        if app.mobileVlaBusy { return true }
+        if app.manualVlaBusy { return true }
         guard let s = state, !s.simulation, !app.vlaBusy else { return false }
         if s.mode == .manual || hardware?.inSession == true { return true }
         guard s.runtimeReady == false, !s.locked, s.activationPending != true else { return false }
@@ -22,9 +22,9 @@ struct N17Panel: View {
     var body: some View {
         VStack(spacing: 12) {
             controlCard
-            if mobileSession, let h = hardware {
-                ManualMovementPanel(manual: manual, enabled: h.waistHold == true && !h.locked &&
-                                    h.modelPositioning != true && mobilePoseConfirmation == nil,
+            if let h = hardware, h.controlsGait, !manual.externalOwner, state?.mode == .manual {
+                ManualMovementPanel(manual: manual, enabled: h.gaitReady &&
+                                    h.modelPositioning != true && manualPoseConfirmation == nil,
                                     compact: true)
                     .id(h.epoch)
             }
@@ -45,12 +45,12 @@ struct N17Panel: View {
                 } else {
                     HStack(spacing: 8) {
                         VlaTaskPicker()
-                            .disabled(hardware?.modelPositioning == true || mobilePoseConfirmation != nil)
+                            .disabled(hardware?.modelPositioning == true || manualPoseConfirmation != nil)
                         Button { app.page = .vlaTasks } label: {
                             Label("配置任务", systemImage: "slider.horizontal.3")
                         }
-                        .disabled(mobileSession || app.vlaBusy)
-                        .help(mobileSession ? "退出上肢接管后可编辑任务" : "查看任务和两端模型目录")
+                        .disabled(upperSession || app.vlaBusy)
+                        .help(upperSession ? "退出上肢接管后可编辑任务" : "查看任务和两端模型目录")
                     }
                     if let task = app.taskCatalog.selected {
                         Label(task.target.title + (task.side == .left ? " · 左手" : " · 右手"),
@@ -92,8 +92,8 @@ struct N17Panel: View {
                         }
                     }
                     if useGait {
-                        if mobileSession || app.mobileVlaBusy {
-                            MobileVlaPanel(manual: manual, poseConfirmation: $mobilePoseConfirmation,
+                        if upperSession || app.manualVlaBusy {
+                            ManualVlaPanel(manual: manual, poseConfirmation: $manualPoseConfirmation,
                                            dragging: false, compact: true)
                         }
                     } else {
@@ -106,9 +106,9 @@ struct N17Panel: View {
                 }
             }
         }
-        .onChange(of: hardware?.epoch) { _, _ in mobilePoseConfirmation = nil }
-        .onChange(of: scenePhase) { _, phase in if phase != .active { mobilePoseConfirmation = nil } }
-        .onDisappear { app.cancelPoseConfirmation(); mobilePoseConfirmation = nil }
+        .onChange(of: hardware?.epoch) { _, _ in manualPoseConfirmation = nil }
+        .onChange(of: scenePhase) { _, phase in if phase != .active { manualPoseConfirmation = nil } }
+        .onDisappear { app.cancelPoseConfirmation(); manualPoseConfirmation = nil }
     }
 
     @ViewBuilder private var gaitHandover: some View {
@@ -119,24 +119,26 @@ struct N17Panel: View {
             Spacer()
             Button("手动控制") { app.page = .manual }
                 .buttonStyle(.link)
-                .disabled(h?.modelPositioning == true || mobilePoseConfirmation != nil)
+                .disabled(h?.modelPositioning == true || manualPoseConfirmation != nil)
         }
-        if mobileSession, let h {
+        if upperSession, let h {
             HStack {
-                StatusDot(h.waistHold == true ? "移动 + 上肢 · 腰部持位" : "正在接管上肢",
-                          h.waistHold == true ? .green : .orange)
+                StatusDot(upperStatus(h), h.ready && !h.lowLevel ? .green : .orange)
                 Spacer()
                 Button(h.modelPositioning == true ? "停止摆位" : "退出接管") {
                     if h.modelPositioning == true { manual.holdPose() }
                     else { app.requestManualExit() }
                 }
-                .disabled(app.vlaBusy || manual.busy || h.switching || mobilePoseConfirmation != nil)
+                .disabled(app.vlaBusy || manual.busy || h.switching || manualPoseConfirmation != nil)
                 .help(h.modelPositioning == true ? "停止摆位并保持当前接管" : "交还上肢控制权，手臂可能下落")
             }
             if h.modelPositioning == true || h.poseInterrupted {
                 Text(h.detail).font(.callout).foregroundStyle(.orange)
             }
-        } else if !app.mobileVlaBusy {
+        } else if h?.mode == "sport" {
+            Text("全身运动控制由原厂步态接管。请先切换到可控制上肢的模式，再启动 VLA。")
+                .font(.callout).foregroundStyle(.secondary)
+        } else if !app.manualVlaBusy {
             let issue = manual.dashboardMobileIssue
             if h?.mode == "off" && h?.fsm == 501 && !manual.externalOwner {
                 Button {
@@ -156,6 +158,14 @@ struct N17Panel: View {
             Text(manual.message).font(.callout).foregroundStyle(.orange)
                 .fixedSize(horizontal: false, vertical: true)
         }
+    }
+
+    private func upperStatus(_ h: ManualStatus) -> String {
+        if h.visionFollowing == true { return "Vision Pro 正在遥操" }
+        if !h.ready { return "正在接管上肢" }
+        if h.mode == "full" { return "全身控制 · 无步态平衡" }
+        if h.mode == "upper" { return "仅上肢" }
+        return h.waistHold == true ? "移动 + 上肢 · 腰部持位" : "等待腰部持位"
     }
 
     @ViewBuilder private var lowLevelControls: some View {
@@ -324,23 +334,23 @@ private struct VlaPhaseDot: View {
 
 private struct VlaSessionButtons: View {
     @EnvironmentObject private var app: Console
-    var mobile = false
+    var manualSession = false
     var allowed = true
 
     var body: some View {
         HStack(spacing: 8) {
             if app.vlaBusy {
                 Button { app.stopN17() } label: {
-                    Label(app.vlaPhase == .stopping ? "停止中…" : mobile ? "停止 VLA" : "停止",
+                    Label(app.vlaPhase == .stopping ? "停止中…" : manualSession ? "停止 VLA" : "停止",
                           systemImage: "stop.fill")
-                        .frame(maxWidth: .infinity, minHeight: mobile ? 22 : 34)
+                        .frame(maxWidth: .infinity, minHeight: manualSession ? 22 : 34)
                 }
                 .disabled(app.vlaPhase == .stopping)
-                .help(mobile ? "停止上肢 VLA 并持位，移动仍由你控制。" : "停止当前 VLA")
+                .help(manualSession ? "停止上肢 VLA 并持位，保留手动接管。" : "停止当前 VLA")
             } else {
                 Button { app.startN17() } label: {
                     Label("启动", systemImage: "power")
-                        .frame(maxWidth: .infinity, minHeight: mobile ? 22 : 34)
+                        .frame(maxWidth: .infinity, minHeight: manualSession ? 22 : 34)
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(!allowed || app.launchIssue != nil)
@@ -348,7 +358,7 @@ private struct VlaSessionButtons: View {
             }
             Button { app.sendN17() } label: {
                 Label("发指令", systemImage: "paperplane.fill")
-                    .frame(maxWidth: .infinity, minHeight: mobile ? 22 : 34)
+                    .frame(maxWidth: .infinity, minHeight: manualSession ? 22 : 34)
             }
             .buttonStyle(.borderedProminent)
             .disabled(!allowed || !app.canSendN17)
@@ -373,9 +383,9 @@ private struct VlaDiagnostics: View {
     }
 }
 
-/// The mobile session stays visible and keeps its own base controls and lease.
-/// It must never expose the low-level arm activation or pose buttons.
-@MainActor struct MobileVlaPanel: View {
+/// A manual session owns the lease and controls the lower body, independent
+/// of any upper-body VLA grant. Never use the ordinary API pose buttons here.
+@MainActor struct ManualVlaPanel: View {
     @EnvironmentObject private var app: Console
     @ObservedObject var manual: ManualController
     @Binding var poseConfirmation: UInt64?
@@ -386,14 +396,14 @@ private struct VlaDiagnostics: View {
     private var task: VlaTask? { app.taskCatalog.selected }
     private var positioning: Bool { state?.modelPositioning == true }
     private var supportsPose: Bool {
-        state?.mode == "mobile" && app.uses12000Pose
+        state?.controlsUpper == true && app.uses12000Pose
     }
     private var canPose: Bool {
         supportsPose && !dragging && !app.vlaBusy && !positioning && !manual.externalOwner &&
             manual.canRequestModelPose
     }
     private var allowed: Bool {
-        guard let state, state.mobileVlaIssue == nil,
+        guard let state, state.manualVlaIssue == nil,
               !manual.busy, !manual.externalOwner, !dragging else { return false }
         return !positioning && poseConfirmation == nil
     }
@@ -402,7 +412,7 @@ private struct VlaDiagnostics: View {
         Group {
             if compact {
                 if supportsPose && !manual.externalOwner { modelPose }
-                VlaSessionButtons(mobile: true, allowed: allowed)
+                VlaSessionButtons(manualSession: true, allowed: allowed)
                 details
             } else {
                 Panel {
@@ -424,7 +434,7 @@ private struct VlaDiagnostics: View {
                             VlaTaskPicker()
                                 .disabled(manual.externalOwner || positioning || poseConfirmation != nil)
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                            VlaSessionButtons(mobile: true, allowed: allowed).frame(width: 226)
+                            VlaSessionButtons(manualSession: true, allowed: allowed).frame(width: 226)
                         }
                         if let task, !manual.externalOwner {
                             let prompt = app.vlaPrompt ?? task.trimmedInstruction
@@ -448,7 +458,7 @@ private struct VlaDiagnostics: View {
     }
 
     @ViewBuilder private var details: some View {
-        if supportsPose, let notice = state?.poseNotice(compareStart: app.compareMobileStartPose) {
+        if supportsPose, let notice = state?.poseNotice(compareStart: app.compareManualStartPose) {
             Label(notice, systemImage: "exclamationmark.triangle")
                 .font(.callout).foregroundStyle(.orange)
                 .fixedSize(horizontal: false, vertical: true)
@@ -461,16 +471,20 @@ private struct VlaDiagnostics: View {
     }
 
     private var guidance: String {
-        guard let state, state.mode == "mobile" else { return "切入「移动 + 上肢」后，可在这里启动 VLA。" }
+        guard let state, state.controlsUpper else { return "请先接管上肢。" }
+        if state.visionFollowing == true { return "请先在 Vision Pro 暂停跟随，再启动 VLA。" }
         if manual.externalOwner { return "外部会话正在控制机器人，当前面板只读。" }
         if state.hasFingerFault { return "故障期间无法启动 VLA 或摆位。其他可用关节仍可手动调节，旧指令不会自动恢复。" }
-        if state.vlaSupported != true { return "当前机载服务不支持在移动模式下使用 VLA，请更新 PC2。" }
+        if state.vlaSupported != true { return "当前机载服务不支持上肢 VLA，请更新 PC2。" }
         switch app.vlaPhase {
         case .idle: return app.launchIssue ?? "启动只加载模型。发指令后，VLA 将控制上肢。"
         case .checking, .loading: return "正在准备模型，尚未向上肢发送动作。"
         case .ready: return app.launchIssue ?? "请核对指令和现场，确认双臂活动范围安全后再发指令。"
         case .sending: return "正在复核上肢控制权和关节反馈。"
         case .executing:
+            if !state.controlsGait {
+                return state.vlaActive == true ? "VLA 正在控制双臂和双手。" : "等待模型动作。"
+            }
             return state.vlaActive == true
                 ? "VLA 正在控制上肢。你仍可用 WASD 移动、Q 和 E 转向，或执行定距移动。"
                 : "等待模型动作。移动和转向仍由你控制。"

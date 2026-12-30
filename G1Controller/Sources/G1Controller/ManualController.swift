@@ -48,6 +48,25 @@ struct ManualStatus: Decodable {
     let waistHold: Bool?
     let waistErrorDeg: Double?
     let vlaSupported, vlaEnabled, vlaActive: Bool?
+    let upperSupported, upperReady, sportSupported, visionFollowing, headFollow: Bool?
+    let deepseekAvailable, deepseekPending: Bool?
+    let deepseekState: String?
+    let travelM: Double?
+    static let upperModes = ["upper", "mobile", "full"]
+    static let gaitModes = ["mobile", "sport"]
+    var controlsUpper: Bool { Self.upperModes.contains(mode) }
+    var controlsGait: Bool { Self.gaitModes.contains(mode) }
+    var deepSeekBusy: Bool {
+        deepseekPending == true || deepseekState == "pending" || deepseekState == "moving"
+    }
+    var gaitReady: Bool {
+        controlsGait && ready && mobileReady && hardwareKnown && !lowLevel && !lowActive && !locked &&
+        !switching && modelPositioning != true && (mode == "sport" || waistHold == true)
+    }
+    var canDriveBase: Bool { gaitReady && headFollow != true && !deepSeekBusy }
+    var canRequestDeepSeek: Bool {
+        canDriveBase && !moving && jogging != true && deepseekAvailable == true && speedControl == true
+    }
     let modelPositioning, modelPositioned: Bool?
     let modelPoseReady, modelPoseWarning: Bool?
     let modelPoseSkipped: [Int]?
@@ -119,7 +138,7 @@ struct ManualStatus: Decodable {
         // The model normally leaves the initial pose as soon as it moves.
         // Once dispatched, only report a warning retained by PC2.
         if modelPoseWarning == true { return "摆位时部分关节未到位，可继续使用 VLA。" }
-        guard compareStart, vlaEnabled != true, vlaActive != true, mobileVlaIssue == nil,
+        guard compareStart, vlaEnabled != true, vlaActive != true, manualVlaIssue == nil,
               modelPoseReady != nil || modelPositioned != nil, !readyFor12000 else { return nil }
         let axis = modelPoseJoint.flatMap { (15...40).contains($0) ? jointName($0) : nil }
         return (axis ?? "双臂或双手") + "未到起始姿态，可继续使用 VLA。发指令后仍会检查首步偏差。"
@@ -151,16 +170,25 @@ struct ManualStatus: Decodable {
             : String(format: "行程偏差 %.1f%%，限值 %.1f%%", value * 100, limit * 100)
         return "关节跟踪异常 · " + jointName(id) + error + "。请检查是否受阻及反馈是否正常。"
     }
-    var mobileVlaIssue: String? {
-        guard mode == "mobile", !locked, !switching, !emergencyStopActive else {
-            return "请先接管「移动 + 上肢」。"
+    var manualVlaIssue: String? {
+        guard controlsUpper, !locked, !switching, !emergencyStopActive else {
+            return "请先接管「仅上肢」「移动 + 上肢」或「全身控制」。"
         }
-        guard vlaSupported == true else { return "PC2 尚不支持移动中的上肢 VLA。" }
+        guard visionFollowing != true, headFollow != true else { return "请先在 Vision Pro 暂停跟随。" }
+        guard vlaSupported == true, mode == "mobile" || upperSupported == true else {
+            return "当前 PC2 版本不支持此模式的上肢 VLA。"
+        }
         if hasFingerFault { return Self.explain("finger_fault") }
         if fingerStopSupported == nil { return "请先更新 PC2 控制服务和灵巧手驱动，再使用上肢 VLA。" }
         if modelPositioning == true { return "正在摆回模型起始姿态，请等待摆位完成。" }
-        guard ready, mobileReady, hardwareKnown, waistHold == true else {
-            return "请等待原厂步态和腰部三轴持位就绪。"
+        if mode == "mobile" {
+            guard gaitReady else { return "请等待原厂步态和腰部三轴持位就绪。" }
+        } else {
+            // Full control only holds the lower body in low-level mode.
+            let controllerReady = lowLevel ? lowActive : mode == "upper" && fsm == 501 && mobileReady
+            guard ready, hardwareKnown, upperReady == true, controllerReady else {
+                return "请等待上肢控制和关节反馈就绪。"
+            }
         }
         guard joints.count == 41, joints[15...].allSatisfy({ $0.actualDeg?.isFinite == true }) else {
             return "请等待双臂和双手的完整反馈。"
@@ -169,7 +197,7 @@ struct ManualStatus: Decodable {
         return nil
     }
     func confirmation(for requested: String) -> Confirmation {
-        if requested == "mobile" && !mobileReady { return .grounded }
+        if Self.gaitModes.contains(requested) && !mobileReady { return .grounded }
         if requested == "full" || (requested == "upper" && !lowLevel && fsm != 501) {
             return .suspended
         }
@@ -224,7 +252,7 @@ struct ManualStatus: Decodable {
         if locked { return "控制已锁定 · " + lockDetail }
         if modelPositioning == true { return poseProgress }
         if poseInterrupted { return "摆位已中断，请核对站姿和双手反馈后重新摆位。" }
-        if mode == "mobile", !switching, !ready, let gaitFault {
+        if controlsGait, !switching, !ready, let gaitFault {
             return gaitFault + "，已请求停步。请松开按键并检查状态。"
         }
         if reason == "gait_lost", let gaitFault {
@@ -244,27 +272,29 @@ struct ManualStatus: Decodable {
         if gaitReason == "service_released" && mode != "off" { return ready ? "关节控制已就绪" : "正在确认控制权" }
         // The last move can have been interrupted even if the current
         // session still owns the joints. Only reason reports an actual exit.
-        if mode == "mobile" && gaitReason == "not_stationary" {
+        if controlsGait && gaitReason == "not_stationary" {
             return "移动未启动，请松开按键，待机器人站稳后再操作。"
         }
-        if mode == "mobile" && ["gait_lost", "odometry_invalid"].contains(gaitReason) {
+        if controlsGait && ["gait_lost", "odometry_invalid"].contains(gaitReason) {
             return ready && mobileReady
-                ? "上次移动已中止，关节控制仍就绪。请松开按键，待机器人站稳后再操作。"
+                ? "上次移动已中止，原厂步态仍就绪。请松开按键，待机器人站稳后再操作。"
                 : "移动已中止，等待原厂步态和里程计反馈。"
         }
         if !["ready","low_level",""].contains(gaitReason) { return Self.explain(gaitReason) }
         if mode == "off" { return authority == "api" ? "当前控制源为 VLA / API" : "手动控制待命" }
+        if mode == "sport" { return gaitReady ? "原厂步态已就绪" : "正在确认步态控制权" }
         return ready ? "关节控制已就绪" : "正在确认控制权"
     }
     static func decode(_ data: Data) throws -> Self {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         let s = try decoder.decode(Self.self, from: data)
-        guard ["upper","mobile","full","off"].contains(s.mode), s.joints.count == 41,
-              s.pendingMode.map({ ["upper","mobile","full"].contains($0) && s.switching && !s.ready }) ?? true,
+        guard s.mode == "off" || s.controlsUpper || s.controlsGait, s.joints.count == 41,
+              s.travelM.map({ $0.isFinite && $0 >= 0 }) ?? true,
+              s.pendingMode.map({ (upperModes.contains($0) || gaitModes.contains($0)) && s.switching && !s.ready }) ?? true,
               s.joints.enumerated().allSatisfy({ i, j in
                   i == j.id && j.minDeg.isFinite && j.maxDeg.isFinite && j.minDeg < j.maxDeg &&
-                      (!j.writable || (j.actualDeg != nil && s.ready && !s.switching && s.mode != "off" &&
+                      (!j.writable || (j.actualDeg != nil && s.ready && !s.switching && s.controlsUpper &&
                                        (s.mode == "full" || i >= 15)))
               }) else { throw LinkError.invalid }
         return s
@@ -273,14 +303,18 @@ struct ManualStatus: Decodable {
         switch key {
         case "manual_owned": "另一个客户端正在手动控制。"
         case "vla_active", "vla_enabled", "vla_busy": "请先停止上肢 VLA。"
-        case "vla_unavailable", "vla_not_ready": "请核对移动模式、腰部持位和双手反馈。"
+        case "vla_unavailable", "vla_not_ready": "请核对上肢接管状态和双手反馈。"
+        case "invalid_instruction": "请用一行文字描述动作，最多 512 字节。"
+        case "deepseek_unavailable": "PC2 尚未配置 DeepSeek。"
+        case "deepseek_busy": "DeepSeek 指令尚未结束，请先停止移动。"
+        case "travel_limit": "已达到单次移动距离上限，请核对实际位置。"
         case "model_positioning": "双臂和双手正在摆位，请等待完成。"
         case "retake_unsupported": "当前机载版本或控制模式不支持重新接管。"
         case "retake_busy": "请先停止移动和其他任务，等待控制权交接完成。"
         case "retake_emergency": "急停生效，重新接管不能解除急停。"
         case "retake_fault": "机载故障尚未恢复，请先核查机器人。"
         case "retake_unstable": "请等机器人站稳、关节静止且反馈稳定后再接管。"
-        case "retake_mode_required": "请先选择「仅上肢」或「移动 + 上肢」。"
+        case "retake_mode_required": "请先选择可接管的模式。"
         case "controller_busy", "manual_busy": "请先结束当前动作，等待机器人持位。"
         case "manual_inactive", "manual_expired": "手动控制已超时，目标已取消。请重新选择模式。"
         case "switch_rejected", "switch_cancelled", "switch_unconfirmed", "restore_unconfirmed", "release_unconfirmed":
@@ -382,7 +416,7 @@ struct ManualDriveSpeed: Equatable {
     private var lastRenewal: ContinuousClock.Instant?
     private struct VlaGrant {
         let link: RobotLink
-        let client: String
+        let client, mode: String
         let runtime: Int
         let epoch, sample: UInt64
     }
@@ -399,7 +433,7 @@ struct ManualDriveSpeed: Equatable {
             return "请先连接 PC2，等待最新控制状态。"
         }
         if s.emergencyStopActive { return ManualStatus.explain("retake_emergency") }
-        if busy || jogging || s.moving || s.switching || s.modelPositioning == true ||
+        if busy || jogging || s.moving || s.deepSeekBusy || s.visionFollowing == true || s.switching || s.modelPositioning == true ||
            releasingVla || console?.manualBlocked != false {
             return ManualStatus.explain("retake_busy")
         }
@@ -415,10 +449,11 @@ struct ManualDriveSpeed: Equatable {
             }
             return nil
         }
-        guard ["mobile", "upper"].contains(mode), s.retakeMode == nil || s.retakeMode == mode else {
+        guard ["mobile", "upper", "sport"].contains(mode), s.retakeMode == nil || s.retakeMode == mode else {
             return ManualStatus.explain("retake_mode_required")
         }
-        guard s.hardwareKnown, s.confirmation(for: mode) == .ordinary else {
+        guard s.hardwareKnown, mode != "sport" || s.sportSupported == true,
+              s.confirmation(for: mode) == .ordinary else {
             return ManualStatus.explain("retake_unstable")
         }
         return nil
@@ -435,6 +470,12 @@ struct ManualDriveSpeed: Equatable {
     func start() {
         server.start(handler: { [weak self] path, body in
             guard let self else { return Self.offline }
+            if path == "/v1/manual/deepseek" {
+                guard let checked = ManualDriveLimits().checkedRequest(body) else {
+                    return (409, Data(#"{"error":"operator_limit"}"#.utf8))
+                }
+                return await self.forward(path, checked)
+            }
             return await self.forward(path, body)
         }, onState: { [weak self] in self?.serverState = $0 })
         // Polling belongs to the authenticated connection, not to a SwiftUI
@@ -458,7 +499,7 @@ struct ManualDriveSpeed: Equatable {
             // A VLA process can still be unwinding after its grant is gone.
             // The holder's heartbeat is independent of action permissions.
             blocked = console.awaitingStop || console.resuming
-        case "/v1/manual/jog", "/v1/manual/move", "/v1/manual/hold":
+        case "/v1/manual/jog", "/v1/manual/move", "/v1/manual/hold", "/v1/manual/deepseek":
             blocked = console.manualMotionBlocked
         default:
             blocked = console.manualBlocked
@@ -489,7 +530,7 @@ struct ManualDriveSpeed: Equatable {
         renewLease(epoch: epoch, sample: sample)
     }
     func revoke() {
-        if console?.mobileVlaBusy == true { console?.stopN17() }
+        if console?.manualVlaBusy == true { console?.stopN17() }
         stopJog()
         generation += 1
         ownedEpoch = nil
@@ -516,7 +557,7 @@ struct ManualDriveSpeed: Equatable {
     // input. Navigation cancels held keys, never the joint hold or its lease.
     func showPage(_ page: Page, from previous: Page) {
         if page != previous { stopJog() }
-        visible = page.hostsMobileControl
+        visible = page.hostsManualControl
     }
     func disappear() {
         stopJog()
@@ -558,8 +599,8 @@ struct ManualDriveSpeed: Equatable {
         connected && !s.locked && runtime == s.runtimeId && ownedEpoch == s.epoch && s.inSession
     }
     var canRequestModelPose: Bool {
-        guard visible, let s = status, owns(s), s.mobileVlaIssue == nil,
-              s.modelPositioning == false, !s.moving, !jogging, !busy, !releasingVla,
+        guard visible, let s = status, owns(s), s.manualVlaIssue == nil,
+              s.modelPositioning == false, !s.moving, !s.deepSeekBusy, !jogging, !busy, !releasingVla,
               s.vlaEnabled == false, grant == nil, console?.manualBlocked == false,
               console?.uses12000Pose == true else { return false }
         return true
@@ -569,14 +610,15 @@ struct ManualDriveSpeed: Equatable {
         submit("pose", ["preset": "checkpoint-12000"])
     }
     func holdPose() {
-        guard let s = status, owns(s), s.modelPositioning == true || (s.moving && s.jogging != true) else { return }
+        guard let s = status, owns(s), s.modelPositioning == true || s.deepSeekBusy ||
+              s.headFollow == true || (s.moving && s.jogging != true) else { return }
         submit("hold", [:])
     }
-    func mobileVlaIssue(runtime: Int, epoch: Int) -> String? {
+    func manualVlaIssue(runtime: Int, epoch: Int) -> String? {
         guard let s = status, owns(s), s.runtimeId == runtime, s.epoch == UInt64(exactly: epoch) else {
-            return "请先接管「移动 + 上肢」。"
+            return "请先接管上肢。"
         }
-        if let issue = s.mobileVlaIssue { return issue }
+        if let issue = s.manualVlaIssue { return issue }
         if busy { return "正在更新手动控制状态，请稍候。" }
         if grant != nil || releasingVla || s.vlaEnabled == true {
             return "请等待上一轮上肢 VLA 停止。"
@@ -591,15 +633,15 @@ struct ManualDriveSpeed: Equatable {
             if changedFault { console?.reportFingerFault(warning) }
             // Cancel in-flight dispatch and inference, never the operator's
             // lease. PC2 has already discarded the trajectory and grant.
-            if console?.mobileVlaBusy == true { console?.stopN17() }
+            if console?.manualVlaBusy == true { console?.stopN17() }
             return
         }
-        guard let console, console.mobileVlaBusy, console.vlaPhase != .stopping else { return }
+        guard let console, console.manualVlaBusy, console.vlaPhase != .stopping else { return }
         // Ignore a poll initiated before the enable acknowledgement. It
         // cannot tell us whether the grant has since been withdrawn.
         let lostGrant = grantConfirmedAt.map { started >= $0 && s.vlaEnabled != true } ?? false
-        if !owns(s) || s.mobileVlaIssue != nil || lostGrant {
-            console.mobileVlaLost(s.mobileVlaIssue ?? "上肢 VLA 控制权已变更。")
+        if !owns(s) || s.manualVlaIssue != nil || lostGrant {
+            console.manualVlaLost(s.manualVlaIssue ?? "上肢 VLA 控制权已变更。")
         }
     }
 
@@ -607,19 +649,19 @@ struct ManualDriveSpeed: Equatable {
     // refreshes manual/jog deadlines. The connection's heartbeat stays active.
     func authorizeVla(runtime: Int, epoch: Int, profile: String?) async throws {
         guard !Task.isCancelled, let link = console?.manualTransport, let s = status else { throw LinkError.invalid }
-        if let issue = mobileVlaIssue(runtime: runtime, epoch: epoch) { throw LinkError.refused(issue) }
+        if let issue = manualVlaIssue(runtime: runtime, epoch: epoch) { throw LinkError.refused(issue) }
         var fields = identifiers(s)
         fields["enabled"] = true
         if let profile { fields["profile"] = profile }
         let body = try JSONSerialization.data(withJSONObject: fields)
         // A cancelled request may already have reached PC2. Retain all
         // identifiers needed to revoke it even after local ownership is lost.
-        grant = VlaGrant(link: link, client: client, runtime: runtime, epoch: s.epoch, sample: s.sample)
+        grant = VlaGrant(link: link, client: client, mode: s.mode, runtime: runtime, epoch: s.epoch, sample: s.sample)
         let (code, data) = try await link.manualRequest("/v1/manual/vla", body: body)
         guard code == 200 else { throw LinkError.refused(errorText(code, data)) }
         let ack = try JSONSerialization.jsonObject(with: data) as? [String: Any]
         guard !Task.isCancelled, ack?["accepted"] as? Bool == true,
-              ack?["runtime_id"] as? Int == runtime, ack?["mode"] as? String == "mobile",
+              ack?["runtime_id"] as? Int == runtime, ack?["mode"] as? String == s.mode,
               (ack?["epoch"] as? NSNumber)?.uint64Value == s.epoch else { throw LinkError.invalid }
         // The first synchronized camera/hand observation must be newer than
         // this grant. The normal jog and keepalive loops run during this wait.
@@ -627,7 +669,7 @@ struct ManualDriveSpeed: Equatable {
         let (statusCode, response) = try await link.manualRequest("/v1/manual/status", body: Data())
         guard !Task.isCancelled, statusCode == 200, let now = try? ManualStatus.decode(response),
               owns(now), now.runtimeId == runtime, now.epoch == s.epoch, now.sample > s.sample,
-              now.vlaEnabled == true, now.mobileVlaIssue == nil,
+              now.mode == s.mode, now.vlaEnabled == true, now.manualVlaIssue == nil,
               grant?.client == client, console?.manualTransport?.connectionID == link.connectionID else {
             throw LinkError.invalid
         }
@@ -656,7 +698,7 @@ struct ManualDriveSpeed: Equatable {
                     }
                     if let (code, data) = try? await old.link.manualRequest("/v1/manual/vla", body: body),
                        code == 200, let ack = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                       ack["accepted"] as? Bool == true, ack["mode"] as? String == "mobile",
+                       ack["accepted"] as? Bool == true, ack["mode"] as? String == old.mode,
                        ack["runtime_id"] as? Int == old.runtime,
                        (ack["epoch"] as? NSNumber)?.uint64Value == old.epoch { return }
                     guard self.sameSession(as: old) else { return }
@@ -698,7 +740,7 @@ struct ManualDriveSpeed: Equatable {
         guard ticket == generation, !busy, connected, !Task.isCancelled else { return }
         guard code == 200, let s = try? ManualStatus.decode(data), s.runtimeId == runtime else {
             status = nil
-            if console?.mobileVlaBusy == true { console?.stopN17() }
+            if console?.manualVlaBusy == true { console?.stopN17() }
             message = code == 200 ? "关节状态无效，请检查机载版本。" : errorText(code, data)
             return
         }
@@ -798,21 +840,22 @@ struct ManualDriveSpeed: Equatable {
             submit("mode", ["mode": mode])
             return
         }
-        guard s.directModes == true, s.hardwareKnown, !s.moving,
+        guard s.directModes == true, s.hardwareKnown, !s.moving, !s.deepSeekBusy, s.visionFollowing != true,
+              mode != "sport" || s.sportSupported == true,
               s.confirmation(for: mode) == confirmed else { return }
         var fields: [String: Any] = ["mode": mode, "direct": true, "supported": confirmed != .ordinary]
         if confirmed == .grounded { fields["grounded"] = true }
         submit("mode", fields)
     }
     func setJoint(_ id: Int, degrees: Double) {
-        guard degrees.isFinite, status?.fingerIsolated(id) != true, status?.modelPositioning != true, status?.vlaEnabled != true,
+        guard degrees.isFinite, status?.controlsUpper == true, status?.visionFollowing != true,
+              status?.fingerIsolated(id) != true, status?.modelPositioning != true, status?.vlaEnabled != true,
               !releasingVla, console?.vlaBusy == false,
               status?.joints.first(where: { $0.id == id })?.writable == true else { return }
         submit("joint", ["joint": id, "angle_deg": degrees])
     }
     func move(distance: Double, yaw: Double, lateral: Double = 0) {
-        guard !jogging, let s = status, s.mode == "mobile", s.ready, s.mobileReady, !s.moving,
-              s.modelPositioning != true,
+        guard !jogging, let s = status, s.canDriveBase, !s.moving,
               hypot(distance, lateral) <= 1, abs(yaw) <= 90,
               distance != 0 || lateral != 0 || yaw != 0 else { return }
         var fields = driveSpeed.fields(for: s)
@@ -823,10 +866,15 @@ struct ManualDriveSpeed: Equatable {
         submit("move", fields)
     }
 
+    func sendDeepSeek(_ command: DeepSeekCommand, epoch: UInt64) {
+        guard !jogging, let s = status, owns(s), s.epoch == epoch,
+              console?.manualMotionBlocked == false, let fields = command.fields(for: s) else { return }
+        submit("deepseek", fields)
+    }
+
     private func canJog(_ s: ManualStatus) -> Bool {
         visible && connected && runtime == s.runtimeId && ownedEpoch == s.epoch &&
-        s.jogSupported == true && s.mode == "mobile" && s.ready && s.mobileReady &&
-        s.hardwareKnown && !s.locked && !s.switching && s.modelPositioning != true &&
+        s.jogSupported == true && s.canDriveBase &&
         console?.manualMotionBlocked == false
     }
 
@@ -878,7 +926,7 @@ struct ManualDriveSpeed: Equatable {
             guard !Task.isCancelled else { return }
             guard code == 200, let s = try? ManualStatus.decode(data), s.runtimeId == runtime else {
                 status = nil
-                if console?.mobileVlaBusy == true { console?.stopN17() }
+                if console?.manualVlaBusy == true { console?.stopN17() }
                 message = code == 200 ? "点动反馈无效，请核对机载状态。" : errorText(code, data)
                 stopJog()
                 return
@@ -917,7 +965,7 @@ struct ManualDriveSpeed: Equatable {
                 return
             }
             guard let ack = (try? JSONSerialization.jsonObject(with: reply.1)) as? [String: Any],
-                  ack["accepted"] as? Bool == true, ack["mode"] as? String == "mobile",
+                  ack["accepted"] as? Bool == true, ack["mode"] as? String == s.mode,
                   ack["runtime_id"] as? Int == s.runtimeId,
                   (ack["epoch"] as? NSNumber)?.uint64Value == s.epoch else { break }
             try? await Task.sleep(until: cycle + .milliseconds(70), clock: .continuous)

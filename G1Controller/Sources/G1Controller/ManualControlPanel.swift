@@ -13,12 +13,15 @@ import SwiftUI
     @State private var poseConfirmation: UInt64?
 
     private enum Mode: String, CaseIterable {
-        case upper, mobile, full, off
+        case upper, mobile, full, sport, off
+        var hasUpper: Bool { ManualStatus.upperModes.contains(rawValue) }
+        var hasGait: Bool { ManualStatus.gaitModes.contains(rawValue) }
         var title: String {
             switch self {
             case .upper: "仅上肢"
             case .mobile: "移动 + 上肢"
             case .full: "全身控制"
+            case .sport: "全身运动控制"
             case .off: "退出接管"
             }
         }
@@ -103,19 +106,25 @@ import SwiftUI
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
                         modePanel
-                        if requested == .mobile {
-                            MobileVlaPanel(manual: manual, poseConfirmation: $poseConfirmation, dragging: drag != nil)
-                            ManualMovementPanel(manual: manual, enabled: canDrive && mode == .mobile && drag == nil)
+                        if requested.hasUpper, requested == mode {
+                            ManualVlaPanel(manual: manual, poseConfirmation: $poseConfirmation, dragging: drag != nil)
+                        }
+                        if requested.hasGait {
+                            ManualMovementPanel(manual: manual, enabled: canDrive && drag == nil)
                                 .disabled(posing)
                                 .id(state?.epoch)
                         }
-                        HStack(alignment: .top, spacing: 14) {
-                            jointPanel
-                            VStack(spacing: 14) {
-                                if let joint { anglePanel(joint) }
-                                apiPanel
+                        if requested == .sport {
+                            apiPanel
+                        } else {
+                            HStack(alignment: .top, spacing: 14) {
+                                jointPanel
+                                VStack(spacing: 14) {
+                                    if let joint { anglePanel(joint) }
+                                    apiPanel
+                                }
+                                .frame(width: min(360, max(265, area.size.width * 0.36)))
                             }
-                            .frame(width: min(360, max(265, area.size.width * 0.36)))
                         }
                     }.padding(16)
                 }
@@ -127,7 +136,7 @@ import SwiftUI
                 if new == .off && state?.locked == true {
                     // Preserve the last selectable mode through a fault. No
                     // transition is sent until the operator explicitly acts.
-                    if retakeMode == .upper || retakeMode == .mobile { requested = retakeMode }
+                    if retakeMode == .upper || retakeMode.hasGait { requested = retakeMode }
                     else { requested = .off }
                 } else {
                     requested = new
@@ -171,8 +180,10 @@ import SwiftUI
                 Text("当前模式").foregroundStyle(.secondary)
                 StatusDot(modeTitle, modeColor)
                 if switching && pending == nil { StatusDot("交接中", .orange) }
-                if manual.externalOwner {
-                    StatusDot("外部 API 控制中", .orange)
+                if state?.visionFollowing == true {
+                    StatusDot(state?.headFollow == true ? "头显跟随移动" : "头显控制上肢", .orange)
+                } else if manual.externalOwner {
+                    StatusDot("外部会话控制中", .orange)
                 } else if state?.modelPositioning == true {
                     StatusDot("上肢摆位中", .orange)
                 } else if state?.vlaActive == true {
@@ -213,7 +224,8 @@ import SwiftUI
                     Picker("切换到", selection: $requested) {
                         ForEach(Mode.allCases, id: \.self) { Text($0.title).tag($0) }
                     }.pickerStyle(.segmented)
-                        .disabled(mode == nil || manual.busy || switching || manual.externalOwner || vlaReserved || posing)
+                        .disabled(mode == nil || manual.busy || switching || manual.externalOwner ||
+                                  vlaReserved || posing || state?.deepSeekBusy == true || state?.moving == true)
                     Button(requested == .off ? "退出接管" : "切换模式") {
                         guard let state, canSwitch else { return }
                         let required = state.confirmation(for: requested.rawValue)
@@ -243,7 +255,8 @@ import SwiftUI
         guard let state, let mode, !manual.externalOwner, !manual.busy, !switching, !vlaReserved, !posing,
               !manual.jogging, !state.locked, requested != mode else { return false }
         if requested == .off { return true }
-        guard state.directModes == true, state.hardwareKnown, !state.moving else { return false }
+        guard state.directModes == true, state.hardwareKnown, !state.moving, !state.deepSeekBusy,
+              state.visionFollowing != true, requested != .sport || state.sportSupported == true else { return false }
         let required = state.confirmation(for: requested.rawValue)
         if required == .grounded && state.standbyReady != true { return false }
         return required == .ordinary || confirmed == required
@@ -269,11 +282,14 @@ import SwiftUI
                 Text("接管现有全身控制会保持低层输出，机器人不提供平衡。请保持独立悬挂。")
                     .font(.callout).foregroundStyle(.orange)
             }
-        } else if state.directModes != true {
-            Label("当前 PC2 版本不支持直接切换。请更新机载服务。", systemImage: "exclamationmark.triangle")
+        } else if state.directModes != true || (requested == .sport && state.sportSupported != true) {
+            Label("当前 PC2 版本不支持切换至此模式。请更新机载服务。", systemImage: "exclamationmark.triangle")
                 .font(.callout).foregroundStyle(.orange)
         } else if !state.locked {
-            if state.moving && requested != mode && requested != .off {
+            if state.visionFollowing == true {
+                Text("Vision Pro 正在遥操。更换模式或启动 VLA 前，请在头显暂停跟随。")
+                    .font(.callout).foregroundStyle(.orange)
+            } else if (state.moving || state.deepSeekBusy) && requested != mode && requested != .off {
                 Text("请先停止移动再切换模式。").font(.callout).foregroundStyle(.orange)
             } else if requested != mode && requested != .off {
                 switch state.confirmation(for: requested.rawValue) {
@@ -305,6 +321,9 @@ import SwiftUI
                 Text(state.mobileReady
                      ? "原厂步态保持下盘平衡。仅可调节双臂和双手。"
                      : "仅可调节双臂和双手。低层控制不提供平衡。")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else if requested == .sport {
+                Text("原厂步态控制全身。可用 WASD 平移、Q/E 转向或请求 DeepSeek 移动，关节调角和上肢 VLA 已禁用。")
                     .font(.callout).foregroundStyle(.secondary)
             } else if requested == .mobile && state.mobileReady && !state.hasFingerFault {
                 Text("原厂步态保持平衡。你控制移动与转向，双臂和双手可交给 VLA。")
@@ -378,7 +397,7 @@ import SwiftUI
     }
 
     private func canEdit(_ item: ManualJoint) -> Bool {
-        canDrive && !vlaReserved && state?.fingerIsolated(item.id) != true && item.writable &&
+        canDrive && mode?.hasUpper == true && state?.visionFollowing != true && !vlaReserved && state?.fingerIsolated(item.id) != true && item.writable &&
             item.actualDeg?.isFinite == true && item.minDeg < item.maxDeg
     }
 
@@ -440,6 +459,7 @@ import SwiftUI
                         }
                     }.pickerStyle(.segmented)
                     Text(canEdit(item) ? "拖动预览目标角，松开后发送。点按 − / + 立即调整。" :
+                         state?.visionFollowing == true ? "Vision Pro 正在遥操，请先暂停跟随。" :
                          vlaReserved && item.id >= 15 ? "上肢已为 VLA 保留。请先停止 VLA，再手动调节关节。" :
                          "当前关节只读，请检查模式与反馈。")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)

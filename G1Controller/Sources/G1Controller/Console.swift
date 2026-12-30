@@ -8,7 +8,7 @@ enum Page: String, CaseIterable, Identifiable {
     case vlaTasks = "VLA 任务"
     case manual = "手动控制"
     var id: Self { self }
-    var hostsMobileControl: Bool { self == .dashboard || self == .manual }
+    var hostsManualControl: Bool { self == .dashboard || self == .manual }
     var icon: String {
         switch self {
         case .dashboard: "square.grid.2x2"
@@ -55,7 +55,7 @@ extension PosePreset {
 }
 
 extension Snapshot {
-    // A pending low-level reset belongs to the low-level writer. Mobile
+    // A pending API reset belongs to the ordinary API writer. Manual
     // upper-body control has its own live feedback and pose warnings.
     var incompleteModelReset: Bool {
         mode != .manual && (modelResetPending == true || reason == "hand_reset_timeout")
@@ -91,7 +91,7 @@ private struct VlaLaunch: Equatable {
     let task: VlaTask
     let epoch: Int
     let runtime: Int
-    let mobile: Bool
+    let manualSession: Bool
 }
 
 // A repeated stop increments the epoch even if its reason stays the same.
@@ -166,8 +166,8 @@ struct StopToResume: Equatable {
 
     var vlaTarget: VlaTarget? { taskCatalog.selected?.target }
     var vlaBusy: Bool { vlaPhase != .idle || localVla.running }
-    var mobileVlaBusy: Bool { launch?.mobile == true && vlaBusy }
-    var compareMobileStartPose: Bool {
+    var manualVlaBusy: Bool { launch?.manualSession == true && vlaBusy }
+    var compareManualStartPose: Bool {
         switch vlaPhase {
         case .idle, .checking, .loading, .ready: true
         case .sending, .executing, .stopping: false
@@ -208,7 +208,7 @@ struct StopToResume: Equatable {
         awaitingStop || resuming || vlaBusy || poseMoving || poseConfirmation != nil
     }
     var manualMotionBlocked: Bool {
-        awaitingStop || resuming || (vlaBusy && !mobileVlaBusy) || poseMoving || poseConfirmation != nil
+        awaitingStop || resuming || (vlaBusy && !manualVlaBusy) || poseMoving || poseConfirmation != nil
     }
     private var lastVlaTime: Date?
     static let logsDirectory = FileManager.default.urls(for: .applicationSupportDirectory,
@@ -362,11 +362,18 @@ struct StopToResume: Equatable {
     var monitoring: Bool { live || preview }
     var simulated: Bool { preview || snapshot?.simulation == true }
     var requiresExitConfirmation: Bool {
-        live && (awaitingStop || (snapshot?.mode == .manual && !manual.externalOwner))
+        live && (awaitingStop || snapshot?.headFollow == true ||
+                 (snapshot?.mode == .manual && !manual.externalOwner))
     }
     var exitWarning: String {
-        awaitingStop ? "急停尚未确认。断开将停止重试，请使用现场独立保护。" :
-            "断开将停止续约，可能导致手臂下落。请先在控制面板确认退出接管。"
+        if awaitingStop { return "急停尚未确认。断开将停止重试，请使用现场独立保护。" }
+        if snapshot?.headFollow == true {
+            return "头显跟随移动仍在启用。断开后无法从 Mac 急停，请先暂停跟随并核对机器人已停止。"
+        }
+        if snapshot?.manualMode == "sport" {
+            return "原厂步态仍在接管。请先停止移动并核对机载状态。"
+        }
+        return "断开将停止续约，可能导致手臂下落。请先在控制面板确认退出接管。"
     }
     func requestManualExit() {
         guard let s = manual.status, s.inSession, !s.locked, !s.switching,
@@ -392,7 +399,7 @@ struct StopToResume: Equatable {
         exitControl = nil
         // A hidden view cannot finish dispatching or keep sending new motion.
         // A loaded model without action authority can stay warm.
-        if mobileVlaBusy && (vlaPhase == .sending || vlaPhase == .executing) {
+        if manualVlaBusy && (vlaPhase == .sending || vlaPhase == .executing) {
             stopN17()
             record("离开控制面板，已请求停止 VLA，保留手动接管。")
         }
@@ -602,7 +609,7 @@ struct StopToResume: Equatable {
         if snapshot?.mode == .manual, !awaitingStop, manual.connected,
            ProcessInfo.processInfo.systemUptime - lastResponse < 0.9 {
             manual.stopJog()
-            if mobileVlaBusy { stopN17() }
+            if manualVlaBusy { stopN17() }
             return
         }
         manual.invalidate()
@@ -634,7 +641,7 @@ struct StopToResume: Equatable {
             (runtimeChanged || s.locked || s.fatal == true || !s.ready || s.active != true ||
                        s.incompleteModelReset ||
                        s.restartPending == true || s.visionFollowing || s.isReturning || s.moving == true ||
-                       (mobileVlaBusy && (s.mode != .manual || s.epoch != launch?.epoch)) ||
+                       (manualVlaBusy && (s.mode != .manual || s.epoch != launch?.epoch)) ||
                        (vlaPhase != .executing && (s.epoch != launch?.epoch || s.apiOnline))) {
             stopN17()
             record("机载状态已改变，已取消 VLA 执行请求。", warning: true)
@@ -775,6 +782,8 @@ struct StopToResume: Equatable {
             s.apiAvailable = false
             s.canResume = false
             s.visionFollowing = false
+            s.headFollow = false
+            s.manualMode = "off"
             s.returning = false
             snapshot = s
             record("演示 · 已急停", warning:true)
@@ -969,12 +978,12 @@ struct StopToResume: Equatable {
             if frontCalibration == nil { return "请先在相机标定中检查头部广角。" }
         }
         if page == .manual || snapshot?.mode == .manual {
-            guard (page ?? .dashboard).hostsMobileControl, live, !simulated, !awaitingStop, !armActivationPending,
+            guard (page ?? .dashboard).hostsManualControl, live, !simulated, !awaitingStop, !armActivationPending,
                   manualTransport != nil, tunnel != nil, let snapshot, let runtime = snapshot.validRuntime else {
-                return "请在「概览」或「手动控制」中接管移动 + 上肢。"
+                return "请在「概览」或「手动控制」中接管上肢。"
             }
-            return snapshot.mobileVlaStartIssue(age: ProcessInfo.processInfo.systemUptime - snapshotAt)
-                ?? manual.mobileVlaIssue(runtime: runtime, epoch: snapshot.epoch)
+            return snapshot.manualVlaStartIssue(age: ProcessInfo.processInfo.systemUptime - snapshotAt)
+                ?? manual.manualVlaIssue(runtime: runtime, epoch: snapshot.epoch)
         }
         return vlaStartIssue
     }
@@ -1005,7 +1014,7 @@ struct StopToResume: Equatable {
     func startN17() {
         guard !vlaBusy, launchIssue == nil, let task = taskCatalog.selected,
               let snapshot, let runtime = snapshot.validRuntime else { return }
-        let request = VlaLaunch(task: task, epoch: snapshot.epoch, runtime: runtime, mobile: snapshot.mode == .manual)
+        let request = VlaLaunch(task: task, epoch: snapshot.epoch, runtime: runtime, manualSession: snapshot.mode == .manual)
         launch = request
         poseIssue = nil
         vlaIssue = nil
@@ -1075,14 +1084,14 @@ struct StopToResume: Equatable {
                 return
             }
             let age = ProcessInfo.processInfo.systemUptime - started
-            let currentIssue = request.mobile ? check.mobileVlaStartIssue(age: age) : check.vlaStartIssue(age: age)
+            let currentIssue = request.manualSession ? check.manualVlaStartIssue(age: age) : check.vlaStartIssue(age: age)
             if let issue = self.launchIssue ?? currentIssue {
                 self.failVla(issue)
                 return
             }
             let args = "\(task.side.rawValue) \(request.epoch) \(request.runtime)"
             if dispatch {
-                if request.mobile {
+                if request.manualSession {
                     do {
                         try await self.manual.authorizeVla(runtime: request.runtime, epoch: request.epoch,
                                                            profile: self.preparedProfile)
@@ -1096,9 +1105,9 @@ struct StopToResume: Equatable {
                     }
                     guard !Task.isCancelled, self.launch == request, self.vlaPhase == .sending else { return }
                     guard g == self.generation, revision == self.stopRevision, self.tunnel === tunnel,
-                          (self.page ?? .dashboard).hostsMobileControl, self.snapshot?.validRuntime == request.runtime,
+                          (self.page ?? .dashboard).hostsManualControl, self.snapshot?.validRuntime == request.runtime,
                           self.snapshot?.epoch == request.epoch, !self.awaitingStop,
-                          self.snapshot?.mobileVlaStartIssue(age: ProcessInfo.processInfo.systemUptime - self.snapshotAt) == nil
+                          self.snapshot?.manualVlaStartIssue(age: ProcessInfo.processInfo.systemUptime - self.snapshotAt) == nil
                     else {
                         self.failVla("上肢授权期间机载状态变化，未发送动作。")
                         return
@@ -1141,8 +1150,8 @@ struct StopToResume: Equatable {
         record(warning, warning: true)
     }
 
-    func mobileVlaLost(_ issue: String) {
-        guard mobileVlaBusy, vlaPhase != .stopping else { return }
+    func manualVlaLost(_ issue: String) {
+        guard manualVlaBusy, vlaPhase != .stopping else { return }
         failVla(issue)
     }
 
@@ -1153,7 +1162,7 @@ struct StopToResume: Equatable {
     }
 
     private func clearVlaLaunch() {
-        if launch?.mobile == true { manual.releaseVla() }
+        if launch?.manualSession == true { manual.releaseVla() }
         vlaCheck?.cancel()
         vlaCheck = nil
         launch = nil
@@ -1210,7 +1219,7 @@ struct StopToResume: Equatable {
 
     func stopN17() {
         guard let launch, vlaPhase != .stopping else { return }
-        if launch.mobile { manual.releaseVla() }
+        if launch.manualSession { manual.releaseVla() }
         if vlaPhase == .checking {
             clearVlaLaunch()
             record("已取消 VLA 启动。")
@@ -1386,12 +1395,12 @@ struct StopToResume: Equatable {
         if let timing = VlaResponse.timing(text) {
             vlaTiming = timing
         }
-        if !(launch.mobile && manual.status?.hasFingerFault == true),
+        if !(launch.manualSession && manual.status?.hasFingerFault == true),
            let failure = VlaResponse.failure(text, state: snapshot) {
             let message = (source == .robot ? "机载" : "本机") + " VLA · " + failure
             vlaIssue = message
             record(message, warning: true)
-            if launch.mobile { stopN17() }
+            if launch.manualSession { stopN17() }
         }
         let now = Date()
         let line = VlaLogLine(time: now, interval: lastVlaTime.map { now.timeIntervalSince($0) },

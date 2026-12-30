@@ -53,6 +53,9 @@ extension Snapshot {
         if !ready { return "关节反馈已过期" }
         if mode == .manual {
             if reason == "manual_exit" || reason == "manual_stopped" { return "正在交还控制权" }
+            if headFollow == true { return "正在跟随 Vision Pro 移动与转向" }
+            if visionFollowing { return "上肢正在跟随 Vision Pro" }
+            if manualMode == "sport" { return "全身运动控制 · 原厂步态" }
             return active == true ? "上肢控制已接管" : "上肢控制交接中"
         }
         if isReturning { return homeCustom == true ? "双臂正回到自定义姿态" : "双臂回位中" }
@@ -120,7 +123,11 @@ extension Snapshot {
             case "vision_timeout", "ik_timeout", "stale_ik": return "跟随目标已过期。"
             default: return independentVision ? "Vision Pro 可独立遥操，无需保持 Mac 连接。" : "等待头显发起跟随。"
             }
-        case .manual: return "手动关节控制已接管。请在「手动控制」中查看模式和关节反馈。"
+        case .manual:
+            if headFollow == true { return "头显正在控制移动和转向。点「急停」或按 ⌘ . 可请求停止并锁定动作。" }
+            if visionFollowing { return "上肢正在跟随 Vision Pro。请在头显上暂停跟随后再启用 VLA。" }
+            if manualMode == "sport" { return "原厂步态控制全身。请在「手动控制」中移动或转向。" }
+            return "手动关节控制已接管。请在「手动控制」中查看模式和关节反馈。"
         case .api:
             if apiOnline { return "正在接收 API 目标。" }
             return reason == "api_timeout" ? "上一个 API 目标已超时。" : "暂无 API 目标。"

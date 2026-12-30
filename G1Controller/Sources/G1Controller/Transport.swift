@@ -8,7 +8,7 @@ enum Mode: String, Codable, CaseIterable, Identifiable {
         case .hold: "原位保持"
         case .vision: "Vision Pro"
         case .api: "VLA / API"
-        case .manual: "手动关节控制"
+        case .manual: "手动控制"
         case .stopped: "已停止接收动作"
         }
     }
@@ -47,6 +47,8 @@ struct Snapshot: Codable, Equatable {
     var recorder: OnboardRecorder?
     var epoch: Int, sample: Int
     var mode: Mode
+    var manualMode: String?
+    var headFollow: Bool?
     var locked: Bool
     var reason: String
     var macOnline: Bool, visionOnline: Bool, visionFollowing: Bool, apiOnline: Bool
@@ -109,7 +111,10 @@ struct Snapshot: Codable, Equatable {
               s.holdSpeedRadS.map({$0.isFinite && $0 >= 0}) ?? true,
               s.holdSpeedLimitRadS.map({$0.isFinite && $0 > 0}) ?? true,
               !s.holdConfirmed || s.ready,
-              !s.visionFollowing || s.mode == .vision else { throw LinkError.invalid }
+              !s.visionFollowing || s.mode == .vision ||
+                (s.mode == .manual && ManualStatus.upperModes.contains(s.manualMode ?? "")),
+              s.headFollow != true || (s.mode == .manual && s.manualMode == "mobile" && s.visionFollowing)
+        else { throw LinkError.invalid }
         return s
     }
 
@@ -274,9 +279,9 @@ struct RobotLink: BridgeSession {
         }
         return data
     }
-    func manualRequest(_ path: String, body: Data) async throws -> (Int, Data) {
+    func makeManualRequest(_ path: String, body: Data) throws -> URLRequest {
         let base = "/v1/manual/"
-        guard ["status","mode","retake","joint","move","jog","keepalive","vla","pose","hold","stop","estop"].contains(where: { base + $0 == path }),
+        guard path == base + "status" || ManualHTTPServer.isCommand(path),
               let url = URL(string: "http://127.0.0.1:\(port)" + path) else { throw LinkError.invalid }
         var request = URLRequest(url: url)
         if path != base + "status" {
@@ -285,6 +290,11 @@ struct RobotLink: BridgeSession {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        return request
+    }
+    func manualRequest(_ path: String, body: Data) async throws -> (Int, Data) {
+        let base = "/v1/manual/"
+        let request = try makeManualRequest(path, body: body)
         let release: Bool
         if path == base + "jog", let fields = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
             release = ["forward", "left", "turn"].allSatisfy { (fields[$0] as? Int) == 0 }

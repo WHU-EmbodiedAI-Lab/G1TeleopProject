@@ -1,0 +1,160 @@
+import XCTest
+@testable import G1Controller
+
+final class ManualModeTests: XCTestCase {
+    /// Synthetic PC2 responses only. No sockets, robot, credential, or model.
+    private func status(_ mode: String, _ changes: [String: Any] = [:], writable: Int? = nil) throws -> ManualStatus {
+        let low = mode == "full" || mode == "upper"
+        let axes: [[String: Any]] = (0..<41).map { (id: Int) in
+            ["id": id, "key": "axis", "label": "关节", "group": "test",
+             "min_deg": -90, "max_deg": 90, "actual_deg": 0, "writable": id == writable]
+        }
+        var object: [String: Any] = [
+            "runtime_id": 101, "epoch": 6, "sample": 12, "mode": mode, "authority": "manual",
+            "joints": axes, "moving": false, "locked": false, "switching": false,
+            "ready": true, "sport_supported": true, "low_level": low, "low_active": low, "hardware_known": true,
+            "mobile_ready": !low, "fsm": low ? -1 : 501, "waist_hold": mode == "mobile",
+            "remaining_m": 0, "remaining_deg": 0, "gait_reason": "ready", "reason": "manual",
+            "upper_supported": true, "upper_ready": true, "vla_supported": true,
+            "finger_stop_supported": true, "vision_following": false, "head_follow": false,
+            "speed_control": true, "max_speed_m_s": 0.30, "max_turn_deg_s": 35,
+            "deepseek_available": true, "deepseek_state": "idle", "deepseek_pending": false
+        ]
+        object.merge(changes) { _, new in new }
+        return try ManualStatus.decode(JSONSerialization.data(withJSONObject: object))
+    }
+
+    func testUpperGrantsRequireTheCorrespondingHardwareAndAuthority() throws {
+        for mode in ["upper", "mobile", "full"] {
+            let s = try status(mode, writable: 15)
+            XCTAssertNil(s.manualVlaIssue, mode)
+            XCTAssertEqual(s.canDriveBase, mode == "mobile")
+            for changes: [String: Any] in [["locked": true], ["vision_following": true],
+                                           ["finger_faults": [35]], ["finger_stop_supported": false],
+                                           ["model_positioning": true], ["hardware_known": false]] {
+                XCTAssertNotNil(try status(mode, changes).manualVlaIssue, mode)
+            }
+        }
+        XCTAssertNil(try status("upper", ["low_level": false, "low_active": false,
+                                          "fsm": 501, "mobile_ready": true]).manualVlaIssue)
+        XCTAssertNotNil(try status("upper", ["upper_supported": NSNull()]).manualVlaIssue)
+        XCTAssertNotNil(try status("full", ["upper_ready": false]).manualVlaIssue)
+        XCTAssertNotNil(try status("full", ["low_level": false]).manualVlaIssue)
+        XCTAssertNotNil(try status("mobile", ["waist_hold": false]).manualVlaIssue)
+        XCTAssertNoThrow(try status("full", writable: 0))
+        XCTAssertThrowsError(try status("upper", writable: 0))
+    }
+
+    func testSportUsesGaitAndNeverOffersJointsOrVla() throws {
+        let sport = try status("sport")
+        XCTAssertTrue(sport.canDriveBase)
+        XCTAssertNotNil(sport.manualVlaIssue)
+        XCTAssertThrowsError(try status("sport", writable: 17))
+        XCTAssertThrowsError(try status("sport", writable: 4))
+        XCTAssertEqual(try status("full").confirmation(for: "sport"), .grounded)
+        XCTAssertEqual(sport.confirmation(for: "full"), .suspended)
+        XCTAssertNoThrow(try status("off", ["ready": false, "pending_mode": "sport", "switching": true]))
+        XCTAssertFalse(try status("sport", ["mobile_ready": false]).canDriveBase)
+        XCTAssertThrowsError(try status("unknown"))
+    }
+
+    func testDeepSeekRequiresIdleGaitAndOneBoundedInstruction() throws {
+        func command(_ text: String = " 前进 10 厘米 ", _ travel: Double = 0.2,
+                     speed: Double = 0.12, turn: Double = 15) -> DeepSeekCommand {
+            DeepSeekCommand(instruction: text, speed: .init(linear: speed, turn: turn), maxTravel: travel)
+        }
+        for mode in ["upper", "full", "off"] {
+            XCTAssertNil(command().fields(for: try status(mode)))
+        }
+        for mode in ["mobile", "sport"] {
+            let s = try status(mode)
+            let fields = try XCTUnwrap(command().fields(for: s))
+            XCTAssertEqual(Set(fields.keys), ["instruction", "max_travel_m", "speed_m_s", "turn_deg_s"])
+            XCTAssertEqual(fields["instruction"] as? String, "前进 10 厘米")
+            XCTAssertEqual(fields["max_travel_m"] as? Double, 0.2)
+            XCTAssertEqual(fields["speed_m_s"] as? Double, 0.12)
+            XCTAssertEqual(fields["turn_deg_s"] as? Double, 15)
+            for invalid in [command(" "), command("move\nstop"), command(String(repeating: "左", count: 171)),
+                            command("a", 0.04), command("a", 1.01), command("a", .nan),
+                            command(speed: 0.31), command(speed: .infinity), command(turn: 36)] {
+                XCTAssertNil(invalid.fields(for: s))
+            }
+            for changes: [String: Any] in [["deepseek_available": false], ["deepseek_pending": true],
+                                           ["deepseek_state": "moving"], ["moving": true],
+                                           ["max_speed_m_s": 0.10], ["max_turn_deg_s": 12],
+                                           ["head_follow": true], ["locked": true]] {
+                XCTAssertNil(command().fields(for: try status(mode, changes)))
+            }
+            XCTAssertFalse(try status(mode, ["deepseek_pending": true]).canDriveBase)
+        }
+        XCTAssertTrue(ManualHTTPServer.isCommand("/v1/manual/deepseek"))
+        XCTAssertTrue(ManualHTTPServer.isCommand("/v1/manual/estop"))
+        XCTAssertFalse(ManualHTTPServer.isCommand("/v1/manual/deepseek?key=value"))
+        XCTAssertFalse(ManualHTTPServer.isCommand("/v1/manual/deepseek/execute"))
+    }
+
+    func testManualTargetPreservesOwnerIdentifiersAndOrderedArmAngles() throws {
+        let link = RobotLink(port: 1, token: "synthetic")
+        defer { link.close() }
+        let payload: [String: Any] = ["runtime_id": 101, "client": String(repeating: "a", count: 32),
+                                      "epoch": 11, "sample": 120, "seq": 34,
+                                      "q": (0..<14).map { Double($0) / 100 }]
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let path = "/v1/manual/target"
+        XCTAssertTrue(ManualHTTPServer.isCommand(path))
+        let request = try link.makeManualRequest(path, body: body)
+        XCTAssertEqual(request.url?.absoluteString, "http://127.0.0.1:1/v1/manual/target")
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(request.httpBody, body)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/json")
+        for invalid in ["/v1/api/target", path + "/", path + "?seq=42"] {
+            XCTAssertFalse(ManualHTTPServer.isCommand(invalid))
+            XCTAssertThrowsError(try link.makeManualRequest(invalid, body: body))
+        }
+    }
+
+    func testLoopbackRequestCannotIncreaseMacLimits() throws {
+        let limits = ManualDriveLimits(linear: 0.15, turn: 17, travel: 0.2)
+        var fields: [String: Any] = ["speed_m_s": 0.15, "turn_deg_s": 17, "max_travel_m": 0.20,
+                                     "sample": 9_007_199_254_740_991, "instruction": "左转 15 度"]
+        let wire = try JSONSerialization.data(withJSONObject: fields)
+        let checked = try XCTUnwrap(limits.checkedRequest(wire))
+        let reply = try XCTUnwrap(JSONSerialization.jsonObject(with: checked) as? [String: Any])
+        XCTAssertEqual(reply["sample"] as? Int, 9_007_199_254_740_991)
+        XCTAssertEqual(reply["instruction"] as? String, "左转 15 度")
+        for (key, value) in [("speed_m_s", 0.16), ("turn_deg_s", 18.0), ("max_travel_m", 0.21)] {
+            var excess = fields
+            excess[key] = value
+            XCTAssertNil(limits.checkedRequest(try JSONSerialization.data(withJSONObject: excess)))
+        }
+        fields.removeValue(forKey: "max_travel_m")
+        XCTAssertNil(limits.checkedRequest(try JSONSerialization.data(withJSONObject: fields)))
+    }
+
+    @MainActor func testHeadFollowIsVisibleAndStopClearsItOffline() throws {
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        var s = Snapshot.preview
+        s.mode = .manual
+        s.visionFollowing = true
+        for mode in ["upper", "mobile", "full"] {
+            s.manualMode = mode
+            XCTAssertNoThrow(try Snapshot.decode(encoder.encode(s)))
+        }
+        s.headFollow = true
+        XCTAssertThrowsError(try Snapshot.decode(encoder.encode(s)))
+        s.manualMode = "mobile"
+        let checked = try Snapshot.decode(encoder.encode(s))
+        XCTAssertEqual(TelemetryPanel.visionStatus(checked).label, "跟随移动")
+        XCTAssertTrue(checked.authorityHint.contains("急停"))
+        let command = try status("mobile", ["vision_following": true, "head_follow": true])
+        XCTAssertFalse(command.canDriveBase)
+        XCTAssertFalse(command.canRequestDeepSeek)
+        let console = Console()
+        console.showFixture(checked)
+        console.stop()
+        XCTAssertEqual(console.snapshot?.headFollow, false)
+        XCTAssertEqual(console.snapshot?.visionFollowing, false)
+        XCTAssertEqual(console.snapshot?.locked, true)
+    }
+}

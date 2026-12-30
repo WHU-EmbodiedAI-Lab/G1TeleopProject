@@ -30,14 +30,13 @@ extension Snapshot {
         return "等待双臂持位确认。"
     }
 
-    // In regular gait PC2 writes through the arm SDK. The low-level
-    // controller and the ordinary API hold must stay disengaged here.
-    // Ownership, waist hold and all 12 fingers are checked by ManualController.
-    func mobileVlaStartIssue(age: TimeInterval) -> String? {
+    // Check the independent status stream first. ManualController checks
+    // ownership, hardware requirements for this mode and all 12 fingers.
+    func manualVlaStartIssue(age: TimeInterval) -> String? {
         if simulation || locked || fatal == true || restartPending == true { return authorityHint }
         guard mode == .manual, active == true, !visionFollowing, !isReturning, !apiOnline,
               activationPending != true, moving != true else {
-            return "请先在「手动控制」接管移动 + 上肢，等摆位完成后再操作。"
+            return "请先在「手动控制」接管上肢，等摆位完成后再操作。"
         }
         guard (0..<0.9).contains(age), validRuntime != nil, (1..<(1 << 53)).contains(epoch),
               sample > 0, ready, q?.count == 14, let ms = feedbackAgeMs, (0..<150).contains(ms) else {
@@ -125,7 +124,7 @@ struct VlaResponse: Decodable {
         if let message = FrontCalibration.message(for: code) { return message }
         switch code {
         case "api_unavailable":
-            if state?.mode == .manual { return "移动模式的上肢控制授权不可用，请检查手动会话和腰部持位。" }
+            if state?.mode == .manual { return "上肢控制授权不可用，请检查手动会话和关节反馈。" }
             return state?.vlaStartIssue(age: 0) ?? "机载端拒绝 API 接管，请复核双臂持位和控制权。"
         case "vla_disabled", "vla_not_enabled", "vla_not_authorized":
             return "上肢 VLA 授权已撤销，请检查手动控制状态。"
@@ -151,7 +150,7 @@ struct VlaResponse: Decodable {
         case "invalid_instruction": return "模型指令编码无效，请检查指令内容和分词器。"
         case "instruction_table_unavailable": return "当前推理设备缺少与模型匹配的语言词向量表，请先安装语言资源。"
         case "instruction_incompatible": return "此模型不支持自定义指令，请改用兼容的 N1.7 模型，或留空使用模型默认指令。"
-        case "model_unavailable": return "无法读取所选目录下的 manifest.json 或 stage_c.pt，请检查模型路径及权限。"
+        case "model_unavailable": return "无法读取模型部署文件 manifest.json 或 stage_c.pt，请检查模型目录和权限。"
         case "model_incompatible": return "所选模型与推理设备或格式不匹配。Mac 需要 MPS 版本，PC2 需要 CUDA 版本。"
         case "model_side_mismatch": return "模型与任务选择的左右手不一致，请检查模型目录。"
         case "model_stats_invalid": return "模型统计参数 n17_stats.json 无效，请核对模型导出文件。"

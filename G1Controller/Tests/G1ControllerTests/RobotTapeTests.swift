@@ -38,7 +38,8 @@ final class RobotTapeTests: XCTestCase {
                 let row: [String: Any] = [
                     "camera": camera.rawValue, "path": image, "t": tick == 0 ? 0.0 : 0.15
                 ]
-                index.append(try JSONSerialization.data(withJSONObject: row))
+                // This fixture mutates literal path components in the JSONL below.
+                index.append(try JSONSerialization.data(withJSONObject: row, options: .withoutEscapingSlashes))
                 index.append(10)
                 try CameraTestCard.jpeg(camera, tick: tick).write(to: folder.appending(path: image))
             }
@@ -139,6 +140,7 @@ final class RobotTapeTests: XCTestCase {
         let library = root.appending(path: "library")
         let index = source.appending(path: "images.jsonl")
         let text = try String(contentsOf: index, encoding: .utf8)
+        XCTAssertTrue(text.contains("colors/"))
         for invalid in [text.replacingOccurrences(of: "colors/", with: "../"), text + text, ""] {
             try Data(invalid.utf8).write(to: index)
             XCTAssertThrowsError(try TapeImport.ingest(source, root: library, existing: []))

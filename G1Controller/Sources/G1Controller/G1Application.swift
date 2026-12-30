@@ -180,11 +180,14 @@ private struct ManualSessionBanner: View {
               Int(exactly: s.epoch) == app.snapshot?.epoch else { return "等待手动控制状态" }
         if let note = s.releaseNote { return note }
         if s.switching { return "控制权交接中" }
+        if s.visionFollowing == true { return "上肢正在跟随 Vision Pro" }
+        if s.deepSeekBusy { return s.deepSeekNotice }
         if manual.externalOwner { return "外部会话正在控制机器人" }
         guard manual.owns(s), s.ready else { return "正在核对手动接管状态" }
         if s.modelPositioning == true { return "手动接管中 · 正在摆位" }
         if s.moving { return "手动接管中 · 机器人正在移动" }
         if s.vlaEnabled == true || manual.releasingVla { return "手动接管中 · 正在确认 VLA 停止" }
+        if s.mode == "sport" { return "全身运动控制 · 原厂步态" }
         if s.mode == "full" { return "全身控制已接管 · 无步态平衡" }
         return s.waistHold == true ? "移动 + 上肢仍在接管 · 腰部持位" : "手动控制仍在接管"
     }
@@ -244,6 +247,14 @@ struct ContentView: View {
                         .fontWeight(.medium).frame(maxWidth:.infinity,alignment:.leading)
                         .padding(.horizontal,18).padding(.vertical,9).background(Color.orange.opacity(0.12))
                 }
+                if app.snapshot?.headFollow == true && !app.awaitingStop {
+                    HStack {
+                        Label("Vision Pro 正在控制移动与转向", systemImage: "visionpro")
+                        Spacer()
+                        Button("急停  ⌘ .") { app.stop() }.buttonStyle(.borderedProminent).tint(.red)
+                    }
+                    .padding(.horizontal, 18).padding(.vertical, 8).background(.orange.opacity(0.14))
+                }
                 FingerFaultBanner(manual: app.manual)
                 if let issue=app.issue {
                     banner(issue,color:.orange)
@@ -264,7 +275,7 @@ struct ContentView: View {
                         Button("取消") { app.exitControl = nil }
                         Button("确认退出接管", role: .destructive) { app.confirmManualExit() }
                     }.padding(.horizontal, 18).padding(.vertical, 10).background(Color.orange.opacity(0.1))
-                } else if (!(app.page ?? .dashboard).hostsMobileControl ||
+                } else if (!(app.page ?? .dashboard).hostsManualControl ||
                            ((app.page ?? .dashboard) == .dashboard && app.manual.status?.releaseNote != nil)),
                           app.snapshot?.mode == .manual, !app.awaitingStop {
                     ManualSessionBanner(manual: app.manual)
@@ -340,7 +351,7 @@ struct ContentView: View {
         }
         .onChange(of: app.page ?? .dashboard, initial: true) { previous, current in
             app.exitControl = nil
-            if !current.hostsMobileControl { app.leaveControlPage() }
+            if !current.hostsManualControl { app.leaveControlPage() }
             app.manual.showPage(current, from: previous)
         }
         .onChange(of: recordingContext, initial: true) { previous, current in

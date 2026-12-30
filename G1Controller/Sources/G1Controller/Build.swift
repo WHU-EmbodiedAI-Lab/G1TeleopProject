@@ -4,7 +4,7 @@ import Foundation
 /// bump `build` (and `version` when the minor changes); scripts/build.sh
 /// copies both into the app bundle's Info.plist automatically.
 enum Build {
-    static let version = "1.10.5"
-    static let build = "38"
+    static let version = "1.11.0"
+    static let build = "39"
     static let label = "版本 \(version)（构建 \(build)）"
 }
