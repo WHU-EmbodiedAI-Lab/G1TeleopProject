@@ -279,6 +279,7 @@ final class TeleopModel {
     var returnHint: String? {
         guard showPauseHome, !canPauseHome, !gate.initializing, !pausePending else { return nil }
         if gate.homeAvailable == false {
+            if showReturnPresets { return "未保存回位目标。胸前摆位和垂臂两侧可单独使用。" }
             return supportsHomeCapture == true ? "请在跟随中停稳双臂，点「设为回位姿态」。" : "本次开机未记录初始姿态，仅可原位暂停。"
         }
         if savingHome { return nil }
@@ -523,13 +524,14 @@ final class TeleopModel {
 
     @ObservationIgnored private var handClock = HandPairClock()
     @ObservationIgnored private var lastHeadSend: Double = -.infinity
+    @ObservationIgnored private var lastReturnHeadSend: Double = -.infinity
 
     private func sendFrame(tick: Int) async {
         guard !Task.isCancelled else { return }
         let timestamp = CACurrentMediaTime()
         if let ticket = gate.returnHead {
             if gate.unconfirmedReturnEpoch(at: now) != nil {
-                pauseAfterReturnTimeout()
+                returnTimedOut()
                 return
             }
             guard isConnected, isImmersive, !leavingVR, !stopping, !pausePending,
@@ -537,14 +539,19 @@ final class TeleopModel {
                 resetFollowIntent(reason: "回位连接或机载状态已变化")
                 return
             }
-            guard timestamp - lastHeadSend >= 1.0 / 30,
-                  let head = motion.headSample(at: timestamp),
-                  CACurrentMediaTime() - timestamp < 0.15 else { return }
-            lastHeadSend = timestamp
-            let message = VuerProtocol.cameraMove(timestampMS: Int64(timestamp * 1000), matrix: head,
-                                                 returnSession: (ticket.runtime, ticket.epoch))
-            if await client.send(message) { sentCounter += 1 }
-            return
+            if timestamp - lastReturnHeadSend >= 1.0 / 30,
+               let head = motion.headSample(at: timestamp), CACurrentMediaTime() - timestamp < 0.15 {
+                lastReturnHeadSend = timestamp
+                let message = VuerProtocol.cameraMove(timestampMS: Int64(timestamp * 1000), matrix: head,
+                                                     returnSession: (ticket.runtime, ticket.epoch))
+                guard await client.send(message) else { return }
+                sentCounter += 1
+            }
+            // A scoped pose alone does not refresh the old epoch. Until
+            // acceptance, continue its regular camera and fresh hand pairs.
+            // Losing hands cannot cancel an already accepted head-only path.
+            guard gate.needsHandStream, gate.returnHead != nil, motion.handsFresh,
+                  !Task.isCancelled else { return }
         }
         // During a mode handover or paused upper-body session PC2 still
         // needs live headset poses. No hand command or cached pose is sent.
@@ -577,7 +584,7 @@ final class TeleopModel {
             guard await client.send(packet) else { return }
         }
         guard !Task.isCancelled, revision == actionRevision, connection == client.connectionRevision,
-              gate.returnHead == nil, checkHandStream(),
+              gate.needsHandStream, checkHandStream(),
               pairRevision == motion.interruptedPair, CACurrentMediaTime() - timestamp < 0.15 else { return }
         guard await client.send(message) else { return }
         sentCounter += 1
@@ -590,7 +597,7 @@ final class TeleopModel {
     }
 
     private func currentHeadPacket(_ timestamp: Double) -> Data? {
-        guard gate.returnHead == nil, let head = motion.headSample(at: timestamp) else { return nil }
+        guard gate.needsHandStream, let head = motion.headSample(at: timestamp) else { return nil }
         let session = movement?.manualSession(revision: endpointRevision, now: now)
         if gate.phase == "manual" && session == nil { return nil }
         lastHeadSend = timestamp
@@ -818,9 +825,16 @@ final class TeleopModel {
     var returnGuidance: String { gate.supportsReturnHead ? "请保持佩戴并留在沉浸空间" : "请保持双手可见" }
     var canPause: Bool { !pausePending && (gate.armed || robotFollowing || robotReturning) }
     var showPauseHome: Bool { (gate.stage == .active || gate.stage == .prepared) && gate.supportsReturn && !robotRecording }
-    var canPauseHome: Bool {
-        canPause && gate.canReturn(now) && !savingHome && !stopping && !robotRecording && !recordingPending &&
-        isImmersive && motionReady && isConnected && motion.handsFresh
+    var canPauseHome: Bool { canReturn(.home) }
+    var showReturnPresets: Bool { showPauseHome && gate.supportsPresets }
+    var presetIdentity: RuntimeIdentity? {
+        guard showReturnPresets else { return nil }
+        return gate.returnIdentity(endpoint: endpointRevision)
+    }
+    func canReturn(_ pose: ReturnPose) -> Bool {
+        canPause && gate.canReturn(now, pose: pose) && !savingHome && !stopping && !robotRecording &&
+        !recordingPending && isImmersive && !leavingVR && motionReady && isConnected && motion.handsFresh &&
+        (pose == .home || presetIdentity != nil)
     }
     var canStartRecording: Bool {
         controlAvailable && !savingHome && robotFollowing && gate.stage == .active && !gate.initializing &&
@@ -864,11 +878,13 @@ final class TeleopModel {
         if restarting { return "正在等待 PC2 重启并进入维护状态" }
         if pausePending { return "正在请求原位暂停" }
         if gate.stage == .requestingReturn {
-            return (returnReplyMissing ? "正在核对回位状态，" : "回位请求待确认，") + returnGuidance
+            let pose = gate.requestedPose?.title ?? "回位"
+            return pose + (returnReplyMissing ? "状态核对中，" : "请求待确认，") + returnGuidance
         }
         if robotReturning {
             if gate.stage != .returning { return "机载端报告回位中，请核实或停止回位" }
-            return (gate.returnState == "settling" ? "正在原位停稳，" : "双臂正在回位，") + returnGuidance
+            let pose = gate.requestedPose?.title ?? "回位"
+            return (gate.returnState == "settling" ? "正在原位停稳，" : "正在" + pose + "，") + returnGuidance
         }
         if !controlAvailable { return preparationIssue ?? "等待 PC2 确认跟随条件" }
         if robotFollowing && gate.initializing { return "PC2 正在初始化，保持双手可见" }
@@ -883,7 +899,7 @@ final class TeleopModel {
         if gate.stage == .requesting { return "等待 PC2 确认，超时不会重试" }
         if gate.stage == .prepared {
             if !gate.startable(now) { return "等待 PC2 收到双手数据" }
-            return canPauseHome ? "双手已准备，可开始跟随或回位" : "双手已准备，请手动开始跟随"
+            return ReturnPose.allCases.contains(where: canReturn) ? "双手已准备，可开始跟随或回位" : "双手已准备，请手动开始跟随"
         }
         if let issue = preparationIssue { return issue }
         return motion.handsFresh ? "双手可见，请点「准备双手」" : "等待双手进入头显视野"
@@ -910,7 +926,7 @@ final class TeleopModel {
     private func checkHandStream() -> Bool {
         guard gate.armed else { return false }
         if gate.unconfirmedReturnEpoch(at: now) != nil {
-            pauseAfterReturnTimeout()
+            returnTimedOut()
             return false
         }
         if isConnected, isImmersive, motion.waitingForPair,
@@ -1121,50 +1137,66 @@ final class TeleopModel {
 
     // A fresh pair is required at the button press. Once submitted, a
     // compatible server accepts only the scoped, live headset stream.
-    func pauseAndReturn() {
+    func pauseAndReturn(_ pose: ReturnPose = .home, confirmed: RuntimeIdentity? = nil) {
         let pressed = now
-        // Ignore a second tap on the disappearing blue button. Only the
-        // dedicated stop action may cancel an accepted return.
         guard returnTask == nil, !robotReturning, !pausePending else { return }
-        guard canPauseHome,
-              let command = gate.requestReturnOnce(now: pressed, hands: motion.handsFresh,
-                                                   generation: motion.trackingGeneration) else {
-            pauseInsteadOfReturn("回位未发出，当前条件已变化。")
+        guard canReturn(pose), pose == .home || confirmed == presetIdentity else {
+            robotMessage = pose.title + "未发出，请核对追踪和机载状态。"
             return
         }
-        returnReplyMissing = false
-        startTask?.cancel()
-        startTask = nil
-        robotMessage = ""
         let revision = actionRevision
         let address = robotClient
+        let connection = client.connectionRevision
+        let generation = motion.trackingGeneration
+        let identity = gate.returnIdentity(endpoint: endpointRevision)
         returnTask = Task { @MainActor [weak self] in
             guard let self, revision == self.actionRevision, !Task.isCancelled else { return }
-            guard self.now - pressed < 0.10, self.gate.canSendReturn(self.now),
-                  !self.robotRecording, !self.recordingPending, self.checkHandStream(),
-                  self.gate.beginReturnUpload(now: self.now, connection: self.client.connectionRevision) else {
-                self.pauseInsteadOfReturn("回位未发出，追踪或机载状态已变化。")
+            // Reserve once, immediately before submission. A tap that loses
+            // eligibility must not turn into an unrelated CMD_PAUSE.
+            let t = self.now
+            guard t - pressed < 0.10, self.canReturn(pose),
+                  identity == self.gate.returnIdentity(endpoint: self.endpointRevision),
+                  self.client.connectionRevision == connection, self.motion.trackingGeneration == generation,
+                  let command = self.gate.requestReturnOnce(now: t, hands: self.motion.handsFresh,
+                                                            generation: generation, pose: pose),
+                  self.gate.beginReturnUpload(now: t, connection: connection) else {
+                self.returnTask = nil
+                self.robotMessage = pose.title + "未发出，追踪或机载状态已变化。"
                 return
             }
+            self.startTask?.cancel()
+            self.startTask = nil
+            self.returnReplyMissing = false
+            self.lastReturnHeadSend = -.infinity
+            self.robotMessage = ""
+            // An outstanding poll started before the press cannot confirm
+            // this request. Do not let a late response replace the new epoch.
+            self.statusRevision &+= 1
+            self.readingStatusAt = nil
             let response = await address.command(command)
             guard !Task.isCancelled, revision == self.actionRevision else { return }
             self.returnTask = nil
-            // IPC may have already stopped following or begun moving. A
-            // failed HTTP reply is never a reason to send another command.
-            if self.gate.stage == .requestingReturn { self.returnReplyMissing = response?.ok != true }
+            if self.gate.stage == .requestingReturn {
+                if response?.ok == true {
+                    self.gate.acknowledgeReturn()
+                } else if response?.ok == false, response?.msg != "机载端未确认请求",
+                          self.gate.declineReturn(now: self.now, hands: self.motion.handsFresh,
+                                                  generation: self.motion.trackingGeneration) {
+                    let message = response?.msg
+                    let detail = message == "unavailable" ? "请核对持位、追踪和录制状态。" : (message ?? "")
+                    self.robotMessage = "PC2 未接受" + pose.title + "。" + detail
+                } else {
+                    self.returnReplyMissing = true
+                }
+            }
+            // Never resend a movement command or issue a fallback pause.
+            await self.refreshRobot()
         }
     }
 
-    private func pauseAfterReturnTimeout() {
-        pauseInsteadOfReturn("回位确认超时，PC2 仍报告跟随。")
-    }
-
-    private func pauseInsteadOfReturn(_ reason: String) {
-        guard !gate.returning(now), canPause, robotFollowing else {
-            robotMessage = reason + "请核实机器人状态。"
-            return
-        }
-        pauseFollow(explanation: reason)
+    private func returnTimedOut() {
+        resetFollowIntent(reason: "回位确认超时")
+        robotMessage = "回位未获确认，已停止上行。请核实双臂持位。"
     }
 
     func pauseFollow(explanation: String? = nil) {
@@ -1304,7 +1336,7 @@ final class TeleopModel {
                      following: snap.following, ready: snap.ready, recording: snap.recording,
                      startedAt: startedAt, now: observedAt)
         if let expiredEpoch, snap.hb?.CONTROL_EPOCH == expiredEpoch, gate.following(observedAt) {
-            pauseAfterReturnTimeout()
+            returnTimedOut()
         } else if wasPrepared && !gate.armed && gate.available(observedAt) {
             resetFollowIntent()
             robotMessage = "机载控制状态已变化，请重新准备双手。"

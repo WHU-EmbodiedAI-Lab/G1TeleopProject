@@ -550,6 +550,22 @@ void check(std::string assets, bool enabled, bool targets, bool interrupt, bool 
         assert(status()["returning"] == false && status()["vision_following"] == false);
         // The first reacquired pair starts a new tracking interval. Supply
         // another real pair from within that interval before requesting motion.
+        for (std::string verb : {"CMD_PAUSE_MODEL", "CMD_PAUSE_SIDES"}) {
+            send(head);
+            send(hands);
+            until([&] { return routes.heartbeat().at(verb == "CMD_PAUSE_MODEL" ?
+                                                       "CAN_PAUSE_MODEL" : "CAN_PAUSE_SIDES") == true; });
+            const auto s = status();
+            const auto msg = verb + "." + s["epoch"].dump() + "." + s["sample"].dump();
+            const auto endpoint = "/cmd?c=" + msg;
+            assert(!routes.command(msg).at("ok"));
+            assert(routes.launcher("POST", endpoint, "192.0.2.100", {}).second.at("ok"));
+            assert(!routes.launcher("POST", endpoint, "192.0.2.100", {}).second.at("ok"));
+            assert(status()["returning"] && !status()["vision_following"]);
+            assert(routes.command("CMD_PAUSE").at("ok"));
+            until([&] { return status()["hold_confirmed"] && !status()["returning"]; });
+            assert(status()["return_state"] == "cancelled");
+        }
         send(head);
         send(hands);
         assert(command("CMD_START") && status()["vision_following"] == true);

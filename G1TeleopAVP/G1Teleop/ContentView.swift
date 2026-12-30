@@ -228,17 +228,29 @@ struct ContentView: View {
 
             Divider()
 
-            ViewThatFits(in: .horizontal) {
-                HStack { PauseControls(); HomeControls() }.fixedSize()
-                HStack { PauseControls(); HomeControls() }.labelStyle(.titleOnly).fixedSize()
-                VStack(alignment: .leading) { PauseControls(); HomeControls() }
+            if model.showPauseHome {
+                ViewThatFits(in: .horizontal) {
+                    HStack { PauseControls(); HomeControls() }.fixedSize()
+                    HStack { PauseControls(); HomeControls() }.labelStyle(.titleOnly).fixedSize()
+                    VStack(alignment: .leading) { PauseControls(); HomeControls() }
+                }
+            } else {
+                PauseControls()
+            }
+            if model.showReturnPresets {
+                PresetReturnControls().labelStyle(.titleOnly)
+                Text("胸前摆位会张开双手。垂臂两侧不改变手指。请先确认路径无障碍。")
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Text(model.captureNotice ?? model.homeLabel)
                 .font(.caption.weight(.medium))
                 .fixedSize(horizontal: false, vertical: true)
-            Text("跟随时停稳双臂，点「设为回位姿态」保存 G1 双臂与手腕的实测角度。回位时手指不动。")
-                .font(.caption2).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            if model.showPauseHome {
+                Text("跟随时停稳双臂，点「设为回位姿态」保存 G1 双臂与手腕的实测角度。使用「回位」时手指不动。")
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             Divider()
             HStack(spacing: 10) {
                 Button {

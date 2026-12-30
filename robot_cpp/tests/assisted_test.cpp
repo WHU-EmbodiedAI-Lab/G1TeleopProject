@@ -85,6 +85,13 @@ void tracking() {
         auto e = r.c.epoch();
         assert(!headset(r, "CMD_START"));
         follow(r);
+        // A delayed preset request must never pause or take over a manual session.
+        const auto hb = vision_state(r.c.status(r.t), Json{{"ready", true}}).at("hb");
+        for (const auto *verb : {"CMD_PAUSE_HOME", "CMD_PAUSE_MODEL", "CMD_PAUSE_SIDES"}) {
+            assert(!hb.at(std::string("CAN_") + (verb + 4)).get<bool>());
+            assert(!r.c.command(verb, e, r.fields()["sample"], r.t));
+            assert(r.c.following() && r.c.epoch() == e);
+        }
         assert(!headset(r, "CMD_MOBILE") && !headset(r, "CMD_UPPER"));
         if (std::string(mode) != "mobile")
             assert(!headset(r, "CMD_HEAD_ON"));

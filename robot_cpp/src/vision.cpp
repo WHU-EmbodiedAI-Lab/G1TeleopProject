@@ -344,6 +344,8 @@ Json vision_state(const Json &s, const Json &c) {
               {"CAN_SET_HOME", home_controls && flag(s, "can_set_home")},
               {"RETURN_STATE", optional(s, "return_state", "idle")},
               {"CAN_PAUSE_HOME", home_controls && flag(s, "can_pause_home")},
+              {"CAN_PAUSE_MODEL", home_controls && flag(s, "can_pause_model")},
+              {"CAN_PAUSE_SIDES", home_controls && flag(s, "can_pause_sides")},
               {"INITIALIZING", initializing},
               {"RUNTIME_READY", runtime},
               {"WRITE_FAULTS", optional(c, "write_faults", 0)},
@@ -492,7 +494,8 @@ Reply vision_route(const std::string &method, const std::string &target, const s
     const bool headset = token == "CMD_UPPER" || token == "CMD_MOBILE" ||
                          token == "CMD_HEAD_ON" || token == "CMD_HEAD_OFF";
     if (!(method == "GET" && token == "CMD_START") &&
-        !(method == "POST" && (token == "CMD_PAUSE_HOME" || token == "CMD_SET_HOME" || resume || restart || headset)))
+        !(method == "POST" && (token == "CMD_PAUSE_HOME" || token == "CMD_PAUSE_MODEL" ||
+                               token == "CMD_PAUSE_SIDES" || token == "CMD_SET_HOME" || resume || restart || headset)))
         return deny;
     const auto next = wire.find('.', dot + 1);
     std::uint64_t epoch = 0, sample = 0;

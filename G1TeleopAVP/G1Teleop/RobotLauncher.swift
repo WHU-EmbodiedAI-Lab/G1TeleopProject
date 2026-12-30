@@ -435,6 +435,7 @@ struct SupervisorHeartbeat: Decodable {
     let CONTROL_EPOCH, CONTROL_SAMPLE: Int
     // An older bridge can still pause in place, never initiate a return.
     let RETURNING, CAN_PAUSE_HOME, HOME_AVAILABLE: Bool?
+    let CAN_PAUSE_MODEL, CAN_PAUSE_SIDES: Bool?
     let RETURN_STATE: String?
     let RETURN_HEAD_SUPPORTED: Bool?
     let CAN_ESTOP: Bool?
@@ -537,16 +538,28 @@ enum UplinkObservation {
     }
 }
 
+enum ReturnPose: String, CaseIterable {
+    case home = "HOME", model = "MODEL", sides = "SIDES"
+
+    var title: String {
+        switch self {
+        case .home: return "回位"
+        case .model: return "胸前摆位"
+        case .sides: return "垂臂两侧"
+        }
+    }
+}
+
 enum FollowCommand: Equatable {
     case start(epoch: Int, sample: Int)
     case pause
-    case pauseHome(epoch: Int, sample: Int)
+    case pauseHome(epoch: Int, sample: Int, pose: ReturnPose = .home)
 
     var wire: String {
         switch self {
         case .start(let epoch, let sample): return "CMD_START.\(epoch).\(sample)"
         case .pause: return "CMD_PAUSE"
-        case .pauseHome(let epoch, let sample): return "CMD_PAUSE_HOME.\(epoch).\(sample)"
+        case .pauseHome(let epoch, let sample, let pose): return "CMD_PAUSE_\(pose.rawValue).\(epoch).\(sample)"
         }
     }
 
@@ -591,7 +604,17 @@ struct VisionGate {
     private var serverFollowing = false
     private var serverReturning = false
     private(set) var supportsReturn = false
-    private var homeAllowed = false
+    private(set) var supportsPresets = false
+    private var allowedPoses = Set<ReturnPose>()
+    private(set) var requestedPose: ReturnPose?
+    private var accepted = false
+    // Until PC2 acknowledges, keep publishing the already authorized live
+    // hands. Scoped head frames are harmless before the next epoch exists.
+    var needsHandStream: Bool { returnHead == nil || (stage == .requestingReturn && !accepted) }
+    func returnIdentity(endpoint: Int) -> RuntimeIdentity? {
+        guard let runtime = headRuntime else { return nil }
+        return RuntimeIdentity(endpointRevision: endpoint, runtimeID: runtime, epoch: epoch)
+    }
     private var serverHeld = false
     private var returningFromHold = false
     private var headRuntime: Int?
@@ -619,13 +642,12 @@ struct VisionGate {
     }
     func returning(_ now: Double) -> Bool { serverReturning && now < supervisorFreshUntil }
     var returnRequested: Bool { stage == .requestingReturn || stage == .returning }
-    func canReturn(_ now: Double) -> Bool {
+    func canReturn(_ now: Double, pose: ReturnPose = .home) -> Bool {
         let supervised = (stage == .active && following(now)) || (stage == .prepared && serverHeld && startable(now))
-        return supervised && trackingFresh && !initializing && homeAllowed && now < supervisorFreshUntil - 0.25
+        return supervised && trackingFresh && !initializing && allowedPoses.contains(pose) && now < supervisorFreshUntil - 0.25
     }
-    // A missing or negative HTTP response cannot tell us whether PC2
-    // already changed epochs. The last fresh, still-following heartbeat
-    // can justify a pause only after the acknowledgement window expires.
+    // A response never authorizes another command. Wait for the live
+    // heartbeat to acknowledge the next epoch or confirm the original one.
     func unconfirmedReturnEpoch(at now: Double) -> Int? {
         guard stage == .requestingReturn, now >= acknowledgeBefore, following(now) else { return nil }
         return epoch
@@ -640,6 +662,8 @@ struct VisionGate {
         stage = .idle
         returnHead = nil
         returningFromHold = false
+        requestedPose = nil
+        accepted = false
         handGeneration = -1
         acknowledgeBefore = -Double.infinity
     }
@@ -656,7 +680,8 @@ struct VisionGate {
             return
         }
         if !available(now) { reset() }
-        headRuntime = hb.RETURN_HEAD_SUPPORTED == true && (1...Self.maxID).contains(hb.RUNTIME_ID ?? 0)
+        headRuntime = hb.CONTROL_PHASE == "vision" && hb.RETURN_HEAD_SUPPORTED == true &&
+            (1...Self.maxID).contains(hb.RUNTIME_ID ?? 0)
             ? hb.RUNTIME_ID : nil
         if let returnHead, returnHead.runtime != headRuntime { reset() }
         let prior = phase
@@ -678,11 +703,19 @@ struct VisionGate {
         serverHeld = phase == "vision" && !following && !serverReturning && hb.HOLD_CONFIRMED &&
             hb.CAN_SET_HOME != nil
         initializing = serverFollowing && hb.INITIALIZING
-        supportsReturn = phase == "vision" && hb.CAN_PAUSE_HOME != nil
+        // Return commands belong to the independent vision controller only.
+        // A manual lease keeps the legs and waist under the original owner.
+        supportsPresets = phase == "vision" && (hb.CAN_PAUSE_MODEL != nil || hb.CAN_PAUSE_SIDES != nil)
+        supportsReturn = phase == "vision" && (hb.CAN_PAUSE_HOME != nil || supportsPresets)
         homeAvailable = hb.HOME_AVAILABLE
         homeCustom = hb.HOME_CUSTOM == true
-        homeAllowed = supportsReturn && homeAvailable != false && hb.CAN_PAUSE_HOME == true && !serverReturning &&
-            ready && hb.READY && !recording && hb.HOME_SAVING != true && hb.TRACKING_HOLD != true
+        allowedPoses.removeAll()
+        if !serverReturning && ready && hb.READY && !recording && hb.RECORD_RUNNING != true &&
+            hb.HOME_SAVING != true && hb.TRACKING_HOLD != true && phase == "vision" {
+            if homeAvailable != false && hb.CAN_PAUSE_HOME == true { allowedPoses.insert(.home) }
+            if hb.CAN_PAUSE_SIDES == true { allowedPoses.insert(.sides) }
+            if hb.CAN_PAUSE_MODEL == true { allowedPoses.insert(.model) }
+        }
         returnState = phase == "vision" ? hb.RETURN_STATE : nil
         returnOutcome = nil
         if !following && !serverReturning {
@@ -690,7 +723,10 @@ struct VisionGate {
             case "completed":
                 returnOutcome = hb.HOLD_CONFIRMED ? "双臂回位完成，持位已确认。" : "双臂回位完成，等待持位确认。"
             case "unsettled": returnOutcome = "双臂未能停稳，回位已中止。请核实持位。"
-            case "rejected": returnOutcome = "回位条件不满足，PC2 已改为原位暂停。"
+            case "rejected": returnOutcome = "PC2 未接受回位，请核实双臂持位。"
+            case "hand_unconfirmed": returnOutcome = "未确认双手已张开，请核实手指和双臂姿态。"
+            case "hand_lost": returnOutcome = "手指反馈中断，胸前摆位已中止，请核实持位。"
+            case "timeout": returnOutcome = "回位超时，请核实双臂持位。"
             case "cancelled": returnOutcome = "回位已取消，请核实双臂持位。"
             case "interrupted": returnOutcome = hb.interruptedReturnNotice
             default: break
@@ -723,7 +759,7 @@ struct VisionGate {
         case .active:
             if !serverFollowing || phase != prior || epoch != previousEpoch { reset() }
         case .requestingReturn:
-            if now >= acknowledgeBefore || recording || !trackingFresh {
+            if phase != "vision" || now >= acknowledgeBefore || recording || !trackingFresh {
                 reset()
             } else if serverReturning && epoch == previousEpoch % Self.maxID + 1 {
                 stage = .returning
@@ -777,19 +813,40 @@ struct VisionGate {
         return .start(epoch: epoch, sample: sample)
     }
 
-    mutating func requestReturnOnce(now: Double, hands: Bool, generation: Int) -> FollowCommand? {
-        guard canReturn(now), permitFrames(now: now, hands: hands, generation: generation)
+    mutating func requestReturnOnce(now: Double, hands: Bool, generation: Int,
+                                   pose: ReturnPose = .home) -> FollowCommand? {
+        guard canReturn(now, pose: pose), permitFrames(now: now, hands: hands, generation: generation)
         else { return nil }
         returningFromHold = stage == .prepared
+        requestedPose = pose
+        accepted = false
         stage = .requestingReturn
         acknowledgeBefore = now + 0.8
-        return .pauseHome(epoch: epoch, sample: sample)
+        return .pauseHome(epoch: epoch, sample: sample, pose: pose)
     }
 
     func canSendReturn(_ now: Double) -> Bool {
         stage == .requestingReturn && (returningFromHold ? serverHeld && available(now) : following(now)) &&
-        trackingFresh && !initializing && homeAllowed &&
+        trackingFresh && !initializing && requestedPose.map { allowedPoses.contains($0) } == true &&
         now < supervisorFreshUntil - 0.25 && now < acknowledgeBefore
+    }
+
+    mutating func acknowledgeReturn() {
+        if stage == .requestingReturn { accepted = true }
+    }
+
+    // Preserve only the still-live, unchanged session on an explicit refusal.
+    // Never restore a stopped stream, a cancelled request or an accepted move.
+    mutating func declineReturn(now: Double, hands: Bool, generation: Int) -> Bool {
+        guard stage == .requestingReturn, !accepted, available(now), trackingFresh,
+              !initializing, now < acknowledgeBefore, hands, generation == handGeneration,
+              returningFromHold ? serverHeld : following(now) else { return false }
+        stage = returningFromHold ? .prepared : .active
+        returnHead = nil
+        requestedPose = nil
+        returningFromHold = false
+        acknowledgeBefore = -.infinity
+        return true
     }
 
     // This can only be armed by the local button after final hand checks.

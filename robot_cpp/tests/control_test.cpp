@@ -326,7 +326,9 @@ void return_home() {
     reject.follow();
     reject.vision(.02);
     assert(!reject.c.command("CMD_PAUSE_HOME", reject.c.epoch(), reject.state()["sample"], reject.t, true));
-    assert(reject.state()["return_state"] == "rejected");
+    assert(reject.c.following() && reject.state()["return_state"] == "idle");
+    assert(reject.c.permits(reject.last, reject.t));
+    assert(u.last.gravity_scale == .5);
     Rig cancel;
     cancel.follow();
     cancel.vision(.02);
@@ -342,6 +344,110 @@ void return_home() {
     assert(other.state()["locked"] == false && other.state()["return_state"] == "interrupted");
     other.tick();
     assert(other.last.source == "hold" && other.last.gravity_scale == .5);
+}
+void headset_presets() {
+    // Exercise both presets from live tracking and from an established hold,
+    // even when no home was captured at boot.
+    for (bool model : {false, true}) {
+        Rig mac(true, true);
+        mac.activate_api();
+        Hands fingers{};
+        for (auto &hand : fingers)
+            hand.fill(.65);
+        const auto name = model ? "model" : "sides";
+        assert(mac.c.preset(mac.preset_request(name), fingers, mac.t).first == 200);
+        for (int i = 0; i < 220 && mac.state()["reason"] != "api_move_done"; ++i) {
+            mac.f.q = mac.last.q;
+            mac.c.hand_feedback(mac.last.hands.value_or(fingers), mac.t);
+            mac.tick();
+        }
+        assert(mac.state()["reason"] == "api_move_done");
+        const auto goal = mac.last.q;
+        for (bool paused : {false, true}) {
+            Rig r(true, true);
+            r.follow();
+            r.c.boot_home(std::nullopt);
+            r.vision(.02);
+            r.f.q = r.last.q;
+            if (paused) {
+                assert(r.c.command("CMD_PAUSE", 0, 0, r.t));
+                r.tick(.03, true);
+                r.tick(.03, true);
+            } else {
+                r.tick(.03, true);
+                r.tick(.03, true); // no fresh IK, but confirmed hold and live tracking
+            }
+            assert(!r.state()["home_available"] && !r.state()["can_pause_home"]);
+            assert(!r.state()["can_pause_model"] && r.state()["can_pause_sides"]);
+            const auto cmd = model ? "CMD_PAUSE_MODEL" : "CMD_PAUSE_SIDES";
+            const Id e = r.c.epoch(), sample = r.state()["sample"];
+            assert(!r.c.command("CMD_PAUSE_MODEL", e, sample, r.t));
+            r.c.hand_feedback(fingers, r.t);
+            assert(r.state()["can_pause_model"]);
+            assert(!r.c.command(cmd, e + 1, sample, r.t));
+            assert(!r.c.command(cmd, e, sample + 99, r.t));
+            assert(!r.c.command(cmd, e, sample, r.t, true));
+            assert(r.c.epoch() == e && r.c.following() == !paused);
+            assert(r.c.command(cmd, e, sample, r.t));
+            assert(!r.c.command(cmd, e, sample, r.t));
+            Hands last = fingers;
+            bool opened = false;
+            for (int i = 1; i <= 280 && r.c.returning(); ++i) {
+                const auto before = r.last.q;
+                r.f.q = before;
+                r.c.hand_feedback(last, r.t);
+                r.c.return_head(71, r.c.epoch(), 1000 + i * 30, true, r.t + .029, r.t + .029);
+                r.tick();
+                assert(distance(before, r.last.q) <= .35 * .03 + eps);
+                if (r.last.hands) {
+                    assert(model && r.last.source == "return");
+                    for (int side = 0; side < 2; ++side)
+                        for (int j = 0; j < 6; ++j) {
+                            const double d = last[side][j] - (*r.last.hands)[side][j];
+                            assert(d >= -eps && d <= .03 + eps);
+                        }
+                    last = *r.last.hands;
+                    opened = last == Hands{};
+                }
+            }
+            assert(r.state()["return_state"] == "completed" && r.last.q == goal && opened == model);
+            r.f.q = r.last.q;
+            r.tick();
+            assert(r.last.source == "hold" && r.last.gravity_scale == 1 && !r.last.hands && !r.c.home());
+        }
+    }
+    for (std::string why : {"hand_lost", "cancelled", "hand_unconfirmed", "stop"}) {
+        Rig r(true, true);
+        r.follow();
+        r.vision(.02);
+        Hands fingers{};
+        fingers[0][1] = .75;
+        r.c.hand_feedback(fingers, r.t);
+        assert(r.c.command("CMD_PAUSE_MODEL", r.c.epoch(), r.state()["sample"], r.t));
+        for (int i = 0; i < 16; ++i) {
+            r.f.q = r.last.q;
+            r.c.hand_feedback(fingers, r.t);
+            r.tick(.03, true);
+        }
+        const auto moving = r.last;
+        assert(moving.hands && r.c.permits(moving, r.t));
+        if (why == "hand_lost")
+            r.c.hand_feedback(std::nullopt, r.t);
+        else if (why == "hand_unconfirmed") {
+            for (int i = 0; r.c.returning() && i < 220; i++) {
+                r.f.q = r.last.q;
+                r.c.hand_feedback(fingers, r.t);
+                r.tick(.03, true);
+            }
+        } else
+            assert(r.c.command(why == "stop" ? "CMD_ESTOP" : "CMD_PAUSE", 0, 0, r.t));
+        r.tick();
+        assert(!r.c.permits(moving, r.t) && !r.last.hands && !r.c.returning());
+        if (why == "stop")
+            assert(r.state()["locked"] && r.last.gravity_scale == 0);
+        else
+            assert(r.state()["return_state"] == why && r.last.gravity_scale >= moving.gravity_scale);
+    }
 }
 void return_with_head_only() {
     Rig cold(true, true);
@@ -1332,6 +1438,7 @@ int main() {
     moving_vision_hold();
     frame_deadlines();
     return_home();
+    headset_presets();
     return_with_head_only();
     interrupted_return();
     capture_measured_pose();

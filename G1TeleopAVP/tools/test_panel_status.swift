@@ -346,7 +346,14 @@ struct PanelStatusCheck {
         precondition(!lease.permitsHeadOnly(owned, now: 2.8))
 
         for name in ["upper", "mobile", "full", "sport"] {
-            var data: [String: Any] = ["CONTROL_PHASE": "manual", "MANUAL_MODE": name, "CAN_VISION": true]
+            // Even inconsistent permissions in a manual heartbeat cannot
+            // enable any of the three independent vision return paths.
+            var data: [String: Any] = [
+                "CONTROL_PHASE": "manual", "MANUAL_MODE": name, "CAN_VISION": true,
+                "CAN_PAUSE_HOME": true, "HOME_AVAILABLE": true, "CAN_PAUSE_MODEL": true,
+                "CAN_PAUSE_SIDES": true, "RETURN_HEAD_SUPPORTED": true, "HOLD_CONFIRMED": true,
+                "CAN_SET_HOME": true
+            ]
             let waiting = try snap(data)
             let other = movement(waiting)!
             precondition(other.confirmation(.upper, now: 1.1) == nil && other.confirmation(.mobile, now: 1.1) == nil)
@@ -360,11 +367,18 @@ struct PanelStatusCheck {
             data["CONTROL_SAMPLE"] = 4
             data["TRACKING_FRESH"] = true
             observe(&gate, try snap(data))
+            precondition(!gate.supportsReturn && !gate.supportsPresets && gate.returnIdentity(endpoint: 1) == nil)
+            for pose in ReturnPose.allCases {
+                precondition(gate.requestReturnOnce(now: 1.06, hands: true, generation: 1, pose: pose) == nil)
+            }
             precondition(gate.requestOnce(now: 1.06, hands: true, generation: 1) == .start(epoch: 11, sample: 4))
             let requesting = gate
             let live = try snap(data, following: true)
             observe(&gate, live)
             precondition(gate.showsFollowToolbar(1.07) && !gate.canReturn(1.07))
+            for pose in ReturnPose.allCases {
+                precondition(gate.requestReturnOnce(now: 1.07, hands: true, generation: 1, pose: pose) == nil)
+            }
             let panel = movement(live)!
             let borrowed = panel.manualSession(revision: 1, now: 1.1)!
             precondition(borrowed.runtime == 10 && borrowed.epoch == 11)

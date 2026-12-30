@@ -192,7 +192,7 @@
 				"CODE_SIGN_ENTITLEMENTS[sdk=xros*]" = "$(G1_WIFI_ENTITLEMENTS_$(G1_WIFI_ACCESS))";
 				G1_WIFI_ACCESS = NO;
 				G1_WIFI_ENTITLEMENTS_YES = G1Teleop.entitlements;
-				CURRENT_PROJECT_VERSION = 34;
+				CURRENT_PROJECT_VERSION = 36;
 				DEVELOPMENT_TEAM = SC46F59B7Y;
 				DEVELOPMENT_ASSET_PATHS = "";
 				ENABLE_PREVIEWS = YES;
@@ -209,7 +209,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.7.14;
+				MARKETING_VERSION = 1.9.0;
 				OTHER_SWIFT_FLAGS = "-disable-sandbox";
 				PRODUCT_BUNDLE_IDENTIFIER = com.yifan.G1Teleop;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -231,7 +231,7 @@
 				"CODE_SIGN_ENTITLEMENTS[sdk=xros*]" = "$(G1_WIFI_ENTITLEMENTS_$(G1_WIFI_ACCESS))";
 				G1_WIFI_ACCESS = NO;
 				G1_WIFI_ENTITLEMENTS_YES = G1Teleop.entitlements;
-				CURRENT_PROJECT_VERSION = 34;
+				CURRENT_PROJECT_VERSION = 36;
 				DEVELOPMENT_TEAM = SC46F59B7Y;
 				DEVELOPMENT_ASSET_PATHS = "";
 				ENABLE_PREVIEWS = YES;
@@ -248,7 +248,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.7.14;
+				MARKETING_VERSION = 1.9.0;
 				OTHER_SWIFT_FLAGS = "-disable-sandbox";
 				PRODUCT_BUNDLE_IDENTIFIER = com.yifan.G1Teleop;
 				PRODUCT_NAME = "$(TARGET_NAME)";

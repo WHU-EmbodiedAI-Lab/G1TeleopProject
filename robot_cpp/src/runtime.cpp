@@ -585,7 +585,7 @@ struct Runtime::State {
     }
     Json command(const std::string &msg, const std::string &path = "") {
         static const std::regex form(
-            R"(^(CMD_UPPER|CMD_MOBILE|CMD_HEAD_ON|CMD_HEAD_OFF|CMD_START|CMD_PAUSE_HOME|CMD_SET_HOME|CMD_RESTART|CMD_RESUME)\.([1-9][0-9]{0,15})\.([1-9][0-9]{0,15})$)");
+            R"(^(CMD_UPPER|CMD_MOBILE|CMD_HEAD_ON|CMD_HEAD_OFF|CMD_START|CMD_PAUSE_HOME|CMD_PAUSE_MODEL|CMD_PAUSE_SIDES|CMD_SET_HOME|CMD_RESTART|CMD_RESUME)\.([1-9][0-9]{0,15})\.([1-9][0-9]{0,15})$)");
         std::smatch m;
         bool with_id = std::regex_match(msg, m, form);
         Lock guard(mu);
@@ -638,7 +638,8 @@ struct Runtime::State {
                 }
                 return {{"ok", false}, {"msg", "请在跟随中保持双臂稳定，等录制和保存结束"}};
             }
-            if (m[1] == "CMD_PAUSE_HOME") {
+            const bool returning = m[1] == "CMD_PAUSE_HOME" || m[1] == "CMD_PAUSE_MODEL" || m[1] == "CMD_PAUSE_SIDES";
+            if (returning) {
                 if (!running || maintenance || path != "/cmd?c=" + msg)
                     return {{"ok", false}, {"msg", "unavailable"}};
                 if (pending_home || convert_pending)
@@ -647,6 +648,8 @@ struct Runtime::State {
             // Only the authenticated POST may resume via the headset route.
             if (e <= max_id && s <= max_id && (!resume || (may_resume() && path == "/cmd?c=" + msg)))
                 ok = ctrl.command(m[1], e, s, t, recording || r.at("flushing").get<bool>());
+            if (!ok && returning)
+                return {{"ok", false}, {"msg", "回位未受理，请确认录制已结束、双臂停稳且追踪与反馈正常"}};
             if (ok && resume)
                 ok = finish_resume(t);
         }
