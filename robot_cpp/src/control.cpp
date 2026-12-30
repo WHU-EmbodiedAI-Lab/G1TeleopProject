@@ -1276,7 +1276,13 @@ Output Control::output(double t) {
     }
     o.q = *hold_;
     o.effort = hold_effort_;
-    if (!std::isfinite(used_))
+    // A missed IK update freezes motion, not gravity support. During motion
+    // freeze() selects feedback instead of the last goal, so publish() must
+    // recompute gravity at the held pose. Only a successful vision write in
+    // this epoch establishes support. Never replay its goal, hands or lease.
+    if (following_ && !vision_sdk_ && confirmed_write_)
+        o.gravity_scale = confirmed_write_->gravity_scale;
+    else if (!std::isfinite(used_))
         o.gravity_scale = interrupted_support_;
     return o;
 }

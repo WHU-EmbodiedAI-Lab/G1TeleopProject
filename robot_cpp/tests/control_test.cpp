@@ -212,6 +212,54 @@ void tracking() {
     r.api("stop");
     assert(!r.c.permits(r.last, r.t));
 }
+void moving_vision_hold() {
+    // The 30 Hz writer can run twice between successive headset solutions.
+    // A moving arm freezes at feedback, not at the last commanded angle.
+    for (double support : {.35, 1.}) {
+        Rig r(true, true);
+        r.follow();
+        const auto epoch = r.c.epoch();
+        Output target;
+        target.q[0] = -.02;
+        target.q[7] = -.015;
+        target.hands.emplace();
+        target.gravity_scale = support;
+        assert(r.c.vision(epoch, target, r.t, r.t));
+        r.tick(.03, true);
+        const auto sent = r.last;
+        assert(sent.source == "vision" && sent.hands && sent.gravity_scale == support);
+
+        r.f.q[0] = -.009;
+        r.f.q[7] = -.006;
+        r.f.dq[3] = .23;
+        r.tick(.03, true);
+        const auto frozen = r.last;
+        assert(frozen.source == "hold" && frozen.q == r.f.q && !frozen.hands);
+        assert(frozen.gravity_scale == support && r.c.epoch() == epoch);
+        target.q[0] = -.2;
+        if (support < 1.) {
+            // Longer gaps still require a pair of fresh solutions.
+            r.f.q[0] += .002;
+            r.tick(.03, true);
+            assert(!r.c.permits(sent, r.t));
+            assert(r.last.source == "hold" && r.last.q == frozen.q && !r.last.hands);
+            assert(r.last.gravity_scale == support);
+            assert(r.c.vision(epoch, target, r.t, r.t));
+            r.tick(.03, true);
+            assert(r.last.source == "hold" && !r.last.hands && r.last.gravity_scale == support);
+        }
+        assert(r.c.vision(epoch, target, r.t, r.t));
+        r.tick(.03, true);
+        assert(r.last.source == "vision" && r.last.hands && r.last.gravity_scale == support);
+        assert(distance(r.last.q, frozen.q) <= .03 + eps);
+        r.tick(.03, true);
+        assert(r.last.source == "hold" && r.last.gravity_scale == support);
+        assert(r.c.command("CMD_ESTOP", 0, 0, r.t));
+        r.tick();
+        assert(!r.c.following() && r.c.epoch() != epoch && !r.c.permits(frozen, r.t));
+        assert(r.last.gravity_scale == 0 && r.last.effort == Arm{} && !r.last.hands);
+    }
+}
 void frame_deadlines() {
     Rig r(true, true);
     r.follow();
@@ -1153,6 +1201,7 @@ int main() {
     resume_standby();
     automatic_api();
     tracking();
+    moving_vision_hold();
     frame_deadlines();
     return_home();
     return_with_head_only();
