@@ -209,7 +209,8 @@ void Control::leave_manual(double now, const char *reason) {
         if ((why == "manual_exit" || why == "manual_stopped") && frame_ &&
             fresh(now, frame_->stamp, .10) && gait_ && gait_->status().sdk_authority) {
             auto &m = *manual_;
-            auto &h = m.handover.emplace();
+            // GCC 9 on PC2 rejects zero-argument emplace for this nested aggregate.
+            auto &h = m.handover.emplace(Manual::Handover{});
             h.weight = m.weight;
             h.origin = m.weight == 1 && active(now) && valid_arm(sent_) &&
                        distance(sent_, frame_->q) <= .108 ? sent_ : frame_->q;
