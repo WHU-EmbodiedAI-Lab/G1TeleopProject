@@ -106,6 +106,8 @@ import Carbon.HIToolbox
             CommandMenu("机器人") {
                 Button("急停并保持") { app.stop() }.keyboardShortcut(".",modifiers:.command)
                     .disabled(!app.monitoring)
+                Button("重启 PC2 服务…") { app.requestServiceRestart() }
+                    .disabled(!app.canRequestServiceRestart)
                 Divider()
                 Button(Page.manual.rawValue) { app.page = .manual }.keyboardShortcut("j", modifiers: .command)
                 Button(Page.chat.rawValue) { app.page = .chat }.keyboardShortcut("d", modifiers: [.command, .shift])
@@ -136,6 +138,11 @@ struct MenuContent: View {
             else { Text("Vision Pro 电量未知") }
         }
         Button("急停并保持",systemImage:"stop.fill") { app.stop() }.disabled(!app.monitoring)
+        Button("重启 PC2 服务…", systemImage: "arrow.clockwise.circle") {
+            open(id: "console")
+            NSApp.activate(ignoringOtherApps: true)
+            app.requestServiceRestart()
+        }.disabled(!app.canRequestServiceRestart)
         Divider()
         if archive.recording {
             Button("结束录制并保存") { Task { await archive.finish() } }.disabled(archive.saving)
@@ -203,6 +210,40 @@ private struct ManualSessionBanner: View {
     }
 }
 
+// An inline confirmation leaves the emergency stop and its shortcuts usable.
+private struct ServiceRestartBanner: View {
+    @EnvironmentObject var app: Console
+
+    var body: some View {
+        if let confirmation = app.restartConfirmation {
+            HStack(spacing: 12) {
+                Label("重启 PC2 服务将停止运动和机载录制，中断持位与图传，机器人可能跌倒或落臂。请确认整机和双臂已有独立支撑，周围人员已撤离。",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                Button("取消") { app.cancelServiceRestart() }
+                Button("已支撑并清场，重启", role: .destructive) {
+                    Task { await app.confirmServiceRestart(confirmation) }
+                }
+            }
+            .padding(.horizontal, 18).padding(.vertical, 10).background(.orange.opacity(0.15))
+        } else if let notice = app.restartNotice {
+            HStack {
+                Label(notice, systemImage: "arrow.clockwise.circle")
+                Spacer()
+                if app.restartInProgress {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Button { app.dismissRestartNotice() } label: {
+                        Label("关闭重启提示", systemImage: "xmark.circle").labelStyle(.iconOnly)
+                    }.buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 18).padding(.vertical, 8).background(.orange.opacity(0.1))
+        }
+    }
+}
+
 struct ContentView: View {
     @StateObject private var recordingSync = RobotRecordingSync()
     @StateObject private var conversation = ChatModel()
@@ -257,6 +298,7 @@ struct ContentView: View {
                     }
                     .padding(.horizontal, 18).padding(.vertical, 8).background(.orange.opacity(0.14))
                 }
+                ServiceRestartBanner()
                 FingerFaultBanner(manual: app.manual)
                 if let issue=app.issue {
                     banner(issue,color:.orange)
@@ -312,6 +354,13 @@ struct ContentView: View {
                     Button { app.page = .links } label: {
                         StatusDot(app.linkTitle,app.awaitingStop ? .red : app.simulated ? .orange : app.online ? .green : .secondary)
                     }.help("管理连接")
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button { app.requestServiceRestart() } label: {
+                        Label("重启 PC2 服务…", systemImage: "arrow.clockwise.circle").labelStyle(.iconOnly)
+                    }
+                    .disabled(!app.canRequestServiceRestart)
+                    .help("重启 PC2 服务，运动、机载录制、持位与图传将中断")
                 }
                 if app.snapshot?.locked == true && !app.simulated {
                     ToolbarItem(placement:.primaryAction) {
@@ -374,6 +423,7 @@ struct ContentView: View {
             app.manual.disappear()
             recordingSync.disconnect()
             if app.resumeConfirmation != nil { app.cancelResume() }
+            app.cancelServiceRestart()
         }
         .onChange(of:app.host) { _, host in
             if !cameras.running { cameras.host=host }

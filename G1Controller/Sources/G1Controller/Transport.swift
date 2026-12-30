@@ -97,6 +97,7 @@ struct Snapshot: Codable, Equatable {
     var apiAvailable: Bool?, canResume: Bool?
     var macResumeSupported: Bool?
     var restartPending: Bool?, runtimeId: Int?
+    var serviceRestartMs: Int?, baseMoving: Bool?
     var trackingHold: Bool?, trackingRecovery: Bool?
 
     static func decode(_ data: Data) throws -> Snapshot {
@@ -168,6 +169,7 @@ enum MoveTarget: Sendable {
 enum MacRequest: Sendable {
     case status, sample, stop, activate
     case resume(runtime: Int, epoch: Int, sample: Int)
+    case serviceRestart(runtime: Int, epoch: Int, ticket: Int)
     case apiTarget(epoch: Int, sample: Int, seq: Int, q: [Double])
     case apiMove(epoch: Int, sample: Int, target: MoveTarget)
 
@@ -180,6 +182,7 @@ enum MacRequest: Sendable {
         case .status, .sample: "status"
         case .stop: "mac/stop"
         case .resume: "mac/resume"
+        case .serviceRestart: "mac/service-restart"
         case .activate: "mac/activate"
         case .apiTarget: "api/target"
         case .apiMove: "api/move"
@@ -190,6 +193,8 @@ enum MacRequest: Sendable {
         switch self {
         case .status, .sample: nil
         case .stop, .activate: [:]
+        case .serviceRestart(let runtime, let epoch, let ticket):
+            ["runtime_id": runtime, "epoch": epoch, "service_restart_ms": ticket, "confirmed": true]
         case .resume(let runtime, let epoch, let sample):
             ["runtime_id": runtime, "epoch": epoch, "sample": sample]
         case .apiTarget(let epoch, let sample, let seq, let q):

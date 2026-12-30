@@ -29,6 +29,7 @@ def main():
         parser.add_argument("--" + option, type=Path, required=True)
     args = parser.parse_args()
     sources = args.mac / "Sources" / "G1Controller"
+    transport = (sources / "Transport.swift").read_text()
     files = ["Transport.swift", "ControlStatus.swift", "TrafficMeter.swift"]
     # The control-only harness does not open any camera. Current camera sources
     # require app resources and the display calibration store, covered by SwiftPM.
@@ -36,18 +37,30 @@ def main():
         files.append("CameraTransport.swift")
     # Older supervisors predate the restart endpoint and runtime identity field.
     flags = []
-    stop_only = "var macStopOnly:" in (sources / "Transport.swift").read_text()
+    stop_only = "var macStopOnly:" in transport
     if stop_only:
         flags += ["-D", "HAS_MAC_STOP_ONLY"]
-    if "case restart(" in (sources / "Transport.swift").read_text():
+    if "case restart(" in transport:
         flags += ["-D", "HAS_RESTART"]
-    if "case release(" in (sources / "Transport.swift").read_text():
+    if "case release(" in transport:
         flags += ["-D", "HAS_RELEASE"]
     if "var validRuntime:" in (sources / "ControlStatus.swift").read_text():
         flags += ["-D", "HAS_RUNTIME"]
     with tempfile.TemporaryDirectory(prefix="g1-swift-transport-") as tmp:
         executable = Path(tmp) / "check"
-        subprocess.run(["swiftc", *flags, *(sources / name for name in files),
+        inputs = [sources / name for name in files]
+        if "ManualHTTPServer." in transport:
+            inputs.append(sources / "ManualHTTPServer.swift")
+        if "ManualStatus." in transport:
+            # ManualStatus shares a source file with the GUI controller. Compile
+            # the actual model declarations without pulling in the app or
+            # duplicating the set of modes permitted by Snapshot.decode.
+            models = (sources / "ManualController.swift").read_text().partition(
+                "@MainActor final class ManualController")[0]
+            model_file = Path(tmp) / "ManualModels.swift"
+            model_file.write_text(models)
+            inputs.append(model_file)
+        subprocess.run(["swiftc", *flags, *inputs,
                         Path(__file__).with_suffix(".swift"), "-o", executable], check=True)
         with fixture(args.build, args.assets, args.lab_root, mac_stop_only=stop_only,
                      vision_independent=stop_only) as info:

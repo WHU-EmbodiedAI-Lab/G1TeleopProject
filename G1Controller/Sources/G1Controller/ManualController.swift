@@ -10,7 +10,7 @@ struct ManualJoint: Identifiable, Decodable {
 }
 
 struct ManualStatus: Decodable {
-    enum Confirmation { case ordinary, suspended, grounded }
+    enum Confirmation: Hashable { case ordinary, suspended, grounded }
     let runtimeId: Int
     let epoch, sample: UInt64
     let mode, authority: String
@@ -20,6 +20,7 @@ struct ManualStatus: Decodable {
     let retakeAvailable: Bool?
     let retakeMode, retakeReason: String?
     let directModes, standbyReady, lockedStance: Bool?
+    let visionOwnsMode, canTakeoverVision: Bool?
     let preflight: String?
     let rollDeg, pitchDeg: Double?
     var standingCheck: String {
@@ -262,7 +263,7 @@ struct ManualStatus: Decodable {
             return "上次切换因站姿中止，现在可重新申请。"
         }
         if reason.hasPrefix("transition_") ||
-           ["unsafe_posture", "stand_not_level", "balance_not_stable", "odometry_unavailable", "not_stationary", "unsupported_fsm", "ground_required",
+           ["hold_unsettled", "recording_busy", "unsafe_posture", "stand_not_level", "balance_not_stable", "odometry_unavailable", "not_stationary", "unsupported_fsm", "ground_required",
             "gait_lost", "waist_tracking_error", "waist_feedback_invalid", "manual_tracking_error", "manual_expired", "hand_feedback_expired",
             "low_authority_lost"].contains(reason) { return Self.explain(reason) }
         if switching {
@@ -315,7 +316,10 @@ struct ManualStatus: Decodable {
         case "retake_fault": "机载故障尚未恢复，请先核查机器人。"
         case "retake_unstable": "请等机器人站稳、关节静止且反馈稳定后再接管。"
         case "retake_mode_required": "请先选择可接管的模式。"
-        case "controller_busy", "manual_busy": "请先结束当前动作，等待机器人持位。"
+        case "controller_busy", "manual_busy": "当前动作或控制权交接尚未结束。请核对头显跟随、回位和 VLA 状态。"
+        case "hold_settling": "正在补偿双臂重力，等待持位稳定。"
+        case "hold_unsettled": "双臂持位尚未稳定。请等待停稳并检查关节偏差后再切换。"
+        case "recording_busy": "请先结束机载录制，等数据保存和转换完成后再切换。"
         case "manual_inactive", "manual_expired": "手动控制已超时，目标已取消。请重新选择模式。"
         case "switch_rejected", "switch_cancelled", "switch_unconfirmed", "restore_unconfirmed", "release_unconfirmed":
             "未确认控制权交接，请保持支撑并核对机载状态。"
@@ -433,6 +437,7 @@ struct ManualDriveSpeed: Equatable {
             return "请先连接 PC2，等待最新控制状态。"
         }
         if s.emergencyStopActive { return ManualStatus.explain("retake_emergency") }
+        if s.visionOwnsMode == true { return "请暂停头显跟随并停稳，再点目标模式接管。" }
         if busy || jogging || s.moving || s.deepSeekBusy || s.visionFollowing == true || s.switching || s.modelPositioning == true ||
            releasingVla || console?.manualBlocked != false {
             return ManualStatus.explain("retake_busy")
@@ -788,7 +793,8 @@ struct ManualDriveSpeed: Equatable {
             return
         }
         var payload = identifiers(s)
-        let nextClient = retaking ? Self.newClient() : client
+        let takingOver = retaking || (action == "mode" && fields["takeover"] as? Bool == true)
+        let nextClient = takingOver ? Self.newClient() : client
         payload["client"] = nextClient
         payload.merge(fields) { _, fresh in fresh }
         guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return }
@@ -813,7 +819,7 @@ struct ManualDriveSpeed: Equatable {
                 } else if target == requested, ack?["accepted"] as? Bool == true,
                           ack?["runtime_id"] as? Int == s.runtimeId,
                           let epoch = (ack?["epoch"] as? NSNumber)?.uint64Value,
-                          !retaking || epoch != s.epoch {
+                          !takingOver || epoch != s.epoch {
                     self.client = nextClient
                     self.ownedEpoch = epoch
                 } else {
@@ -833,19 +839,39 @@ struct ManualDriveSpeed: Equatable {
         // press belongs to the new session, even when the mode is unchanged.
         submit("retake", ["mode": mode])
     }
-    func changeMode(_ mode: String, epoch: UInt64, confirmed: ManualStatus.Confirmation) {
+    func exitMode(epoch: UInt64) {
         stopJog()
-        guard let s = status, s.epoch == epoch, s.mode != mode, !externalOwner else { return }
-        if mode == "off" {
-            submit("mode", ["mode": mode])
+        guard let s = status, s.epoch == epoch, owns(s) else { return }
+        submit("mode", ["mode": "off"])
+    }
+    func modeAction(for target: String) -> ManualModeAction {
+        guard connected, let s = status, s.runtimeId == runtime, let console else {
+            return .blocked("请连接 PC2 并等待关节反馈。")
+        }
+        if busy || s.switching { return .blocked(ManualStatus.explain("switching")) }
+        if console.awaitingStop || console.resuming || console.snapshot?.locked == true {
+            return .blocked("请先核对急停或故障状态。")
+        }
+        if console.vlaBusy || releasingVla { return .blocked(ManualStatus.explain("vla_busy")) }
+        if console.poseMoving || console.poseConfirmation != nil || console.snapshot?.isReturning == true {
+            return .blocked("请先结束摆位或回位。")
+        }
+        if console.armActivationPending || console.snapshot?.activationPending == true {
+            return .blocked("正在启用双臂，请等待机载反馈。")
+        }
+        if jogging { return .blocked("请先松开方向键并等机器人停稳。") }
+        return s.modeAction(for: target, externalOwner: externalOwner)
+    }
+    func changeMode(_ request: ManualModeRequest) {
+        // Only the button that advertised this exact operation can authorize
+        // it. A poll may refresh the sample, never the operator's consent.
+        guard visible, console?.page == .manual else { return }
+        let current = modeAction(for: request.target)
+        guard current == .change(request) else {
+            message = current.issue ?? ManualStatus.explain("stale_epoch")
             return
         }
-        guard s.directModes == true, s.hardwareKnown, !s.moving, !s.deepSeekBusy, s.visionFollowing != true,
-              mode != "sport" || s.sportSupported == true,
-              s.confirmation(for: mode) == confirmed else { return }
-        var fields: [String: Any] = ["mode": mode, "direct": true, "supported": confirmed != .ordinary]
-        if confirmed == .grounded { fields["grounded"] = true }
-        submit("mode", fields)
+        submit("mode", request.fields)
     }
     func setJoint(_ id: Int, degrees: Double) {
         guard degrees.isFinite, status?.controlsUpper == true, status?.visionFollowing != true,

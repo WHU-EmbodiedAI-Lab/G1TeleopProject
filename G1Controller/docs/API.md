@@ -1,6 +1,6 @@
 # G1 控制桥 HTTP 接口
 
-[C++ 机载服务](../../robot_cpp/README.md)的 v1 接口提供反馈、双臂启用、急停、录制和目标提交。头显跟随与回位优先，机载端按控制状态判断能否接收 API 动作。Vision Pro 的跟随、暂停、回位和维护重启走[头显接口](../../robot_cpp/docs/VISION.md)。
+[C++ 机载服务](../../robot_cpp/README.md)的 v1 接口提供反馈、双臂启用、急停、服务重启、录制和目标提交。头显跟随与回位优先，机载端按控制状态判断能否接收 API 动作。Vision Pro 的跟随、暂停、回位和维护重启走[头显接口](../../robot_cpp/docs/VISION.md)。
 
 按关节编号调角、控制灵巧手、按距离和转角移动，请使用[手动控制 API](ManualControl.md)。Mac 和 PC2 均可通过 `POST /v1/manual/mode` [直接切换三种模式](ManualControl.md#直接切换模式)，无需遥控器。交接期间也要保活，等目标模式就绪后再发送动作。手动接口与下文的 VLA 双臂目标接口共享控制器，使用独立的模式、角度单位和会话。手动控制期间不能同时启动头显跟随或独立的低层模型任务。在「移动 + 上肢」内可[单独授予或撤销上肢 VLA 控制权](ManualControl.md#移动模式的摆位和-vla-授权)，撤销后继续保活即可保留腰臂持位。
 
@@ -45,10 +45,11 @@ python3 examples/vla_client.py --port 18765 --token-file "$HOME/.config/g1-vla/a
 | `POST /v1/mac/activate` | Mac | `{}` | 请求首次启用双臂控制器。须具备 `can_activate_arms` 条件，后续检查 `runtime_ready` 和 `hold_confirmed` |
 | `POST /v1/mac/resume` | Mac | `runtime_id`、`epoch`、`sample` | 操作员明确确认后，解除当次软件急停并恢复待命 |
 | `POST /v1/mac/stop` | Mac | `{}` | 请求停止跟随或回位、尝试双臂持位并拒绝新动作。无需 `epoch` 或监督会话 |
+| `POST /v1/mac/service-restart` | Mac | `runtime_id`、`epoch`、`service_restart_ms`、`confirmed: true` | 操作员确认独立支撑与清场后，申请[重启 PC2 服务](#维护重启) |
 | `POST /v1/api/target` | API | `{"epoch":E,"sample":S,"seq":N,"q":Q}` | 从当前有效观测提交一组双臂绝对关节角，机载端按[切换条件](#自动切换)受理或拒绝 |
 | `/v1/manual/*` | PC2 的 API 角色或 Mac 的独立本机令牌 | 见[手动写入协议](ManualControl.md#写入协议) | 仅手动接口可通过 Mac 回环端口 `18796` 访问。PC2 仍使用 `8765` |
 
-Mac 的常规轮询、触觉刷新和本机采集使用同一个 GET 路径。机载录制使用[资料接口](#机载摆位和资料同步)。急停使用独立 HTTP 会话。默认配置拒绝[旧监督接口](#旧版监督接口)，即使调用者持有旧会话标识也无法切源、复位或重启。凭据和来源校验仍然生效。
+Mac 的常规轮询、触觉刷新和本机采集使用同一个 GET 路径。机载录制使用[资料接口](#机载摆位和资料同步)。急停使用独立 HTTP 会话。默认配置拒绝通过[旧监督接口](#旧版监督接口)切源、复位或重启。凭据和来源校验仍然生效。
 
 ## 成功响应与状态
 
@@ -66,7 +67,7 @@ Mac 的常规轮询、触觉刷新和本机采集使用同一个 GET 路径。�
 | `supervision_required` | 默认 `false`。兼容旧监督协议时为 `true`，新版 Mac 始终不发送监督心跳 |
 | `vision_independent` | `true` 表示 `mode=vision` 允许头显在 `mac_online=false` 时独立工作。正常启动时默认授权 Vision Pro。字段缺失或为 `false` 时，仍按旧版监督要求处理 |
 | `can_release_supervision` | 兼容字段。仅在已有监督、未启动驱动、无外部授权且未锁定时允许释放真机会话 |
-| `runtime_id`、`can_restart`、`restart_pending` | 当前服务实例标识、是否具备维护重启条件、重启是否已受理并等待退出。`can_restart` 只表示机载条件，不能从新版 Mac 重启。`runtime_id` 与控制代次 `epoch` 独立 |
+| `runtime_id`、`service_restart_ms`、`restart_pending` | 服务实例标识、当前 PC2 单调时钟毫秒票据、重启是否已受理并等待退出。`runtime_id` 与控制代次 `epoch` 独立。`can_restart` 属于旧协议 |
 | `tracking_hold`、`tracking_recovery` | 头显追踪等待或失效后已请求持位、正在逐渐恢复速度上限。是否仍在跟随以 `vision_following` 为准，实际持位需另查 `hold_confirmed` |
 | `mac_online`、`vision_online`、`vision_following`、`api_online` | 旧 Mac 监督心跳、头显跟踪、头显跟随、有效 API 目标。默认配置下即使 Mac 正在查询，`mac_online` 仍为 `false` |
 | `api_available` | 当前能否提交 API 目标。它可在 `mode=vision` 时为真。首条目标还需使用符合条件的新持位样本 |
@@ -112,7 +113,15 @@ Mac 发出急停后，若未确认结果，会先回读状态再决定是否重�
 
 ### 维护重启
 
-默认配置下，仅头显可通过 [8099 接口](../../robot_cpp/docs/VISION.md)申请冷待命维护重启。`restart_pending=true` 表示请求已受理。检查 `runtime_id` 变化、新进程报告 `mode=stopped`、`locked=true`、`reason=maintenance_lock`、`restart_pending=false`，并核对双臂尚未启动。HTTP 成功或 `epoch` 变化都不足以确认重启完成。
+Mac 使用 `mac.token` 向 `POST /v1/mac/service-restart` 发送一次请求。头显使用 [8099 接口](../../robot_cpp/docs/VISION.md)。重启会停止运动和机载录制，中断持位与图传。确认整机、双臂有独立支撑且周围人员已撤离后才可提交。各控制模式、急停、故障、录制和反馈未就绪时均可请求重启。
+
+```json
+{"runtime_id":1234,"epoch":7,"service_restart_ms":5849321,"confirmed":true}
+```
+
+确认只适用于当前真机连接、`runtime_id` 和 `epoch`，30 秒后失效。提交时使用最近 0.9 秒内状态的正整数 `service_restart_ms`，不使用本地时钟或关节样本，不依赖 `ready` 或 `can_restart`。旧服务缺少票据时请更新 PC2 服务。新版服务未发出票据时请检查托管配置。
+
+返回快照的 `restart_pending=true` 仅表示已受理。Mac 继续轮询，即使回执丢失也不自动重试。需观察到 `runtime_id` 变化、`mode=stopped`、`locked=true`、`restart_pending=false`，并核对控制器未激活、没有启用请求、跟随、回位、移动或 API 动作。新进程默认保留软件急停或进入软件急停，维护锁与故障锁继续生效。原动作不会自动恢复。60 秒仍未确认时请保持现场保护并核查 PC2。
 
 ## 自动切换
 

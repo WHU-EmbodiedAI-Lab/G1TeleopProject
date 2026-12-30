@@ -58,6 +58,105 @@ final class ManualModeTests: XCTestCase {
         XCTAssertThrowsError(try status("unknown"))
     }
 
+    func testPausedLowLevelCanEnterModesDirectlyEvenBeforeManualReady() throws {
+        let paused = try status("off", [
+            "authority": "vision", "reason": "vision_stop", "ready": false,
+            "direct_modes": true, "hardware_known": true, "low_level": true,
+            "low_active": true, "mobile_ready": false, "fsm": -1, "standby_ready": true,
+            "preflight": "ready", "roll_deg": 3.1, "pitch_deg": 8.7
+        ])
+        let upper = try XCTUnwrap(paused.modeAction(for: "upper", externalOwner: false).request)
+        XCTAssertEqual(upper.confirmation, .ordinary)
+        XCTAssertEqual(Set(upper.fields.keys), ["mode", "direct"])
+        XCTAssertEqual(upper.fields["direct"] as? Bool, true)
+        for target in ["mobile", "sport"] {
+            let action = try XCTUnwrap(paused.modeAction(for: target, externalOwner: false).request)
+            XCTAssertEqual(action.confirmation, .grounded)
+            XCTAssertTrue(action.title.contains("确认着地"))
+            XCTAssertEqual(action.fields["mode"] as? String, target)
+            XCTAssertEqual(Set(action.fields.keys), ["mode", "direct", "supported", "grounded"])
+            for flag in ["direct", "supported", "grounded"] { XCTAssertEqual(action.fields[flag] as? Bool, true) }
+        }
+        let full = try XCTUnwrap(paused.modeAction(for: "full", externalOwner: false).request)
+        XCTAssertEqual(full.confirmation, .suspended)
+        XCTAssertTrue(full.title.contains("确认悬挂"))
+        XCTAssertEqual(full.fields["supported"] as? Bool, true)
+        XCTAssertNil(full.fields["grounded"])
+        let regular = try status("upper", ["direct_modes": true, "low_level": false, "low_active": false,
+                                           "fsm": 501, "mobile_ready": true])
+        let noStanding = try XCTUnwrap(regular.modeAction(for: "mobile", externalOwner: false).request)
+        XCTAssertEqual(noStanding.confirmation, .ordinary)
+        XCTAssertEqual(Set(noStanding.fields.keys), ["mode", "direct"])
+    }
+
+    func testDirectModesRequireCurrentSessionAndSafetyConditions() throws {
+        let defaults: [String: Any] = ["direct_modes": true, "standby_ready": true]
+        func option(_ changes: [String: Any] = [:]) throws -> ManualModeAction {
+            try status("upper", defaults.merging(changes) { _, new in new })
+                .modeAction(for: "mobile", externalOwner: false)
+        }
+        let action = try option()
+        XCTAssertNotNil(action.request)
+        XCTAssertEqual(try option(["sample": 15]), action)
+        for changes: [String: Any] in [["epoch": 7], ["runtime_id": 102], ["fsm": 4, "low_level": false],
+                                      ["low_level": false, "mobile_ready": true, "fsm": 501]] {
+            XCTAssertNotEqual(try option(changes), action)
+        }
+        for key in ["locked", "switching", "moving", "jogging", "deepseek_pending", "vla_enabled",
+                    "vla_active", "vision_following", "head_follow", "model_positioning"] {
+            XCTAssertNotNil(try option([key: true]).issue, key)
+        }
+        for key in ["direct_modes", "hardware_known", "standby_ready"] {
+            XCTAssertNotNil(try option([key: false]).issue, key)
+        }
+        XCTAssertNotNil(try option(["reason": "vision_stop_emergency"]).issue)
+        let noModes = try status("off")
+        XCTAssertNil(noModes.modeAction(for: "upper", externalOwner: false).request)
+        let regular = try status("mobile", defaults)
+        XCTAssertEqual(regular.modeAction(for: "mobile", externalOwner: false), .current)
+        for target in ["off", "unknown"] {
+            XCTAssertNil(regular.modeAction(for: target, externalOwner: false).request)
+        }
+    }
+
+    func testOnlyAnExplicitPausedHeadsetCanTransferUpperModes() throws {
+        let flags: [String: Any] = [
+            "direct_modes": true, "vision_owns_mode": true, "can_takeover_vision": true,
+            "standby_ready": true
+        ]
+        for mode in ["upper", "mobile"] {
+            let headset = try status(mode, flags)
+            for target in ["upper", "mobile"] {
+                let action = try XCTUnwrap(headset.modeAction(for: target, externalOwner: true).request)
+                XCTAssertTrue(action.title.contains("接管"))
+                XCTAssertEqual(action.fields["takeover"] as? Bool, true)
+                XCTAssertEqual(action.fields["direct"] as? Bool, true)
+                XCTAssertEqual(action.fields["mode"] as? String, target)
+                XCTAssertEqual(action.fields["grounded"] as? Bool, mode == "upper" && target == "mobile" ? true : nil)
+            }
+            for target in ["full", "sport", "off"] {
+                XCTAssertNil(headset.modeAction(for: target, externalOwner: true).request)
+            }
+            for changes: [String: Any] in [["vision_owns_mode": false], ["can_takeover_vision": false],
+                                           ["can_takeover_vision": NSNull()], ["vision_following": true],
+                                           ["moving": true], ["locked": true]] {
+                let other = try status(mode, flags.merging(changes) { _, new in new })
+                XCTAssertNil(other.modeAction(for: "upper", externalOwner: true).request)
+            }
+        }
+        let legacy = try status("upper", ["direct_modes": true, "standby_ready": true])
+        XCTAssertNil(legacy.modeAction(for: "mobile", externalOwner: true).request)
+    }
+
+    func testHandoffProgressAndRejectionAreVisible() throws {
+        let pending = try status("off", ["pending_mode": "mobile", "switching": true,
+                                         "ready": false, "gait_reason": "hold_settling"])
+        XCTAssertTrue(pending.detail.contains("重力"))
+        let failed = try status("off", ["reason": "hold_unsettled"])
+        XCTAssertTrue(failed.detail.contains("关节偏差"))
+        XCTAssertTrue(ManualStatus.explain("recording_busy").contains("录制"))
+    }
+
     func testDeepSeekRequiresIdleGaitAndOneBoundedInstruction() throws {
         func command(_ text: String = " 前进 10 厘米 ", _ travel: Double = 0.2,
                      speed: Double = 0.12, turn: Double = 15) -> DeepSeekCommand {

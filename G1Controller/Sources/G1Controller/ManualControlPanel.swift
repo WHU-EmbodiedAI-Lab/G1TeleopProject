@@ -4,8 +4,6 @@ import SwiftUI
     @EnvironmentObject private var app: Console
     @ObservedObject var manual: ManualController
     @Environment(\.scenePhase) private var scenePhase
-    @State private var requested = Mode.off
-    @State private var confirmed = ManualStatus.Confirmation.ordinary
     @State private var limb = Limb.leftArm
     @State private var selected = 15
     @State private var step = 1.0
@@ -57,6 +55,7 @@ import SwiftUI
     private var state: ManualStatus? { manual.connected ? manual.status : nil }
     private var mode: Mode? { state.flatMap { Mode(rawValue: $0.mode) } }
     private var pending: Mode? { state?.pendingMode.flatMap(Mode.init(rawValue:)) }
+    private var displayedMode: Mode { pending ?? mode ?? .off }
     private var switching: Bool { state?.switching == true }
     private var posing: Bool { state?.modelPositioning == true || poseConfirmation != nil }
     // The operator keeps the base while VLA owns only the upper body.
@@ -64,7 +63,7 @@ import SwiftUI
         app.vlaBusy || state?.vlaEnabled == true || state?.vlaActive == true
     }
     private var retakeMode: Mode {
-        state?.retakeMode.flatMap(Mode.init(rawValue:)) ?? requested
+        state?.retakeMode.flatMap(Mode.init(rawValue:)) ?? mode ?? .off
     }
     private var retakeBlocker: String? {
         if state?.locked == true, state?.emergencyStopActive == true,
@@ -82,7 +81,7 @@ import SwiftUI
     private var canDrive: Bool {
         guard let state, let mode else { return false }
         return !manual.externalOwner && state.ready && !state.locked && !state.switching &&
-            !manual.busy && !posing && mode != .off && requested == mode
+            !manual.busy && !posing && mode != .off && pending == nil
     }
     private var joints: [ManualJoint] { state?.joints.filter { $0.group == limb.rawValue } ?? [] }
     private var joint: ManualJoint? { joints.first { $0.id == selected } ?? joints.first }
@@ -106,15 +105,15 @@ import SwiftUI
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
                         modePanel
-                        if requested.hasUpper, requested == mode {
+                        if displayedMode.hasUpper, displayedMode == mode {
                             ManualVlaPanel(manual: manual, poseConfirmation: $poseConfirmation, dragging: drag != nil)
                         }
-                        if requested.hasGait {
+                        if displayedMode.hasGait {
                             ManualMovementPanel(manual: manual, enabled: canDrive && drag == nil)
                                 .disabled(posing)
                                 .id(state?.epoch)
                         }
-                        if requested == .sport {
+                        if displayedMode == .sport {
                             apiPanel
                         } else {
                             HStack(alignment: .top, spacing: 14) {
@@ -131,23 +130,10 @@ import SwiftUI
             }
         }
         .onDisappear { resetInputs() }
-        .onChange(of: pending ?? mode, initial: true) { _, new in
-            if let new {
-                if new == .off && state?.locked == true {
-                    // Preserve the last selectable mode through a fault. No
-                    // transition is sent until the operator explicitly acts.
-                    if retakeMode == .upper || retakeMode.hasGait { requested = retakeMode }
-                    else { requested = .off }
-                } else {
-                    requested = new
-                }
-            }
-            resetInputs()
-        }
+        .onChange(of: displayedMode) { _, _ in resetInputs() }
         .onChange(of: state?.epoch) { _, _ in resetInputs() }
         .onChange(of: state?.locked) { _, _ in resetInputs() }
         .onChange(of: switching) { _, _ in resetInputs() }
-        .onChange(of: requested) { _, _ in resetInputs() }
         .onChange(of: scenePhase) { _, phase in if phase != .active { resetInputs() } }
         .onChange(of: limb) { _, _ in drag = nil; selected = joints.first?.id ?? -1 }
         .onChange(of: joint.map(canEdit)) { _, valid in if valid != true { drag = nil } }
@@ -155,17 +141,33 @@ import SwiftUI
 
     private func resetInputs() {
         drag = nil
-        confirmed = .ordinary
         poseConfirmation = nil
     }
 
-    private var retakeButton: some View {
+    @ViewBuilder private var retakeButton: some View {
+        if let state, state.retakeAvailable == true, state.retakeMode == nil, mode == .off {
+            // A recoverable fault can leave no previous mode. Retake remains
+            // a separate explicit action and cannot change the hardware mode.
+            Menu("重新接管") {
+                ForEach([Mode.upper, .mobile, .sport], id: \.self) { target in
+                    Button(target.title) {
+                        guard !posing, drag == nil, self.state?.epoch == state.epoch,
+                              self.state?.runtimeId == state.runtimeId else { return }
+                        manual.retake(target.rawValue, epoch: state.epoch)
+                    }.disabled(posing || drag != nil || manual.retakeBlocker(for: target.rawValue) != nil)
+                }
+            }.fixedSize()
+        } else {
+            previousModeButton
+        }
+    }
+
+    private var previousModeButton: some View {
         let target = retakeMode
         let epoch = state?.epoch
         return Button {
             guard let epoch, epoch == state?.epoch, target == retakeMode, retakeBlocker == nil else { return }
             resetInputs()
-            requested = target
             manual.retake(target.rawValue, epoch: epoch)
         } label: {
             Label("重新接管", systemImage: "hand.raised.fill")
@@ -217,22 +219,47 @@ import SwiftUI
         }
     }
 
+    private func action(for target: Mode) -> ManualModeAction {
+        if drag != nil { return .blocked("请先松开调角滑块。") }
+        if poseConfirmation != nil { return .blocked("请先完成或取消摆位确认。") }
+        return manual.modeAction(for: target.rawValue)
+    }
+
+    private func modeButton(_ target: Mode, _ action: ManualModeAction) -> some View {
+        let current = mode == target && !manual.externalOwner && !switching
+        let request = action.request
+        let subtitle = pending == target ? "正在切换" : current ? "当前模式" :
+            request?.title ?? (switching ? "交接中" : "暂不可用")
+        return Button {
+            guard let request, scenePhase == .active, drag == nil, poseConfirmation == nil else { return }
+            manual.changeMode(request)
+        } label: {
+            VStack(spacing: 3) {
+                Text(target.title).fontWeight(.semibold)
+                Text(subtitle).font(.caption)
+                    .foregroundStyle(current ? Color.accentColor :
+                        request?.confirmation == .ordinary || request == nil ? Color.secondary : Color.orange)
+            }
+            .frame(maxWidth: .infinity, minHeight: 42)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.bordered)
+        .disabled(request == nil)
+        .help(current ? "当前模式" : action.issue ?? subtitle)
+        // Changing a warning or owner while the pointer is down cancels the
+        // previous button rather than converting the click to a new operation.
+        .id(request)
+    }
+
     private var modePanel: some View {
-        Panel {
+        let targets = Mode.allCases.filter { $0 != .off }
+        let choices = targets.map { action(for: $0) }
+        return Panel {
             VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 12) {
-                    Picker("切换到", selection: $requested) {
-                        ForEach(Mode.allCases, id: \.self) { Text($0.title).tag($0) }
-                    }.pickerStyle(.segmented)
-                        .disabled(mode == nil || manual.busy || switching || manual.externalOwner ||
-                                  vlaReserved || posing || state?.deepSeekBusy == true || state?.moving == true)
-                    Button(requested == .off ? "退出接管" : "切换模式") {
-                        guard let state, canSwitch else { return }
-                        let required = state.confirmation(for: requested.rawValue)
-                        if requested == .off { app.requestManualExit() }
-                        else { manual.changeMode(requested.rawValue, epoch: state.epoch, confirmed: required) }
-                        resetInputs()
-                    }.buttonStyle(.borderedProminent).disabled(!canSwitch)
+                HStack(spacing: 8) {
+                    ForEach(targets.indices, id: \.self) { index in
+                        modeButton(targets[index], choices[index])
+                    }
                 }
                 if let state {
                     HStack(alignment: .firstTextBaseline, spacing: 12) {
@@ -242,7 +269,7 @@ import SwiftUI
                             .foregroundStyle(state.locked ? Color.red : Color.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }.font(.callout).foregroundStyle(.secondary)
-                    modeInstructions(state)
+                    modeInstructions(state, choices: choices)
                 } else {
                     Label(manual.connected ? "正在等待 PC2 返回手动控制状态。" : "请先在连接设置中连接真机。",
                           systemImage: "info.circle").font(.callout).foregroundStyle(.secondary)
@@ -251,84 +278,57 @@ import SwiftUI
         }
     }
 
-    private var canSwitch: Bool {
-        guard let state, let mode, !manual.externalOwner, !manual.busy, !switching, !vlaReserved, !posing,
-              !manual.jogging, !state.locked, requested != mode else { return false }
-        if requested == .off { return true }
-        guard state.directModes == true, state.hardwareKnown, !state.moving, !state.deepSeekBusy,
-              state.visionFollowing != true, requested != .sport || state.sportSupported == true else { return false }
-        let required = state.confirmation(for: requested.rawValue)
-        if required == .grounded && state.standbyReady != true { return false }
-        return required == .ordinary || confirmed == required
-    }
-
-    // Keep the operator's specific confirmation through individual feedback
-    // updates. A suspension confirmation can never authorize active standing.
-    private func confirmation(_ kind: ManualStatus.Confirmation) -> Binding<Bool> {
-        Binding(get: { confirmed == kind }, set: { confirmed = $0 ? kind : .ordinary })
-    }
-
-    @ViewBuilder private func modeInstructions(_ state: ManualStatus) -> some View {
+    @ViewBuilder private func modeInstructions(_ state: ManualStatus, choices: [ManualModeAction]) -> some View {
+        let requests = choices.compactMap(\.request)
         if state.modelPositioning == true {
             Label("正在摆回模型起始姿态。点「停止摆位」可保留接管并持位。", systemImage: "hand.raised")
                 .font(.callout).foregroundStyle(.orange)
         } else if switching {
             Label("请保持现场保护。切换期间不能调节关节或发送移动指令。", systemImage: "shield")
                 .font(.callout)
-        } else if state.locked || manual.externalOwner {
+        } else if state.locked || (manual.externalOwner && state.visionOwnsMode != true) {
             Label(retakeHint, systemImage: "hand.raised")
                 .font(.callout).foregroundStyle(.secondary)
             if retakeMode == .full && retakeBlocker == nil {
                 Text("接管现有全身控制会保持低层输出，机器人不提供平衡。请保持独立悬挂。")
                     .font(.callout).foregroundStyle(.orange)
             }
-        } else if state.directModes != true || (requested == .sport && state.sportSupported != true) {
-            Label("当前 PC2 版本不支持切换至此模式。请更新机载服务。", systemImage: "exclamationmark.triangle")
-                .font(.callout).foregroundStyle(.orange)
-        } else if !state.locked {
-            if state.visionFollowing == true {
-                Text("Vision Pro 正在遥操。更换模式或启动 VLA 前，请在头显暂停跟随。")
-                    .font(.callout).foregroundStyle(.orange)
-            } else if (state.moving || state.deepSeekBusy) && requested != mode && requested != .off {
-                Text("请先停止移动再切换模式。").font(.callout).foregroundStyle(.orange)
-            } else if requested != mode && requested != .off {
-                switch state.confirmation(for: requested.rawValue) {
-                case .grounded:
-                    Label(state.fsm == 4
-                          ? "已锁定站立。切换后机器人将主动平衡，请保持防倒保护。移动指令需另行发送。"
-                          : "机器人将主动站立并启用原厂常规步态。如有低层持位，会先解除。移动指令需另行发送。",
-                          systemImage: "figure.stand")
-                        .font(.callout.bold()).foregroundStyle(.orange)
-                    Text(state.standingCheck)
-                        .font(.callout).monospacedDigit()
-                        .foregroundStyle(state.standbyReady == true ? Color.secondary : .orange)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Toggle("已摆好可站立姿势，双脚平稳着地，有防倒保护且已清场，允许机器人站立并平衡。",
-                           isOn: confirmation(.grounded))
-                case .suspended:
-                    Label(state.lowLevel
-                          ? "全身控制不维持平衡，可直接驱动腿、腰、双臂和双手。"
-                          : "切换会先进入阻尼模式，再释放原厂控制权。机器人将失去步态平衡。",
-                          systemImage: "exclamationmark.triangle.fill")
-                        .font(.callout.bold()).foregroundStyle(.orange)
-                    Toggle("机器人已独立悬挂，四肢有支撑，运动范围内无人且无障碍物。",
-                           isOn: confirmation(.suspended))
-                case .ordinary:
-                    EmptyView()
-                }
+        } else {
+            if requests.isEmpty, let issue = choices.compactMap(\.issue).first {
+                Label(issue, systemImage: "exclamationmark.triangle").font(.callout).foregroundStyle(.orange)
             }
-            if requested == .upper {
+            if requests.contains(where: { $0.takeover }) {
+                Label("点击接管会结束头显的模式控制权，改由这台 Mac 控制。", systemImage: "visionpro")
+                    .font(.callout).foregroundStyle(.orange)
+            }
+            if requests.contains(where: { $0.confirmation == .grounded }) {
+                Label("确认着地后将启用原厂站立平衡，可能解除低层持位。请先核对站姿、双脚着地、防倒保护和清场。行走需另发指令。",
+                      systemImage: "figure.stand")
+                    .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
+            if !state.mobileReady && state.hardwareKnown && state.directModes == true &&
+                (state.visionOwnsMode != true || state.canTakeoverVision == true) {
+                Text(state.standingCheck).font(.callout).monospacedDigit()
+                    .foregroundStyle(state.standbyReady == true ? Color.secondary : .orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if requests.contains(where: { $0.confirmation == .suspended }) {
+                Label("确认悬挂后将使用无步态平衡的低层控制。请先独立悬挂机身、支撑四肢并清场。",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
+            if mode == .upper {
                 Text(state.mobileReady
                      ? "原厂步态保持下盘平衡。仅可调节双臂和双手。"
                      : "仅可调节双臂和双手。低层控制不提供平衡。")
                     .font(.callout).foregroundStyle(.secondary)
-            } else if requested == .sport {
+            } else if mode == .sport {
                 Text("原厂步态控制全身。可用 WASD 平移、Q/E 转向或请求 DeepSeek 移动，关节调角和上肢 VLA 已禁用。")
                     .font(.callout).foregroundStyle(.secondary)
-            } else if requested == .mobile && state.mobileReady && !state.hasFingerFault {
+            } else if mode == .mobile && state.mobileReady && !state.hasFingerFault {
                 Text("原厂步态保持平衡。你控制移动与转向，双臂和双手可交给 VLA。")
                     .font(.callout).foregroundStyle(.secondary)
-            } else if mode == .full && (requested == .full || requested == .off) {
+            } else if mode == .full {
                 Text("全身控制不维持平衡。退出后低层仍会保持腿腰位置，请保持独立悬挂。")
                     .font(.callout).foregroundStyle(.orange)
             }

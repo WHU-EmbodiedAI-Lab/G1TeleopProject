@@ -110,6 +110,14 @@ struct StopToResume: Equatable {
     }
 }
 
+// A fresh status may rotate the restart ticket without invalidating an open
+// prompt. Its identity, connection, runtime and control epoch cannot change.
+struct RestartConfirmation: Equatable {
+    let id = UUID()
+    let generation, runtime, epoch: Int
+    let expires: Double
+}
+
 @MainActor final class Console: ObservableObject {
     @Published var page: Page? = .dashboard
     @Published var browsingRobotRecordings = false
@@ -207,10 +215,10 @@ struct StopToResume: Equatable {
         return apiLink as? RobotLink
     }
     var manualBlocked: Bool {
-        awaitingStop || resuming || vlaBusy || poseMoving || poseConfirmation != nil
+        restartInProgress || awaitingStop || resuming || vlaBusy || poseMoving || poseConfirmation != nil
     }
     var manualMotionBlocked: Bool {
-        awaitingStop || resuming || (vlaBusy && !manualVlaBusy) || poseMoving || poseConfirmation != nil
+        restartInProgress || awaitingStop || resuming || (vlaBusy && !manualVlaBusy) || poseMoving || poseConfirmation != nil
     }
     private var lastVlaTime: Date?
     static let logsDirectory = FileManager.default.urls(for: .applicationSupportDirectory,
@@ -237,8 +245,13 @@ struct StopToResume: Equatable {
             return nil
         }
     }
-    // A service restart on PC2 can interrupt recording. This console only observes it.
-    var restartInProgress: Bool { snapshot?.restartPending == true }
+    @Published private(set) var restartConfirmation: RestartConfirmation?
+    @Published private(set) var restartNotice: String?
+    @Published private var restartAttempt: (target: RestartConfirmation, sent: Double)?
+    var restartInProgress: Bool { restartAttempt != nil || snapshot?.restartPending == true }
+    var canRequestServiceRestart: Bool {
+        live && !simulated && !expectsSimulation && online && !restartInProgress && restartConfirmation == nil
+    }
     @Published var showDisconnect = false
     @Published var port = UserDefaults.standard.string(forKey:"robotForwardPort") ?? "18765"
     @Published var host = UserDefaults.standard.string(forKey:"robotHost") ?? "192.168.123.164"
@@ -394,7 +407,7 @@ struct StopToResume: Equatable {
         if request.external {
             manual.stop()
         } else if manual.owns(s) {
-            manual.changeMode("off", epoch: s.epoch, confirmed: .ordinary)
+            manual.exitMode(epoch: s.epoch)
         }
         record("已确认退出接管，正在交还控制权。")
     }
@@ -592,7 +605,9 @@ struct StopToResume: Equatable {
         freshnessTimer = Task { [weak self] in
             while let self, !Task.isCancelled, g == self.generation {
                 do { try await Task.sleep(for:.milliseconds(100)) } catch { return }
-                if g == self.generation, self.online,
+                guard g == self.generation else { return }
+                self.checkRestartTimeouts()
+                if self.online,
                    ProcessInfo.processInfo.systemUptime - self.lastResponse > 0.9 {
                     self.offline(LinkError.refused("通信超时"))
                 }
@@ -605,6 +620,7 @@ struct StopToResume: Equatable {
         record(message,warning:true)
     }
     private func offline(_ error: Error) {
+        cancelServiceRestart()
         cancelResume()
         exitControl = nil
         // One failed overview request does not revoke the independent manual
@@ -709,9 +725,13 @@ struct StopToResume: Equatable {
         if let power=s.headsetLevel, power <= 20, (lastState?.headsetLevel ?? 100)>20 {
             record("Vision Pro 电量不高于 20%。",warning:true)
         }
+        if restartAttempt == nil, restartNotice != nil, runtimeChanged || s.epoch != lastState?.epoch {
+            restartNotice = nil
+        }
         snapshotAt = started
         snapshot = s
         lastState = s
+        observeServiceRestart(s, started: started)
     }
     func disconnect() {
         if requiresExitConfirmation {
@@ -721,6 +741,9 @@ struct StopToResume: Equatable {
         endSession()
     }
     func endSession() {
+        restartConfirmation = nil
+        restartAttempt = nil
+        restartNotice = nil
         cancelResume()
         exitControl = nil
         manual.end()
@@ -772,6 +795,7 @@ struct StopToResume: Equatable {
         armActivationPending = false
     }
     func stop() {
+        cancelServiceRestart()
         cancelResume()
         exitControl = nil
         manual.revoke()
@@ -857,6 +881,8 @@ struct StopToResume: Equatable {
             return "请先连接真机。"
         }
         if awaitingStop { return "正在等待急停确认。" }
+        if restartConfirmation != nil { return "请先完成或取消 PC2 服务重启确认。" }
+        if restartInProgress { return "正在核对 PC2 服务重启状态。" }
         if resuming { return "正在核对机载状态并请求恢复待命。" }
         if vlaBusy || armActivationPending || poseMoving { return "请等待控制任务停止。" }
         if updatingRecorder { return "请等待机载录制状态更新。" }
@@ -957,6 +983,7 @@ struct StopToResume: Equatable {
     }
 
     var vlaStartIssue: String? {
+        if restartInProgress { return "PC2 服务正在重启。" }
         if awaitingStop { return "正在等待急停确认。" }
         guard live, !simulated, tunnel != nil, session != nil, let snapshot else {
             return "请先连接机器人并等待实时状态。"
@@ -968,6 +995,7 @@ struct StopToResume: Equatable {
 
     var calibrationLocked: Bool { calibrationBusy || vlaBusy }
     var launchIssue: String? {
+        if restartInProgress { return "PC2 服务正在重启。" }
         if exitControl != nil { return "请先取消或确认退出接管。" }
         guard let selected = taskCatalog.selected else { return "请先在「VLA 任务」中添加并选择任务。" }
         if let issue = selected.issue { return issue }
@@ -1206,7 +1234,7 @@ struct StopToResume: Equatable {
         Task { [weak self] in
             guard let self, g == self.generation else { return }
             defer { if g == self.generation { self.armActivationPending = false } }
-            guard revision == self.stopRevision else { return }
+            guard revision == self.stopRevision, !self.restartInProgress else { return }
             do {
                 let started = ProcessInfo.processInfo.systemUptime
                 let state = try await session.send(.activate)
@@ -1443,5 +1471,115 @@ struct StopToResume: Equatable {
         }
         record(days == nil ? "已删除全部 VLA 日志（\(removed) 个文件）。"
                : "已删除 \(days!) 天前的 VLA 日志（\(removed) 个文件）。")
+    }
+}
+
+extension Console {
+    // Restart uses PC2's monotonic ticket, independent of joint feedback or
+    // ownership. Never substitute the Mac clock or a cached motor sample.
+    private func restartTargetMatches(_ target: RestartConfirmation, at now: Double) -> Bool {
+        guard target.generation == generation, now < target.expires,
+              live, !simulated, !expectsSimulation, (0..<0.9).contains(now - snapshotAt),
+              let s = snapshot, s.validRuntime == target.runtime, s.epoch == target.epoch,
+              (s.serviceRestartMs ?? 0) > 0, !restartInProgress else { return false }
+        return true
+    }
+
+    func requestServiceRestart() {
+        guard canRequestServiceRestart, let s = snapshot else { return }
+        guard s.serviceRestartMs != nil else {
+            restartNotice = "未收到重启票据，请更新 PC2 服务或检查服务托管配置。"
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let runtime = s.validRuntime, (1..<(1 << 53)).contains(s.epoch),
+              (s.serviceRestartMs ?? 0) > 0, (0..<0.9).contains(now - snapshotAt) else {
+            restartNotice = "等待 PC2 的最新状态，请稍后重新确认。"
+            return
+        }
+        resumeConfirmation = nil
+        exitControl = nil
+        poseConfirmation = nil
+        restartNotice = nil
+        restartConfirmation = RestartConfirmation(generation: generation, runtime: runtime,
+                                                   epoch: s.epoch, expires: now + 30)
+    }
+
+    func cancelServiceRestart() { restartConfirmation = nil }
+    func dismissRestartNotice() {
+        if restartAttempt == nil { restartNotice = nil }
+    }
+
+    func confirmServiceRestart(_ target: RestartConfirmation) async {
+        guard restartConfirmation == target else { return }
+        restartConfirmation = nil
+        let now = ProcessInfo.processInfo.systemUptime
+        guard restartTargetMatches(target, at: now), let session, let ticket = snapshot?.serviceRestartMs else {
+            restartNotice = "重启确认已失效，请核对当前连接后重新确认。"
+            return
+        }
+        cancelResume()
+        cancelPoseRequest()
+        restartAttempt = (target, now)
+        restartNotice = "正在请求重启 PC2 服务…"
+        record("操作员已确认现场支撑和清场，正在请求重启 PC2 服务。", warning: true)
+        // Keep status polling and the priority stop path independent. A reply
+        // can arrive after a new runtime is online. Never apply it as a status.
+        do {
+            let ack = try await session.send(.serviceRestart(runtime: target.runtime, epoch: target.epoch, ticket: ticket))
+            guard restartAttempt?.target == target else { return }
+            guard !ack.simulation, ack.validRuntime == target.runtime, ack.restartPending == true else {
+                throw LinkError.invalid
+            }
+            restartNotice = "PC2 已受理重启，正在等待新服务并核对锁定状态…"
+        } catch {
+            guard restartAttempt?.target == target else { return }
+            switch error {
+            case LinkError.denied, LinkError.refused(_):
+                if snapshot?.restartPending == true {
+                    restartNotice = "PC2 已在重启，正在等待新服务并核对锁定状态…"
+                } else {
+                    finishServiceRestart("重启未受理。\(error.localizedDescription) 请核对最新状态。", warning: true)
+                }
+            default:
+                restartNotice = "未收到有效的重启回执，继续核对 PC2 状态，不会自动重试。"
+            }
+        }
+    }
+
+    private func observeServiceRestart(_ state: Snapshot, started: Double) {
+        if let target = restartConfirmation, !restartTargetMatches(target, at: lastResponse) {
+            restartConfirmation = nil
+            restartNotice = "机载状态变化或确认超时，已取消重启请求。"
+        }
+        guard let attempt = restartAttempt, started >= attempt.sent, lastResponse - started < 0.9,
+              let runtime = state.validRuntime, runtime != attempt.target.runtime else { return }
+        guard state.locked, state.mode == .stopped, state.restartPending == false,
+              state.active == false, state.activationPending == false,
+              state.moving == false, state.baseMoving == false, state.returning == false,
+              !state.visionFollowing, !state.apiOnline else {
+            finishServiceRestart("检测到新服务，未确认锁定及停止状态。请保持现场保护并核查。", warning: true)
+            return
+        }
+        let message = state.reason == "maintenance_lock" ? "PC2 服务已重启，维护锁仍然生效。" :
+            state.fatal == true ? "PC2 服务已重启，故障锁仍然生效。" : "PC2 服务已重启并锁定，控制器未激活。"
+        finishServiceRestart(message + "原动作不会自动恢复。", warning: state.fatal == true)
+    }
+
+    private func checkRestartTimeouts() {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let target = restartConfirmation, now >= target.expires {
+            restartConfirmation = nil
+            restartNotice = "重启确认已超时，请重新确认。"
+        }
+        if let attempt = restartAttempt, now - attempt.sent >= 60 {
+            finishServiceRestart("未能确认 PC2 重启结果。请核查现场和连接，未自动重试。", warning: true)
+        }
+    }
+
+    private func finishServiceRestart(_ message: String, warning: Bool) {
+        restartAttempt = nil
+        restartNotice = message
+        record(message, warning: warning)
     }
 }
