@@ -26,11 +26,12 @@ bool headset(ManualRig &r, const char *action, Id sample = 0) {
     return r.c.headset_command(action, r.c.epoch(), sample ? sample : r.fields()["sample"].get<Id>(),
                                r.t, r.device, &r.reading);
 }
-void solve(ManualRig &r) {
+void solve(ManualRig &r, double thumb = 0) {
     Output target;
     target.q[0] = .05;
     target.hands.emplace();
     (*target.hands)[0][0] = .05;
+    (*target.hands)[1][1] = thumb;
     assert(r.c.vision(r.c.epoch(), target, r.t, r.t));
 }
 void follow(ManualRig &r) {
@@ -105,6 +106,7 @@ void tracking() {
         assert(r.c.command("CMD_PAUSE", 0, 0, r.t));
         assert(!r.c.following() && r.c.epoch() == e);
         r.tick();
+        assert(!r.last.hands);
         camera(r);
         assert(!headset(r, "CMD_START", old));
         assert(headset(r, "CMD_START"));
@@ -152,6 +154,44 @@ void tracking() {
         camera(f);
     }
     assert(!f.status()["ready"]); // A camera never renews someone else's lease.
+}
+void headset_finger_fault() {
+    ManualRig r("mobile");
+    walk(r);
+    const auto epoch = r.c.epoch();
+    // Let the commanded right thumb advance while its encoder remains at zero.
+    // Leave a smaller error on a healthy axis to distinguish hold from replay.
+    for (int i = 0; i < 20 && r.c.following(); ++i) {
+        r.reading.fingers[1][1] = 0;
+        r.reading.fingers[0][0] = .01;
+        const auto measured = r.reading.fingers;
+        const auto previous = r.last;
+        r.tick();
+        if (!r.c.following()) {
+            assert(previous.hands && (*previous.hands)[1][1] > .22);
+            assert(r.last.q == previous.q && r.last.waist == previous.waist);
+            // The DDS writer only sends stop bits in a hand packet.
+            assert(r.last.hands == measured && r.last.finger_stops == (1u << 7));
+            break;
+        }
+        camera(r, -.024);
+        solve(r, .7);
+    }
+    assert(!r.c.following() && !r.gait.state.moving && r.c.epoch() == epoch);
+    assert(r.status()["finger_faults"] == Json::array({36}));
+    assert(!headset(r, "CMD_START"));
+    // Loss of feedback revokes the hold. Fresh feedback alone cannot restart it.
+    r.reading.hand_stamp[1] = r.t - .2;
+    r.c.hand_feedback(std::nullopt, r.t);
+    r.c.manual_watchdog(r.t, r.device, &r.reading);
+    r.tick();
+    assert(!r.last.hands && !r.c.following() && r.status()["finger_faults"] == Json::array({36}));
+
+    ManualRig isolated("upper");
+    follow(isolated);
+    isolated.reading.finger_data[1]->reserve[1][1] = 1;
+    isolated.tick();
+    assert(!isolated.last.hands && !isolated.c.following() && isolated.status()["finger_faults"] == Json::array({36}));
 }
 void selection() {
     ManualRig r("upper");
@@ -262,6 +302,7 @@ int main() {
     targets();
     selection();
     tracking();
+    headset_finger_fault();
     sport();
     deepseek();
 #endif

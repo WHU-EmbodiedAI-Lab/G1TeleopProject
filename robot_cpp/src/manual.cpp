@@ -143,11 +143,16 @@ void Control::isolate_fingers(std::uint16_t mask, std::optional<double> error) {
     if (!manual_ || manual_->entering || manual_->releasing)
         return;
     auto &m = *manual_;
-    if (m.vision)
-        pause_headset();
+    const bool headset_hold = m.vision && error && m.fingers && measured_hands_;
     const bool plan = m.vla || m.positioning;
     finger_paused_vla_ |= m.vla;
-    if (plan) {
+    if (m.vision) {
+        pause_headset();
+        // DDS sends stop bits only with a hand packet. On a new tracking
+        // fault, replace the revoked goals with a measured hold. An existing
+        // bridge isolation alone must not enable hand writes.
+        m.holding_fingers = m.fingers = headset_hold;
+    } else if (plan) {
         cancel_upper_plan(true);
     } else if (manual_hold_) {
         // Discard stale hand repeats, never the SDK arm/waist writer.
@@ -160,7 +165,7 @@ void Control::isolate_fingers(std::uint16_t mask, std::optional<double> error) {
     std::copy_n(m.cursor.begin() + 15, 14, m.goal.begin() + 15);
     if (m.fingers && measured_hands_)
         for (int k = 0; k < 12; ++k)
-            if (finger_faults_ & (1u << k))
+            if (headset_hold || (finger_faults_ & (1u << k)))
                 m.goal[29+k] = m.cursor[29+k] = (*measured_hands_)[k/6][k%6];
 }
 
