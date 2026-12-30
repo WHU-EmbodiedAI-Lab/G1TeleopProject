@@ -299,7 +299,7 @@ function mobilePoseNote(m, v) {
   if (m.vla_active || m.vla_enabled || v.compareMobileStartPose === false) return ''
   const ready = m.model_pose_ready ?? m.model_positioned
   if (ready === true) return '已到起始姿态'
-  if (ready === false && m.ready && m.waist_hold) {
+  if (ready === false && m.ready && (m.upper_ready || m.waist_hold)) {
     return (id >= 15 && id <= 40 ? axisName(m, id) : '双臂或双手') + '未到起始姿态，可继续使用 VLA。发指令后仍会检查首步偏差。'
   }
   return ''
@@ -368,7 +368,7 @@ function phaseInfo(v, gated, external, m, running, canSend) {
   }
 }
 
-function phaseHint(v, running, mobile, blocker) {
+function phaseHint(v, running, mobile, blocker, mode) {
   switch (v.phase) {
     case 'checking': return '正在检查机载状态和控制权。'
     case 'loading': return '正在加载并预热模型，尚未向双臂发送动作。'
@@ -376,7 +376,8 @@ function phaseHint(v, running, mobile, blocker) {
     case 'sending': return '正在复核控制权和关节反馈。'
     case 'executing':
       if (!running) return '指令已发出，等待机载反馈。'
-      return mobile ? 'VLA 正在控制上肢。可用 WASD 移动、Q 和 E 转向，或执行定距移动。' : '机载端正在接收模型目标。'
+      if (!mobile) return '机载端正在接收模型目标。'
+      return mode === 'mobile' ? 'VLA 正在控制上肢。可用 WASD 移动、Q 和 E 转向，或执行定距移动。' : 'VLA 正在控制双臂和双手。'
     case 'stopping': return mobile ? '正在停止上肢 VLA，保留手动接管。' : '等待模型退出。'
     default: return blocker || (mobile ? '启动只加载模型。发指令后，VLA 将控制双臂和双手。' :
       '启动只加载并预热模型，点击「发指令」后才会执行任务。')
@@ -477,7 +478,11 @@ export function mountVla(root, ctx, mobile = false) {
     const s = state.connected && state.status
     const m = state.connected && state.manual
     const busy = active(v)
-    const manual = m?.mode === 'mobile' && state.owns && s?.mode === 'manual'
+    const manual = ['upper','mobile','full'].includes(m?.mode) && state.owns && s?.mode === 'manual'
+    const upperReady = manual && m.ready && !s.vision_following && !m.vision_following && !m.head_follow &&
+      (m.mode !== 'mobile' || (m.waist_hold && m.mobile_ready)) &&
+      ((m.mode === 'mobile' && m.upper_supported == null && m.upper_ready == null) ||
+        (m.upper_supported === true && m.upper_ready === true))
     const external = Boolean(m && !state.owns && (m.pending_mode || (m.mode !== 'off' && !m.switching)))
     const gait = mobile || (busy ? v.mobile : Boolean(s && !s.simulation && (
       s.mode === 'manual' || m?.pending_mode || (m && m.mode !== 'off') ||
@@ -494,9 +499,9 @@ export function mountVla(root, ctx, mobile = false) {
       ['vision','api'].includes(s.mode)
     const canMobilePose = idle && manual && supportsPose && !dragging() && !m.moving && !m.jogging &&
       !state.jogging && m.model_positioning === false && m.vla_enabled === false && !m.vla_active &&
-      m.ready && m.waist_hold && m.mobile_ready && m.hardware_known && m.vla_supported && m.finger_stop_supported &&
+      upperReady && m.hardware_known && m.vla_supported && m.finger_stop_supported &&
       !m.finger_faults?.length && m.epoch === s.epoch && m.runtime_id === s.runtime_id
-    const canExit = idle && manual && !positioning && !m.locked && !m.moving && !m.jogging && !state.jogging
+    const canExit = idle && manual && !s.vision_following && !positioning && !m.locked && !m.moving && !m.jogging && !state.jogging
     const allowed = {model: canPose, sides: canPose, mobile: canMobilePose, exit: canExit}
     const key = session(state)
     if (lastSession !== key) { actionIssue = ''; lastSession = key }
@@ -505,7 +510,8 @@ export function mountVla(root, ctx, mobile = false) {
       if (root.dataset.confirming !== 'true') root.dataset.confirming = 'true'
       const [title, detail, button] = confirmationText[confirmation.action]
       display(ui.confirmTitle, title)
-      display(ui.confirmDetail, detail)
+      display(ui.confirmDetail, confirmation.action === 'exit' && m?.low_level ?
+        '退出后低层仍会持位，不提供步态平衡。请确认已独立悬挂且四肢有支撑。' : detail)
       display(ui.confirm, button)
     } else delete root.dataset.confirming
     ui.confirmation.hidden = !confirmation
@@ -543,8 +549,9 @@ export function mountVla(root, ctx, mobile = false) {
       ui.manual.disabled = !!(confirmation || positioning)
       ui.takeover.hidden = !manual
       if (manual) {
-        display(ui.waist, m.waist_hold ? '移动 + 上肢 · 腰部持位' : '正在接管上肢')
-        ui.waist.className = 'grow ' + (m.waist_hold ? 'good' : 'warn')
+        const label = {upper:'仅上肢', mobile:'移动 + 上肢 · 腰部持位', full:'全身控制 · 无步态平衡'}
+        display(ui.waist, m.vision_following ? '头显控制上肢' : upperReady ? label[m.mode] : '等待上肢控制就绪')
+        ui.waist.className = 'grow ' + (upperReady && !m.low_level ? 'good' : 'warn')
         ui.exit.hidden = !!positioning
         ui.exit.disabled = !canExit || !!confirmation
       }
@@ -576,7 +583,7 @@ export function mountVla(root, ctx, mobile = false) {
     const running = gait ? m?.vla_active : s?.api_online
     const blocker = !task ? '请先选择或添加任务。' : !s ? '连接机器人并确认持位后才能启动。' :
       external ? '外部会话正在控制机器人，当前面板只读。' :
-      gait && !manual ? '请先接管「移动 + 上肢」。' :
+      gait && !manual ? '请先接管支持上肢控制的模式。' :
       gait && m?.finger_faults?.length ? '故障期间无法启动 VLA 或摆位。旧指令不会自动恢复。' :
       dragging() ? '请先松开关节滑块。' :
       v.launchIssue || ''
@@ -594,7 +601,7 @@ export function mountVla(root, ctx, mobile = false) {
     ui.stop.disabled = sending === 'vla.stop' || v.phase === 'stopping'
     ui.send.disabled = !canSend
     ui.send.title = task ? '执行「' + task.name + '」' : '请先选择任务'
-    display(ui.hint, ui.commands.hidden || confirmation ? '' : phaseHint(v, running, gait, blocker))
+    display(ui.hint, ui.commands.hidden || confirmation ? '' : phaseHint(v, running, gait, blocker, m?.mode))
     display(ui.time, timing(v))
     display(ui.warning, v.warning)
     display(ui.issue, actionIssue || v.issue)

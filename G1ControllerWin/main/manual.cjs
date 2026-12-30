@@ -9,8 +9,8 @@ const explanations = {
   vla_active: '请先停止上肢 VLA。',
   vla_enabled: '请先停止上肢 VLA。',
   vla_busy: '请先停止上肢 VLA。',
-  vla_unavailable: '请核对移动模式、腰部持位和双手反馈。',
-  vla_not_ready: '请核对移动模式、腰部持位和双手反馈。',
+  vla_unavailable: '请核对上肢控制权和双手反馈。',
+  vla_not_ready: '请核对上肢控制权和双手反馈。',
   model_positioning: '双臂和双手正在摆位，请等待完成。',
   retake_unsupported: '当前机载版本或控制模式不支持重新接管。',
   retake_busy: '请先停止移动和其他任务，等待控制权交接完成。',
@@ -112,6 +112,7 @@ const explanations = {
 };
 const stopWarning = '未确认上肢 VLA 已停止，仍在续约关节控制。请核查机载状态。';
 const modes = ['upper', 'mobile', 'full'];
+const readableModes = [...modes, 'sport'];
 const clientID = () => randomBytes(16).toString('hex');
 const validID = n => Number.isSafeInteger(n) && n > 0;
 const inSession = s => s.pending_mode != null || (s.mode !== 'off' && !s.switching);
@@ -123,11 +124,13 @@ function check(condition, key = 'not_ready') {
 
 function validate(s, runtime) {
   check(s && s.runtime_id === runtime && validID(runtime) && validID(s.epoch) &&
-    Number.isSafeInteger(s.sample) && s.sample >= 0 && (s.mode === 'off' || modes.includes(s.mode)) &&
+    Number.isSafeInteger(s.sample) && s.sample >= 0 && (s.mode === 'off' || readableModes.includes(s.mode)) &&
     ['moving','locked','ready','mobile_ready','switching','low_level','hardware_known','low_active']
       .every(k => typeof s[k] === 'boolean') &&
     Number.isInteger(s.fsm) && typeof s.reason === 'string' && typeof s.authority === 'string' &&
-    (s.pending_mode == null || (modes.includes(s.pending_mode) && s.switching && !s.ready)) &&
+    (s.pending_mode == null || (readableModes.includes(s.pending_mode) && s.switching && !s.ready)) &&
+    (!s.vision_following || modes.includes(s.mode) || (s.mode === 'off' && s.authority === 'vision')) &&
+    (!s.head_follow || (s.mode === 'mobile' && s.vision_following === true)) &&
     (s.finger_faults == null || (Array.isArray(s.finger_faults) &&
       s.finger_faults.every(id => Number.isInteger(id) && id >= 29 && id <= 40))) &&
     Array.isArray(s.joints) && s.joints.length === 41 &&
@@ -136,7 +139,7 @@ function validate(s, runtime) {
       (j.actual_deg == null || Number.isFinite(j.actual_deg)) &&
       (j.target_deg == null || Number.isFinite(j.target_deg)) &&
       (!j.writable || (Number.isFinite(j.actual_deg) && s.ready && !s.switching &&
-        s.mode !== 'off' && (s.mode === 'full' || i >= 15)))), 'invalid_status');
+        modes.includes(s.mode) && !s.vision_following && (s.mode === 'full' || i >= 15)))), 'invalid_status');
   return s;
 }
 
@@ -154,13 +157,18 @@ function speedFields(s, speed = {linear: .15, turn: 17}) {
   return {speed_m_s: speed.linear, turn_deg_s: speed.turn};
 }
 
-function mobileIssue(s) {
-  if (s.mode !== 'mobile' || s.locked || s.switching || emergency(s)) return '请先接管「移动 + 上肢」。';
-  if (!s.vla_supported) return 'PC2 尚不支持移动中的上肢 VLA。';
+function upperIssue(s) {
+  if (!modes.includes(s.mode) || s.locked || s.switching || emergency(s)) return '请先接管支持上肢控制的模式。';
+  if (s.vision_following || s.head_follow) return '请在头显暂停跟随后再启动 VLA。';
+  // Legacy PC2 only supports an upper-body grant in mobile mode.
+  const legacy = s.mode === 'mobile' && s.upper_supported == null && s.upper_ready == null;
+  if (!s.vla_supported || (!legacy && s.upper_supported !== true)) return '请更新 PC2 服务以使用当前模式的上肢 VLA。';
   if (s.finger_faults?.length) return explain('finger_fault');
   if (s.finger_stop_supported == null) return '请先更新 PC2 控制服务和灵巧手驱动。';
   if (s.model_positioning) return explain('model_positioning');
-  if (!s.ready || !s.mobile_ready || !s.hardware_known || s.waist_hold !== true) return '请等待原厂步态和腰部三轴持位就绪。';
+  if (!s.ready || !s.hardware_known || (!legacy && s.upper_ready !== true)) return '请等待机载上肢控制就绪。';
+  if (s.mode === 'mobile' && (!s.mobile_ready || s.waist_hold !== true)) return '请等待原厂步态和腰部三轴持位就绪。';
+  if (s.mode === 'full' && (!s.low_level || !s.low_active)) return '请等待低层全身控制就绪。';
   if (!s.joints.slice(15).every(j => Number.isFinite(j.actual_deg))) return '请等待双臂和双手的完整反馈。';
   if (s.finger_stop_supported !== true) return explain('finger_stop_unavailable');
   // Deviation from the preset is a warning. The server checks each trajectory.
@@ -207,10 +215,12 @@ function createManual(env) {
     return validate(await transport.request('GET', '/v1/manual/status', undefined, options), runtime);
   }
   async function send(action, body, options) {
+    const expected = status?.mode;
     const ack = await transport.request('POST', '/v1/manual/' + action, body, options);
     check(ack?.accepted === true && ack.runtime_id === body.runtime_id &&
       validID(ack.epoch) && (['mode','retake'].includes(action) || ack.epoch === body.epoch) &&
-      (!['jog','vla','move','hold','pose'].includes(action) || ack.mode === 'mobile'), 'invalid_ack');
+      (!['jog','move'].includes(action) || ack.mode === 'mobile') &&
+      (!['vla','hold','pose'].includes(action) || (modes.includes(ack.mode) && (!expected || ack.mode === expected))), 'invalid_ack');
     return ack;
   }
 
@@ -302,8 +312,8 @@ function createManual(env) {
       const warning = names + '跟踪异常，已隔离。' + (s.waist_hold ? '双臂和腰部继续持位。' : '') + '请检查手指和反馈。';
       if (changed) log(warning, 'warn');
       loseVla(warning);
-    } else if (!owns(s) || mobileIssue(s) || (grant?.confirmed && !s.vla_enabled)) {
-      loseVla(mobileIssue(s) || '上肢 VLA 控制权已变更。');
+    } else if (!owns(s) || upperIssue(s) || (grant?.confirmed && !s.vla_enabled)) {
+      loseVla(upperIssue(s) || '上肢 VLA 控制权已变更。');
     }
     publish();
   }
@@ -423,7 +433,7 @@ function createManual(env) {
 
   function pose(epoch) {
     const s = current(epoch);
-    const issue = mobileIssue(s);
+    const issue = upperIssue(s);
     if (issue) throw new Error(issue);
     check(!s.moving && s.model_positioning === false && s.vla_enabled === false && !jog, 'controller_busy');
     check(getState().vla?.uses12000Pose === true, 'invalid_preset');
@@ -448,7 +458,7 @@ function createManual(env) {
 
   function move(distance, yaw, lateral = 0, speed, epoch) {
     const s = current(epoch);
-    check(s.mode === 'mobile' && s.ready && s.mobile_ready && !s.moving && !s.model_positioning);
+    check(s.mode === 'mobile' && s.ready && s.mobile_ready && !s.moving && !s.model_positioning && !s.head_follow);
     check([distance, yaw, lateral].every(Number.isFinite) && Math.hypot(distance, lateral) <= 1 &&
       Math.abs(yaw) <= 90 && (distance || lateral || yaw) && (s.jog_supported || !lateral), 'invalid_move');
     const body = {distance_m:distance, yaw_deg:yaw, ...speedFields(s, speed)};
@@ -509,7 +519,7 @@ function createManual(env) {
 
   function canJog(s) {
     return ['dashboard','manual'].includes(getState().page) &&
-      owns(s) && s.mode === 'mobile' && s.jog_supported && s.ready && s.mobile_ready &&
+      owns(s) && s.mode === 'mobile' && !s.head_follow && s.jog_supported && s.ready && s.mobile_ready &&
       s.hardware_known && !s.switching && !s.model_positioning && !blocked('jog');
   }
 
@@ -596,9 +606,9 @@ function createManual(env) {
   }
 
 
-  function mobileVlaIssue(expectedRuntime = runtime, epoch = status?.epoch) {
-    if (!owns(status) || runtime !== expectedRuntime || status.epoch !== epoch) return '请先接管「移动 + 上肢」。';
-    const issue = mobileIssue(status);
+  function upperVlaIssue(expectedRuntime = runtime, epoch = status?.epoch) {
+    if (!owns(status) || runtime !== expectedRuntime || status.epoch !== epoch) return '请先接管支持上肢控制的模式。';
+    const issue = upperIssue(status);
     if (issue) return issue;
     if (busy) return '正在更新手动控制状态，请稍候。';
     if (grant || releasing || status.vla_enabled) return '请等待上一轮上肢 VLA 停止。';
@@ -609,7 +619,7 @@ function createManual(env) {
     client === body.client && ownedEpoch === body.epoch;
 
   async function authorizeVla(profile, expectedRuntime = runtime, epoch = status?.epoch) {
-    const issue = mobileVlaIssue(expectedRuntime, epoch);
+    const issue = upperVlaIssue(expectedRuntime, epoch);
     if (issue) throw new Error(issue);
     check(profile == null || profile === 'checkpoint-12000', 'invalid_preset');
     check(!getState().awaitingStop && !getState().resuming && !getState().posing, 'controller_busy');
@@ -624,11 +634,11 @@ function createManual(env) {
       check(grant === active && sameSession(body), 'manual_inactive');
       const started = performance.now(), s = await readStatus();
       check(grant === active && sameSession(body) && owns(s) &&
-        s.sample > body.sample && s.vla_enabled === true && !mobileIssue(s), 'vla_not_ready');
+        s.sample > body.sample && s.vla_enabled === true && !upperIssue(s), 'vla_not_ready');
       active.confirmed = true;
       accept(s, started);
       check(grant === active && sameSession(body) && owns(status) &&
-        status.vla_enabled === true && !mobileIssue(status), 'vla_not_ready');
+        status.vla_enabled === true && !upperIssue(status), 'vla_not_ready');
     } catch (e) {
       if (grant === active) await releaseVla();
       throw new Error(errorText(e));
@@ -695,7 +705,7 @@ function createManual(env) {
     'manual.stop': stop
   };
   return {handlers, blocked, onState, onDisconnect, poll, revoke, stopJog,
-    mobileVlaIssue, authorizeVla, releaseVla, dispose:onDisconnect};
+    upperVlaIssue, authorizeVla, releaseVla, dispose:onDisconnect};
 }
 
-module.exports = {createManual};
+module.exports = {createManual, upperIssue};

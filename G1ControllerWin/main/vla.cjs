@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('node:fs');
+const { upperIssue } = require('./manual.cjs');
 const path = require('node:path');
 const os = require('node:os');
 const { createHash, randomUUID } = require('node:crypto');
@@ -207,7 +208,7 @@ function statusIssue(s, mobile, ageMS) {
   if (!nonNegative(ageMS) || ageMS >= 900 || !isID(s.runtime_id) || !isID(s.epoch) || !isID(s.sample) ||
       s.ready !== true || !Array.isArray(s.q) || s.q.length !== 14 || !s.q.every(Number.isFinite) ||
       !nonNegative(s.feedback_age_ms) || s.feedback_age_ms >= 150) return '关节反馈或机载状态已过期，等待刷新。';
-  if (mobile) return s.mode === 'manual' && s.active === true ? '' : '请先接管「移动 + 上肢」。';
+  if (mobile) return s.mode === 'manual' && s.active === true ? '' : '请先接管支持上肢控制的模式。';
   if (s.mode === 'manual' || s.runtime_ready !== true || s.active !== true) return '双臂控制器尚未就绪。';
   if (s.model_reset_pending || s.reason === 'hand_reset_timeout') return '双手复位未完成，请检查双手并重新摆位。';
   const details = [];
@@ -275,7 +276,7 @@ const failures = {
 
 function explain(row, mobile) {
   const code = String(row.error || '').split(' ')[0];
-  if (code === 'api_unavailable') return mobile ? '请检查手动会话和腰部持位。' : '机载端拒绝 API 接管，请复核双臂持位和控制权。';
+  if (code === 'api_unavailable') return mobile ? '请检查手动会话和上肢控制权。' : '机载端拒绝 API 接管，请复核双臂持位和控制权。';
   if (code === 'target_too_far') {
     if (Number.isFinite(row.selected_delta_rad) && nonNegative(row.limit_rad)) {
       const step = Number.isInteger(row.step) && row.step >= 0 && row.step < 16 ? '第' + (row.step + 1) + '步' : '待执行目标';
@@ -333,14 +334,14 @@ function createVla(env) {
     if (state.activating || state.posing) return '请等待控制器启动或摆位完成。';
     const s = state.status;
     const mobile = s.mode === 'manual';
-    if (!onControlPage(state) || (state.page === 'manual' && !mobile)) return '请在概览操作，或先接管「移动 + 上肢」。';
+    if (!onControlPage(state) || (state.page === 'manual' && !mobile)) return '请在概览操作，或先接管支持上肢控制的模式。';
     if (launch && (!matches(s, launch) || task !== launch.task)) return '控制会话或任务已变更，请重新启动。';
     if (task.target === 'local' && state.cameras?.settings?.front?.error) return state.cameras.settings.front.error;
     const issue = statusIssue(s, mobile, Date.now() - state.statusAt);
     if (issue) return issue;
     if (mobile && checkGrant) {
-      if (!state.owns || !env.manual) return '请先接管「移动 + 上肢」。';
-      return env.manual.mobileVlaIssue(s.runtime_id, s.epoch) || '';
+      if (!state.owns || !env.manual) return '请先接管支持上肢控制的模式。';
+      return env.manual.upperVlaIssue(s.runtime_id, s.epoch) || '';
     }
     return '';
   }
@@ -642,9 +643,9 @@ function createVla(env) {
         await env.manual.authorizeVla(request.profile, request.runtime, request.epoch);
         if (!valid(request)) return;
         const state = env.getState(), m = state.manual;
-        requireValid(!launchIssue(state, false) && state.owns && m?.mode === 'mobile' &&
-          m.runtime_id === request.runtime && m.epoch === request.epoch && m.vla_enabled === true &&
-          m.waist_hold === true && !m.finger_faults?.length, '上肢授权期间控制状态发生变化，未发送动作。');
+        requireValid(!launchIssue(state, false) && state.owns && m && !upperIssue(m) &&
+          m.runtime_id === request.runtime && m.epoch === request.epoch && m.vla_enabled === true,
+          '上肢授权期间控制状态发生变化，未发送动作。');
       }
       requireValid(v.phase === 'sending' && request.processRunning, '执行器会话已结束。');
       if (request.child) {

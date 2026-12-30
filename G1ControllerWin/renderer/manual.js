@@ -1,5 +1,5 @@
 // Input belongs to this window. Lease renewal and device safety checks live in main.
-const modes = {upper:'仅上肢', mobile:'移动 + 上肢', full:'全身控制', off:'退出接管'}
+const modes = {upper:'仅上肢', mobile:'移动 + 上肢', full:'全身控制', sport:'全身运动控制', off:'退出接管'}
 const limbs = {left_arm:'左臂', right_arm:'右臂', left_hand:'左手', right_hand:'右手',
   waist:'腰部', left_leg:'左腿', right_leg:'右腿'}
 const directions = {Q:'↶ 左转', W:'↑ 前进', E:'↷ 右转', A:'← 左移', S:'↓ 后退', D:'→ 右移'}
@@ -129,6 +129,7 @@ function detail(m) {
     '上次移动中止，关节控制仍就绪。请松开按键，待站稳后再操作。' : '移动中止，等待常规步态和里程计。'
   if (gait && !['ready','low_level','service_released'].includes(gait)) return explain(gait)
   if (m.mode === 'off') return m.authority === 'api' ? '当前控制源为 VLA / API' : '手动控制待命'
+  if (m.mode === 'sport') return '原厂步态控制全身，关节只读。'
   return m.ready ? '关节控制已就绪' : '正在确认控制权'
 }
 function preflight(m) {
@@ -154,6 +155,7 @@ function retakeBlocker(ctx) {
     return m.retake_mode === 'full' && m.mode === 'full' && external(s) && m.hardware_known &&
       m.low_level && m.low_active && !m.locked ? '' : explain('retake_unsupported')
   }
+  if (mode === 'sport') return '请在原控制端操作全身运动模式。'
   if (!['upper','mobile'].includes(mode)) return explain('retake_mode_required')
   return m.hardware_known && confirmation(m,mode) === 'ordinary' ? '' : explain('retake_unstable')
 }
@@ -221,7 +223,7 @@ function speed(m) {
 }
 function canMove(ctx) {
   const s = ctx.state, m = manual(s), panel = panels.get(ctx)
-  return !!(m && s.owns && m.mode === 'mobile' && m.ready && m.hardware_known && m.mobile_ready &&
+  return !!(m && s.owns && m.mode === 'mobile' && !m.head_follow && m.ready && m.hardware_known && m.mobile_ready &&
     !stopped(s) && !m.switching && !m.model_positioning && !s.busy && !s.activating && !s.posing &&
     !dialogs.has(ctx) && !posing() && (!s.vlaBusy || s.vla?.mobile) &&
     (!panel ? m.waist_hold && s.status?.mode === 'manual' : panel.requested === 'mobile' && !panel.drag))
@@ -766,7 +768,7 @@ export function mount(root,ctx) {
     const title = pending ? '正在切换到' + modes[pending] : !m ? '等待机载反馈' :
       m.mode === 'off' ? '未启用手动控制' : modes[m.mode]
     show(e.mode,title,'pill ' + (stopped(s) ? 'bad' : m?.switching || m?.mode === 'full' ? 'warn' : m?.ready ? 'good' : 'muted'))
-    show(e.owner,ext ? '外部 API 控制中' : m?.model_positioning ? '上肢摆位中' : m?.vla_active ? 'VLA 控制上肢' : '',
+    show(e.owner,m?.head_follow ? '头显跟随移动' : m?.vision_following ? '头显控制上肢' : ext ? '外部控制中' : m?.model_positioning ? '上肢摆位中' : m?.vla_active ? 'VLA 控制上肢' : '',
       ext || pose ? 'warn' : 'good')
     show(e.activity,stopped(s) ? '已锁定' : m?.switching ? '交接中' : m?.moving ? '移动中' : s.busy ? '处理中' : '', stopped(s) ? 'bad' : 'warn')
     show(e.fault,fingerWarning(m),'warn man-alert')
@@ -825,7 +827,8 @@ export function mount(root,ctx) {
     }
     joints.update()
     modePanel(s,m)
-    e.vla.hidden = e.movement.hidden = panel.requested !== 'mobile'
+    e.vla.hidden = !['upper','mobile','full'].includes(panel.requested)
+    e.movement.hidden = panel.requested !== 'mobile'
     show(e.api,s.api?.message || '本机 API 尚未启动',s.api?.ready ? 'good' : 'warn')
     text(e.lease,String((m?.lease_ms ?? 850)/1000))
     text(e.endpoint,'http://127.0.0.1:' + (s.api?.port ?? 18796) + '/v1/manual/status')

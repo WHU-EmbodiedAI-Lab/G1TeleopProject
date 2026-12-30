@@ -193,7 +193,10 @@ function checkStatus(data) {
       !nonnegative(data.battery) || data.battery > 100 || !nonnegative(data.feedback_age_ms) ||
       !nonnegative(data.hold_error_rad) || !positive(data.hold_error_limit_rad) ||
       !nonnegative(data.hold_speed_rad_s) || !positive(data.hold_speed_limit_rad_s) ||
-      (data.hold_confirmed && !data.ready) || (data.vision_following && data.mode !== 'vision') ||
+      (data.hold_confirmed && !data.ready) ||
+      (data.vision_following && data.mode !== 'vision' &&
+        !(data.mode === 'manual' && ['upper','mobile','full'].includes(data.manual_mode))) ||
+      (data.head_follow && !(data.mode === 'manual' && data.manual_mode === 'mobile' && data.vision_following)) ||
       !vector(data.q, 14) || !vector(data.joints, 29) || !vector(data.rpy, 3))
     throw fail('invalid_response', '控制桥状态格式不匹配，请检查服务版本。');
 }
@@ -564,4 +567,4 @@ class Transport {
   }
 }
 
-module.exports = { Transport };
+module.exports = { Transport, checkStatus };

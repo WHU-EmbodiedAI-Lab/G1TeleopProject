@@ -8,6 +8,9 @@ export function armActivity({ awaitingStop, status: s }) {
   if (!s.ready) return '关节反馈已过期';
   if (s.mode === 'manual') {
     if (s.reason === 'manual_exit' || s.reason === 'manual_stopped') return '正在交还控制权';
+    if (s.head_follow) return '正在跟随 Vision Pro 移动与转向';
+    if (s.vision_following) return '上肢正在跟随 Vision Pro';
+    if (s.manual_mode === 'sport') return '全身运动控制 · 原厂步态';
     return s.active ? '上肢控制已接管' : '上肢控制交接中';
   }
   if (!s.locked && (s.returning ?? s.reason === 'vision_return'))
