@@ -44,6 +44,9 @@ class Gait {
     // and obtain confirmation that the robot is independently supported.
     bool restore();
     bool release();
+    // Release the factory ai service only when it is idle in zero-torque (FSM 0)
+    // or damp (FSM 1), never from locked stand or walking gait.
+    bool release_standby();
 
   private:
     struct Worker;
@@ -58,6 +61,7 @@ class Gait {
     void renew_transition(bool, bool) {}
     bool restore() { return false; }
     bool release() { return false; }
+    bool release_standby() { return false; }
 #endif
 };
 } // namespace g1

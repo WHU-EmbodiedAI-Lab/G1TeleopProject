@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace g1 {
 class Device;
@@ -109,7 +110,7 @@ class Control {
     bool request_activation(double now);
     bool mac_activation_pending() const { return activation_requested_; }
     bool activate(Id epoch, double now, const std::function<bool()> &start);
-    bool started() const { return activated_; }
+    bool started() const { return activated_ || vision_sdk_; }
     bool ready_for_io() const { return runtime_ready_; }
     void fault(const std::string &, double now, bool fatal = false);
     bool vision(Id epoch, const Output &, double stamp, double now);
@@ -134,12 +135,19 @@ class Control {
                  const std::optional<Hands> &pose_hands = std::nullopt);
     void manual_watchdog(double now, Device &, const Reading *);
     void shutdown_manual(double now, const Writer &emit);
+    void record_vla_warning(int joint, const std::string &kind, double value, double limit, double now);
 
   private:
+    struct JointWarning {
+        int joint = -1;
+        std::string kind;
+        double value = 0, limit = 0;
+    };
+    Json warnings_json(double now) const;
     struct Manual {
         std::string mode, client;
         std::array<double, 41> goal{}, cursor{};
-        double refreshed = 0, weight = 0;
+        double refreshed = 0, weight = 0, weight_progress = 0;
         Id written = 0, heartbeat = 0;
         // Each physical press has its own generation. Neither an arm command
         // nor an ordinary heartbeat can refresh or reopen a released press.
@@ -160,8 +168,8 @@ class Control {
         bool vla = false, three_views = false, positioning = false, positioned = false;
         Id vla_revision = 0, vla_grant_sample = 0, motion_sample = 0;
         bool holding_fingers = false;
-        double vla_since = -INFINITY, vla_deadline = -INFINITY;
-        double settled_since = -INFINITY;
+        double vla_since = -INFINITY, vla_deadline = -INFINITY, vla_ramp_since = -INFINITY;
+        double settled_since = -INFINITY, pose_arm_since = -INFINITY;
         // Per-session isolation of fingers that did not follow a reset.
         // Only a new explicit reset or joint adjustment retries that axis.
         bool resetting_hands = false, pose_warning = false;
@@ -175,11 +183,17 @@ class Control {
         double deadline = 0;
     };
     std::optional<Manual> manual_;
-    // Sticky across retakes and changes of manual mode. A faulty encoder is
-    // not a safe hold target, even for an already queued command.
+    // Non-blocking joint warnings; never stops VLA or locks the controller.
     std::uint16_t finger_faults_ = 0;
     std::optional<double> finger_error_;
     bool finger_paused_vla_ = false;
+    std::vector<JointWarning> joint_warnings_;
+    std::optional<JointWarning> vla_step_warning_;
+    double vla_step_warning_until_ = -INFINITY;
+    std::optional<JointWarning> arm_speed_warning_;
+    double arm_speed_warning_until_ = -INFINITY;
+    std::optional<JointWarning> low_tracking_warning_;
+    double low_tracking_warning_until_ = -INFINITY;
     void isolate_fingers(std::uint16_t mask, std::optional<double> error);
     void advance_release(Manual &, double dt);
     // Reclaim is explicit and must never double as emergency acknowledgement.
@@ -188,12 +202,17 @@ class Control {
     double retake_still_since_ = -INFINITY;
     Gait *gait_ = nullptr;
     bool release_sdk_ = false;
+    double release_sdk_weight_ = 0, release_sdk_fade_ = 0, release_sdk_last_ = -INFINITY;
+    Arm release_sdk_q_{};
+    bool release_sdk_has_q_ = false;
+    std::optional<Waist> release_sdk_waist_;
     const char *gait_issue_ = nullptr;
     const char *feedback_issue_ = nullptr;
     int feedback_joint_ = -1;
     double feedback_value_ = 0, feedback_limit_ = 0;
     Id manual_stop_sample_ = 0;
     void cancel_mobile_plan(bool hold = false);
+    void release_vision_sdk(double now);
     void leave_manual(double now, const char *reason);
     bool manual_step(double now, const Writer &emit);
     void advance_handoff(double now, Device &, const Reading *);
@@ -225,6 +244,9 @@ class Control {
     const bool stop_only_, independent_, simulation_;
     bool fatal_ = false, following_ = false, lost_ = false, need_pair_ = false;
     bool runtime_ready_ = false, activated_ = false, ever_ = false, restart_ = false;
+    bool vision_sdk_ = false;
+    double vision_sdk_weight_ = 0, vision_sdk_progress_ = 0;
+    std::optional<Waist> vision_sdk_waist_;
     bool left_standby_ = false, restart_window_ = false, capture_home_ = true;
     bool activation_requested_ = false;
     bool move_target_ = false;

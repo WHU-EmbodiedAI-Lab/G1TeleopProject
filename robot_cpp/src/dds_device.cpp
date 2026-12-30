@@ -238,17 +238,27 @@ class Dds final : public Device {
         return seen ? std::optional<Reading>(sample) : std::nullopt;
     }
     bool prepare(const std::function<bool()> &authorized) override {
-        unitree::robot::b2::MotionSwitcherClient switcher;
-        switcher.SetTimeout(1.0f);
-        switcher.Init();
-        std::string form, name;
-        if (sdk_active || gait_.status().switching || !authorized() || switcher.CheckMode(form, name) != 0)
+        const auto initial = gait_.status();
+        if (sdk_active || initial.switching || !authorized() || !initial.known)
             return false;
-        if (name.empty())
+        if (initial.low)
             return authorized();
-        // A headset reconnect or an arm activation cannot release the walking controller.
-        // Only an explicit supported handoff in damp mode can release sport.
-        return false;
+        // Allow direct Vision Pro teleop start from zero-torque (FSM 0) or damp (FSM 1),
+        // serialized through Gait's RPC worker so GaitState is updated before write() runs.
+        // Never release an active standing or walking controller (FSM 4 / 501).
+        if (!(initial.ai && (initial.fsm == 0 || initial.fsm == 1)))
+            return false;
+        if (!gait_.release_standby())
+            return false;
+        while (gait_.status().switching) {
+            if (!authorized()) {
+                gait_.stop();
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        const auto after = gait_.status();
+        return authorized() && after.known && after.low && !after.switching;
     }
     bool activate_arms_only() override {
         if (!activate())
@@ -302,7 +312,8 @@ class Dds final : public Device {
             return false;
         if (out.arm_sdk) {
             trace.stage = "arm_sdk_authority";
-            if (out.lower || (out.source != "manual" && out.source != "hold") ||
+            if (out.lower ||
+                (out.source != "manual" && out.source != "hold" && out.source != "vision" && out.source != "return") ||
                 !(out.arm_weight >= 0 && out.arm_weight <= 1))
                 return false;
             if (out.arm_weight > 0 && !gait.sdk_authority)
@@ -316,8 +327,18 @@ class Dds final : public Device {
                 for (int k = 0; k < 3; ++k) {
                     const int id = 12 + k;
                     const auto &axis = manual_joints[id];
-                    const float target = static_cast<float>(out.waist->at(k));
                     const double measured = sample.body.joints->at(id);
+                    const double raw = out.waist->at(k);
+                    if (!std::isfinite(raw) || !std::isfinite(measured))
+                        return false;
+                    const double lo = manual_from_deg(id, axis.min_deg);
+                    const double hi = manual_from_deg(id, axis.max_deg);
+                    // Soft-clamp within the 0.12 rad step window and URDF limits
+                    // so a waist tracking warning never causes a hard writer fault.
+                    const double clamped = std::clamp(std::clamp(raw, measured - .115, measured + .115), lo, hi);
+                    float target = static_cast<float>(clamped);
+                    if (target < lo || target > hi)
+                        target = std::nextafter(target, 0.f);
                     const double deg = manual_to_deg(id, target);
                     if (!(deg >= axis.min_deg && deg <= axis.max_deg &&
                           std::abs(target - measured) <= .12))

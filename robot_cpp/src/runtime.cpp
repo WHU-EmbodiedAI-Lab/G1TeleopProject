@@ -17,6 +17,7 @@
 #include <mutex>
 #include <regex>
 #include <thread>
+#include <tuple>
 #include <spawn.h>
 #include <sys/wait.h>
 
@@ -1069,14 +1070,8 @@ struct Runtime::State {
         const double stamp = obs.at("acquired_monotonic");
         if (!fresh(monotonic(), stamp, n17_sample_ttl))
             return failure(409, "stale_sample");
-        if (report.at("outside_action_percentiles") != 0)
-            return failure(400, "out_of_distribution");
-        if (report.at("first_arm_offset_exceeded") == true)
-            return {409, {{"error", "target_too_far"}, {"step", 0},
-                          {"selected_delta_rad", report.at("first_arm_delta_max_rad")},
-                          {"selected_joint", report.at("first_arm_joint")}, {"limit_rad", n17_first_step_rad}}};
-        // Validate the complete prediction outside the writer lock. The arbiter
-        // consumes a single time-indexed plan, never a queue of individual requests.
+        // Validate finiteness outside the writer lock, clamping finite finger/arm
+        // actions into calibrated bounds instead of rejecting and stopping VLA.
         const auto &actions = body.at("actions");
         const auto chunk = adapter->decode(actions, body.at("format"));
         ModelPlan plan{};
@@ -1090,10 +1085,9 @@ struct Runtime::State {
             if (with_hands)
                 point.hands.emplace();
         }
+        std::optional<std::tuple<int, double, double>> finger_clamped;
         if (with_hands) {
             const auto &ranges = cfg.at("calibrated_hand_ranges");
-            // Keep absolute inputs at wire precision. Rounding them before validation
-            // could hide a real overshoot that maps to the same float as a limit.
             const bool absolute = body.at("format") == "absolute_rad";
             for (int i = 0; i < 12; i++) {
                 // Only the original front-only head has constant ring/pinky
@@ -1103,9 +1097,16 @@ struct Runtime::State {
                 const auto range = FingerRange::read(ranges, i);
                 if (!range)
                     return failure(409, "invalid_calibration");
+                const double min_r = std::min(range->lo, range->hi);
+                const double max_r = std::max(range->lo, range->hi);
                 for (size_t k = 0; k < plan.size(); ++k) {
                     const double rad = absolute ? actions.at(k).at(14 + i).get<double>() : chunk[k][14 + i];
-                    const auto target_q = range->normalized(rad);
+                    if (!std::isfinite(rad))
+                        return failure(400, "invalid_prediction");
+                    const double clamped = std::clamp(rad, min_r, max_r);
+                    if (clamped != rad && !finger_clamped)
+                        finger_clamped = std::make_tuple(29 + i, rad, clamped);
+                    const auto target_q = range->normalized(clamped);
                     if (!target_q)
                         return failure(400, "invalid_finger");
                     plan[k].hands->at(i / 6)[i % 6] = *target_q;
@@ -1114,6 +1115,9 @@ struct Runtime::State {
         }
         Lock guard(mu);
         const double t = monotonic();
+        if (finger_clamped)
+            ctrl.record_vla_warning(std::get<0>(*finger_clamped), "vla_range_clamped",
+                                    std::get<1>(*finger_clamped), std::get<2>(*finger_clamped), t);
         std::optional<Hands> measured;
         if (with_hands) {
             if (!latest || !latest->hands_valid(t))

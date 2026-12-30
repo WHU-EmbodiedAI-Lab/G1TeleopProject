@@ -10,9 +10,11 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <fstream>
 #include <mutex>
+#include <string>
 #include <thread>
-
 namespace g1 {
 namespace {
 using Loco = unitree::robot::g1::LocoClient;
@@ -21,57 +23,47 @@ using Odom = unitree_go::msg::dds_::SportModeState_;
 using Sport = unitree_hg::msg::dds_::SportModeState_;
 using namespace std::chrono_literals;
 constexpr double rad = 3.141592653589793 / 180;
-constexpr double lease = .150, max_age = .140;
+constexpr double lease = .150, max_age = .300;
 constexpr double jog_lease = .250;
-constexpr float command_duration = .12f, rpc_timeout = .04f;
+constexpr float command_duration = .12f, rpc_timeout = .08f;
 // G1-29, three waist joints, ai_sport 8.7: Regular (R1+X) only.
 // Running mode and newer firmware-specific controllers are not interchangeable.
 constexpr int regular_fsm = 501;
 double wrap(double a) { return std::remainder(a, 360 * rad); }
-
 struct Mode {
     int fsm = -1;
     bool known = false, low = false, ai = false, ready = false;
 };
 static_assert(std::atomic<Mode>::is_always_lock_free);
-
 Mode observe(Switcher &service, Loco &loco, bool *unanswered = nullptr) {
     if (unanswered)
         *unanswered = false;
     std::string form, name;
     Mode m;
-    // A single missed read must not be treated as an observed change of
-    // authority. Retry only the unanswered query, within the odometry window.
-    // Never substitute a cached mode, or repeat a state-changing RPC.
-    const double start = monotonic();
+    // One bounded attempt per poll. A missed read is reported through
+    // *unanswered so the caller can back off instead of flooding the
+    // vendor RPC endpoints (shared with motion_switcher).
     if (service.CheckMode(form, name) != 0) {
-        form.clear();
-        name.clear();
-        if (monotonic() - start > .065 || service.CheckMode(form, name) != 0) {
-            if (unanswered)
-                *unanswered = true;
-            return m;
-        }
+        if (unanswered)
+            *unanswered = true;
+        return m;
     }
     if (form != "0")
         return m;
     m.known = true;
     m.low = name.empty();
     m.ai = name == "ai";
-    if (m.ai && loco.GetFsmId(m.fsm) != 0 &&
-        (monotonic() - start > .065 || loco.GetFsmId(m.fsm) != 0)) {
+    if (m.ai && loco.GetFsmId(m.fsm) != 0) {
         if (unanswered)
             *unanswered = true;
         m.fsm = -1;
     }
     return m;
 }
-
 struct Pose {
     double x = 0, y = 0, yaw = 0, stamp = -INFINITY;
     bool still = false;
 };
-
 // On PC2 rt/odommodestate is the GO2 schema. The HG rt/sportmodestate
 // carries FSM information, not an odometry measurement.
 struct Odometry {
@@ -83,7 +75,6 @@ struct Odometry {
     Pose pose;
     double last_source = -INFINITY;
     unsigned consecutive = 0;
-
     bool update() {
         for (const auto &sample : reader.take()) {
             if (!sample.info().valid()) {
@@ -102,7 +93,7 @@ struct Odometry {
             const double speed = std::hypot(s.velocity()[0], s.velocity()[1]);
             const double turn = std::abs(s.yaw_speed());
             const Pose p{s.position()[0], s.position()[1], rpy[2], now - std::max(0., age),
-                         speed < .12 && turn < .20};
+                         speed < .15 && turn < .25};
             if (s.error_code() || s.stamp().nanosec() >= 1000000000 || source <= last_source ||
                 std::max(source, message) > wall + .005 || age >= max_age ||
                 !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.yaw) ||
@@ -121,16 +112,13 @@ struct Odometry {
         return consecutive >= 3 && fresh(monotonic(), pose.stamp, max_age);
     }
 };
-
 struct SpeedLimits {
     double linear = .15;        // m/s
     double angular = 17 * rad;  // rad/s, converted once at the API boundary
     double lateral() const { return linear * (2. / 3.); }
 };
-
 struct Velocity {
     double vx = 0, vy = 0, omega = 0;
-
     // Scale both components together to preserve the requested direction.
     void limit(const SpeedLimits &limits) {
         const double scale = std::max({1., std::hypot(vx, vy) / limits.linear, std::abs(vy) / limits.lateral()});
@@ -139,7 +127,6 @@ struct Velocity {
         omega = std::clamp(omega, -limits.angular, limits.angular);
     }
 };
-
 struct Walk {
     Pose origin;
     double target_x, target_y, yaw;
@@ -148,7 +135,6 @@ struct Walk {
     double best = 0, next_write = 0, settle = 0;
     bool turning = false;
     Velocity velocity{};
-
     // Each leg is one-way. Stop at or just before the goal, never hunt
     // backwards for an exact coordinate after crossing it.
     const char *step(const Pose &p, double now, double &left_x, double &left_y, double &degrees) {
@@ -219,9 +205,29 @@ struct Walk {
     }
 };
 } // namespace
-
+constexpr const char *low_marker_path = "/home/unitree/.cache/g1-low-released";
+std::string boot_id() {
+    std::ifstream f("/proc/sys/kernel/random/boot_id");
+    std::string id;
+    std::getline(f, id);
+    return id;
+}
+void set_low_marker(bool low) {
+    if (low) {
+        std::ofstream f(low_marker_path, std::ios::trunc);
+        f << boot_id() << "\n";
+    } else {
+        std::remove(low_marker_path);
+    }
+}
+bool low_marker_valid() {
+    std::ifstream f(low_marker_path);
+    std::string id;
+    std::getline(f, id);
+    return !id.empty() && id == boot_id();
+}
 struct Gait::Worker {
-    enum Action { idle, walk, jogging, select_ai, release_ai, to_regular, to_low };
+    enum Action { idle, walk, jogging, select_ai, release_ai, release_standby, to_regular, to_low };
     int origin = -1;
     std::atomic<bool> handoff_done{false};
     enum Stability : unsigned { moving, stationary_only, stationary_level };
@@ -233,6 +239,9 @@ struct Gait::Worker {
     std::atomic<double> remaining{0}, remaining_lateral{0}, degrees{0};
     std::atomic<Mode> mode{Mode{}};
     std::atomic<const char *> result{nullptr};
+    // Confirmed low-level (released) state; persisted per boot so a service
+    // restart keeps it while the motion RPC endpoints are silent.
+    bool low_confirmed = false;
     // The runtime is the sole request producer. An occupied slot is not
     // reusable until the worker finishes braking or confirms the handoff.
     double requested = 0, distance = 0, lateral = 0, yaw = 0;
@@ -247,7 +256,6 @@ struct Gait::Worker {
     Input input;
     Pose position;
     std::thread thread;
-
     void publish_pose(const Pose &pose, bool valid) {
         std::lock_guard<std::mutex> lock(pose_mutex);
         position = valid ? pose : Pose{};
@@ -289,7 +297,7 @@ struct Gait::Worker {
         const double stamp = observed.load(), pose = measured.load();
         Mode m = mode.load();
         const double now = monotonic();
-        if (!fresh(now, stamp, .35))
+        if (!fresh(now, stamp, .80))
             return {};
         m.ready = m.ready && fresh(now, pose, max_age);
         return m;
@@ -300,7 +308,8 @@ struct Gait::Worker {
             return false;
         const Mode m = current();
         if (((task == walk || task == jogging) && (!m.ready || !stationary)) || (task == select_ai && !m.low) ||
-            (task == release_ai && !(m.ai && m.fsm == 1)))
+            (task == release_ai && !(m.ai && m.fsm == 1)) ||
+            (task == release_standby && !(m.ai && (m.fsm == 0 || m.fsm == 1))))
             return false;
         const bool direct = task == to_regular || task == to_low;
         if (direct && (!m.known || (initial == -1 ? !m.low : (!m.ai || m.fsm != initial))))
@@ -328,11 +337,14 @@ struct Gait::Worker {
         const Mode check = observe(service, loco);
         if (cancel || exiting || monotonic() - requested > .35)
             return finish("switch_cancelled");
-        if (task == select_ai ? !check.low : !(check.ai && check.fsm == 1))
+        const bool allowed = task == select_ai ? check.low :
+                             task == release_ai ? (check.ai && check.fsm == 1) :
+                             (check.ai && (check.fsm == 0 || check.fsm == 1));
+        if (!allowed)
             return finish("switch_rejected");
         // Never retry a mode-changing RPC, even on an ambiguous timeout.
         // Selection does not start locomotion, stand the robot up or claim motors.
-        service.SetTimeout(.6f);
+        service.SetTimeout(task == release_standby ? 1.0f : .6f);
         if (cancel || exiting) {
             service.SetTimeout(rpc_timeout);
             return finish("switch_cancelled");
@@ -349,12 +361,13 @@ struct Gait::Worker {
             if (task == select_ai ? m.ai : m.low) {
                 mode = m;
                 observed = monotonic();
+                low_confirmed = task != select_ai;
+                set_low_marker(low_confirmed);
                 return finish(task == select_ai ? "service_restored" : "service_released");
             }
         }
         finish("switch_unconfirmed");
     }
-
     // Only this worker can issue vendor RPCs. Every edge is one-shot and
     // requires fresh observations of both its source and its destination.
     void direct_handoff(Action task, Switcher &service, Loco &loco, Odometry &odom) {
@@ -456,6 +469,8 @@ struct Gait::Worker {
                 mode = m;
                 observed = monotonic();
                 handoff_done = true;
+                low_confirmed = !regular;
+                set_low_marker(low_confirmed);
                 return finish(regular ? "ready" : "low_level");
             }
             // Do not retry ambiguous transitions, start walking, or move back
@@ -506,7 +521,6 @@ struct Gait::Worker {
         }
         fail("transition_cancelled");
     }
-
     bool sent = false;
     double stationary_after = -INFINITY;
     void brake(Loco &loco, const char *reason) {
@@ -525,7 +539,6 @@ struct Gait::Worker {
         stationary = false;
         finish(reason);
     }
-
     void loop(Loco &loco) {
         Switcher service;
         service.SetTimeout(rpc_timeout);
@@ -538,21 +551,27 @@ struct Gait::Worker {
         double checked = -INFINITY;
         double regular_seen = -INFINITY, live_regular = -INFINITY;
         bool unanswered = false;
+        low_confirmed = low_marker_valid();
         Walk path{};
         bool driving = false;
         while (!exiting) {
             std::this_thread::sleep_for(10ms);
             const auto job = action.load();
-            if (job == to_regular || job == to_low || job == select_ai || job == release_ai) {
+            if (job == to_regular || job == to_low || job == select_ai || job == release_ai ||
+                job == release_standby) {
                 regular_seen = live_regular = hold_until = -INFINITY;
                 unanswered = false;
+                if (low_confirmed) {
+                    low_confirmed = false;
+                    set_low_marker(false);
+                }
             }
             if (job == to_regular || job == to_low) {
                 direct_handoff(job, service, loco, odom);
                 checked = -INFINITY;
                 continue;
             }
-            if (job == select_ai || job == release_ai) {
+            if (job == select_ai || job == release_ai || job == release_standby) {
                 handoff(job, service, loco);
                 checked = -INFINITY;
                 continue;
@@ -563,11 +582,17 @@ struct Gait::Worker {
                 driving = false;
                 continue;
             }
-            if (monotonic() - checked >= (unanswered ? .03 : m.ai ? .10 : .20) || (motion && !driving)) {
+            const double poll_period = unanswered ? .35 : (motion ? .10 : (m.ai ? .25 : .50));
+            if (monotonic() - checked >= poll_period || (motion && !driving)) {
                 m = observe(service, loco, &unanswered);
                 checked = monotonic();
-                if (!unanswered)
+                if (!unanswered) {
                     regular_seen = m.ai && m.fsm == regular_fsm ? checked : -INFINITY;
+                    if (m.known && low_confirmed != m.low) {
+                        low_confirmed = m.low;
+                        set_low_marker(m.low);
+                    }
+                }
             }
             // A missed query can preserve an existing hold only with fresh
             // independent FSM feedback. It never authorizes motion or entry.
@@ -579,17 +604,36 @@ struct Gait::Worker {
                 const double age = std::chrono::duration<double>(
                     std::chrono::system_clock::now().time_since_epoch()).count()
                     - (sent.sec() + sent.nanosec() * 1.e-9);
-                if (age < -.005 || age >= .05)
+                if (age < -.005 || age >= .25)
                     continue;
                 if (sample.data().fsm_id() == regular_fsm)
                     live_regular = monotonic() - std::max(0., age);
                 else {
                     regular_seen = -INFINITY;
+                    live_regular = -INFINITY;
                     if (m.ai && m.fsm == regular_fsm)
                         m.fsm = -1;
                 }
             }
-            hold_until = unanswered ? std::min(regular_seen + .35, live_regular + .05) : -INFINITY;
+            hold_until = unanswered ? std::min(regular_seen + 1.5, live_regular + .25) : -INFINITY;
+            // If an RPC query briefly timed out under load while live
+            // rt/sportmodestate still confirms FSM 501, preserve known/fsm
+            // instead of flashing mode_unknown / mobile_ready=false.
+            if (unanswered && monotonic() < hold_until.load()) {
+                m.known = true;
+                m.ai = true;
+                m.low = false;
+                m.fsm = regular_fsm;
+            }
+            // A confirmed release (low-level / debug mode) stays valid while
+            // the motion services stop answering RPC: the MCU keeps accepting
+            // rt/lowcmd, so do not fall back to mode_unknown on timeout.
+            if (unanswered && low_confirmed) {
+                m.known = true;
+                m.ai = false;
+                m.low = true;
+                m.fsm = -1;
+            }
             const bool valid = odom.update();
             publish_pose(odom.pose, valid);
             // Merely observing the service never changes its FSM.
@@ -679,7 +723,6 @@ struct Gait::Worker {
         }
     }
 };
-
 Gait::Gait() : worker_(std::make_unique<Worker>()) {
     worker_->thread = std::thread(&Worker::run, worker_.get());
 }
@@ -690,7 +733,7 @@ Gait::~Gait() {
 GaitState Gait::status() {
     GaitState s;
     const auto task = worker_->action.load();
-    if (task == Worker::select_ai || task == Worker::release_ai) {
+    if (task == Worker::select_ai || task == Worker::release_ai || task == Worker::release_standby) {
         s.switching = true;
         s.reason = "switching";
         return s;
@@ -781,4 +824,5 @@ void Gait::renew_transition(bool still, bool level) {
 void Gait::stop() { worker_->cancel = true; }
 bool Gait::restore() { return worker_->enqueue(Worker::select_ai); }
 bool Gait::release() { return worker_->enqueue(Worker::release_ai); }
+bool Gait::release_standby() { return worker_->enqueue(Worker::release_standby); }
 } // namespace g1

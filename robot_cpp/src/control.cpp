@@ -1,5 +1,6 @@
 #include "g1/control.hpp"
 #include "g1/gait.hpp"
+#include "g1/manual_joints.hpp"
 #include <chrono>
 #include <random>
 #include <map>
@@ -112,6 +113,17 @@ bool valid_arm(const Arm &q) {
             return false;
     return true;
 }
+std::optional<Waist> valid_waist(const std::array<double, 29> &q) {
+    Waist pose{};
+    for (int k = 0; k < 3; ++k) {
+        const int id = 12 + k;
+        const double angle = manual_to_deg(id, q[id]);
+        if (!(angle >= manual_joints[id].min_deg && angle <= manual_joints[id].max_deg))
+            return std::nullopt;
+        pose[k] = q[id];
+    }
+    return pose;
+}
 std::optional<Arm> bounded_arm_command(const Arm &measured, const Arm &target, const Arm &effort) {
     // The 250 Hz writer can see a newer feedback sample than the 30 Hz arbiter.
     if (!valid_arm(measured) || !valid_arm(target))
@@ -158,7 +170,7 @@ bool Control::held(double t) const {
            distance(frame_->q, *hold_) <= hold_error_limit && maxabs(frame_->dq) <= hold_speed_limit;
 }
 bool Control::api_available(double t) const {
-    if (!runtime_ready_ || !active(t) || !ready(t) || fatal_ || restart_ || following_ || path_)
+    if (!runtime_ready_ || !active(t) || !ready(t) || fatal_ || restart_ || following_ || path_ || vision_sdk_)
         return false;
     if (mode_ == "api")
         return (stop_only_ || (!operator_.empty() && fresh(t, mac_, 1.2))) && (target_ || held(t));
@@ -175,6 +187,28 @@ void Control::freeze(double t) {
         hold_ = confirmed_write_->q;
         hold_effort_ = confirmed_write_->effort;
     }
+}
+void Control::release_vision_sdk(double t) {
+    if (!vision_sdk_)
+        return;
+    release_sdk_ = vision_sdk_weight_ > 0;
+    if (release_sdk_) {
+        release_sdk_weight_ = vision_sdk_weight_;
+        release_sdk_fade_ = 0;
+        release_sdk_last_ = -INFINITY;
+        release_sdk_waist_ = vision_sdk_waist_;
+        release_sdk_has_q_ = frame_.has_value();
+        if (frame_)
+            release_sdk_q_ = active(t) && valid_arm(sent_) && distance(sent_, frame_->q) <= .108
+                                 ? sent_ : frame_->q;
+    }
+    vision_sdk_ = false;
+    vision_sdk_weight_ = 0;
+    vision_sdk_progress_ = 0;
+    vision_sdk_waist_.reset();
+    runtime_ready_ = false;
+    last_ = -INFINITY;
+    published_support_ = 0;
 }
 void Control::change(const std::string &mode, const std::string &why, double t, bool following) {
     retake_still_since_ = -INFINITY;
@@ -203,12 +237,26 @@ void Control::change(const std::string &mode, const std::string &why, double t, 
         if (gait_)
             gait_->stop();
         release_sdk_ = manual_->sdk && mode != "manual";
+        if (release_sdk_) {
+            release_sdk_weight_ = manual_->weight;
+            release_sdk_fade_ = 0;
+            release_sdk_last_ = -INFINITY;
+            release_sdk_waist_ = manual_->waist;
+            release_sdk_has_q_ = frame_.has_value();
+            if (frame_)
+                release_sdk_q_ = active(t) && valid_arm(sent_) && distance(sent_, frame_->q) <= .108
+                                     ? sent_ : frame_->q;
+        }
         if (manual_->sdk) {
             last_ = -INFINITY;
             published_support_ = 0;
         }
         manual_.reset();
     }
+    if (vision_sdk_ && mode != "vision")
+        release_vision_sdk(t);
+    if (mode != "manual")
+        joint_warnings_.clear();
     if (mode == "stopped" && gait_)
         gait_->stop();
     if (loss)
@@ -351,7 +399,7 @@ bool Control::can_resume(double t) const {
            ((!left_standby_ && !activated_ && !ever_) || (runtime_ready_ && held(t)));
 }
 bool Control::can_restart(double t) const {
-    return restart_window_ && !restart_ && !left_standby_ && !activated_ && !ever_ && !fatal_ &&
+    return restart_window_ && !restart_ && !left_standby_ && !activated_ && !vision_sdk_ && !ever_ && !fatal_ &&
            !runtime_ready_ && ready(t) && !following_ && mode_ != "api" && !path_ && !target_ &&
            ((independent_ && mode_ == "vision") || (!operator_.empty() && fresh(t, mac_, 1.2)));
 }
@@ -445,7 +493,9 @@ Json Control::status(double t) {
         {"manual_mode", manual_ && !manual_->entering ? manual_->mode : "off"},
         {"finger_fault_mask", finger_faults_},
         {"finger_fault_paused_vla", finger_paused_vla_},
-        {"arm_sdk_weight", manual_ && manual_->sdk ? Json(manual_->weight) : Json(nullptr)},
+        {"joint_warnings", warnings_json(t)},
+        {"arm_sdk_weight", manual_ && manual_->sdk ? Json(manual_->weight) :
+                           vision_sdk_ ? Json(vision_sdk_weight_) : Json(nullptr)},
         {"pending_mode", manual_ && manual_->entering ? Json(manual_->mode) : Json(nullptr)},
         {"reason", reason_},
         {"locked", locked},
@@ -490,7 +540,7 @@ Json Control::status(double t) {
         {"can_reset",
          locked && !restart_ && !fatal_ && ok && online && (confirmed || !(activated_ || ever_))},
         {"can_activate_arms",
-         !runtime_ready_ && !activated_ && !ever_ && !restart_ && !fatal_ && !following_ && !path_ &&
+         !runtime_ready_ && !activated_ && !vision_sdk_ && !ever_ && !restart_ && !fatal_ && !following_ && !path_ &&
              !locked && ok && !manual_ && !release_sdk_ && (!gait_ || gait_->status().low)},
         {"activation_pending", activation_requested_},
         {"moving", move_target_},
@@ -683,8 +733,6 @@ Reply Control::handle(const std::string &role, const std::string &a, const Json 
 }
 Reply Control::model(const Json &v1, double stamp, const std::optional<std::array<Fingers, 2>> &hands,
                      double t) {
-    if (finger_faults_)
-        return error(409, "finger_fault");
     if (!fresh(t, stamp, n17_sample_ttl))
         return error(409, "stale_sample");
     if (hands)
@@ -725,8 +773,6 @@ Reply Control::preset(const Json &b, const std::optional<Hands> &measured, doubl
         return error(400, "invalid_fields");
     expire(t);
     const bool reset = b["preset"] == "model";
-    if (reset && finger_faults_)
-        return error(409, "finger_fault");
     if (reset && (!measured || !valid_hands(*measured)))
         return error(409, "hand_feedback_expired");
     const auto &goal = reset ? model_pose : sides_pose;
@@ -756,8 +802,6 @@ Reply Control::model_plan(const Json &ids, double stamp, const ModelPlan &plan,
         !ids.contains("seq"))
         return error(400, "invalid_fields");
     expire(t);
-    if (finger_faults_)
-        return error(409, "finger_fault");
     if (model_reset_pending_ && !manual_)
         return error(409, "model_reset_pending");
     if (!fresh(t, stamp, n17_sample_ttl))
@@ -777,7 +821,7 @@ Reply Control::model_plan(const Json &ids, double stamp, const ModelPlan &plan,
         const auto &m = *manual_;
         if (mode_ != "manual" || m.mode != "mobile" || !m.vla || m.three_views != three_views ||
             m.releasing || m.entering || !m.sdk || !m.waist || m.weight < 1 || !gait_ ||
-            std::isfinite(m.gait_pause) || !gait_->status().ready || !hands ||
+            !gait_->status().sdk_authority || !hands ||
             !active(t) || !ready(t) || !fresh(t, frame_->stamp, .1) || !measured_hands_ ||
             !fresh(t, hand_feedback_at_, .15) || t >= m.vla_deadline)
             return error(409, "api_unavailable");
@@ -788,40 +832,55 @@ Reply Control::model_plan(const Json &ids, double stamp, const ModelPlan &plan,
             sample->stamp < m.vla_since || stamp < m.vla_since - .15)
             return error(409, "stale_sample");
     }
-    // Check every reachable knot against the same two poses as a single
-    // target. Linear interpolation stays inside that convex envelope.
-    auto checked = first;
-    for (size_t i = 0; i < plan.size(); ++i) {
-        const auto &p = plan[i];
-        if (p.hands.has_value() != hands || (hands && !valid_hands(*p.hands)))
+    // Validate finiteness, clamp finite arm/finger knots into safe limits, and
+    // warn (instead of stopping VLA) if any reachable knot exceeds 0.40 rad.
+    ModelPlan safe = plan;
+    double worst_delta = 0;
+    int worst_joint = -1;
+    for (size_t i = 0; i < safe.size(); ++i) {
+        auto &p = safe[i];
+        if (p.hands.has_value() != hands)
             return error(400, "invalid_finger");
-        if (!valid_arm(p.q))
-            return error(400, "invalid_target");
-        if (i >= first && frame_ && sample != history_.rend() &&
-            (distance(sample->q, p.q) > n17_first_step_rad ||
-             distance(frame_->q, p.q) > n17_first_step_rad)) {
-            if (manual_) {
-                Peak offset;
-                offset.include(sample->q, p.q);
-                offset.include(frame_->q, p.q);
-                cancel_mobile_plan(true);
-                return {409, {{"error", "target_too_far"}, {"selected_delta_rad", offset.rad},
-                               {"selected_joint", offset.name()}, {"limit_rad", n17_first_step_rad},
-                               {"step", i}}};
+        if (hands) {
+            for (size_t side = 0; side < 2; ++side)
+                for (size_t j = 0; j < 6; ++j) {
+                    double &v = (*p.hands)[side][j];
+                    if (!std::isfinite(v))
+                        return error(400, "invalid_finger");
+                    if (v < 0. || v > 1.) {
+                        record_vla_warning(29 + int(6 * side + j), "vla_range_clamped", v, v < 0. ? 0. : 1., t);
+                        v = std::clamp(v, 0., 1.);
+                    }
+                }
+        }
+        for (size_t j = 0; j < p.q.size(); ++j) {
+            if (!std::isfinite(p.q[j]))
+                return error(400, "invalid_target");
+            if (!in_arm_range(j, p.q[j])) {
+                record_vla_warning(15 + int(j), "vla_range_clamped", p.q[j],
+                                   p.q[j] < arm_lower[j] ? arm_lower[j] : arm_upper[j], t);
+                p.q[j] = std::clamp(p.q[j], arm_lower[j], arm_upper[j]);
             }
-            // Delegate rejection to the normal gate, including revocation on
-            // a live session and detailed diagnostics for the offending row.
-            checked = i;
-            break;
+        }
+        if (i >= first && frame_ && sample != history_.rend()) {
+            for (size_t j = 0; j < 14; ++j) {
+                const double d = std::max(std::abs(sample->q[j] - p.q[j]), std::abs(frame_->q[j] - p.q[j]));
+                if (d > worst_delta) {
+                    worst_delta = d;
+                    worst_joint = 15 + int(j);
+                }
+            }
         }
     }
+    if (worst_delta > n17_first_step_rad)
+        record_vla_warning(worst_joint, "vla_step_clamped", worst_delta, n17_first_step_rad, t);
     // The SDK writer is already owned by the operator. Only install a
     // bounded arm/hand trajectory. No mode, locomotion or lease changes.
     if (manual_) {
         auto &m = *manual_;
         seq_ = ids.at("seq");
         used_sample_ = ids.at("sample");
-        m.vla_deadline = t + n17_target_ttl;
+        m.vla_deadline = t + 6.0;
         m.positioned = false;
         m.holding_fingers = false;
         if (!m.fingers) {
@@ -834,19 +893,21 @@ Reply Control::model_plan(const Json &ids, double stamp, const ModelPlan &plan,
             entry[i/6][i%6] = m.cursor[29+i];
         const double end = std::min(stamp + n17_playback_limit,
                                     std::max(stamp + n17_plan_horizon, t + age + .10));
-        playback_ = Playback{plan, {sent_, entry}, stamp, t, end};
+        playback_ = Playback{safe, {sent_, entry}, stamp, t, end};
         return {200, {{"step", first}, {"hands", true}}};
     }
     Json body = ids;
     body.erase("profile");
-    body["q"] = plan[checked].q;
+    body["q"] = safe[first].q;
     const auto previous = sent_hands_;
-    auto result = model(body, stamp, plan[checked].hands, t);
-    if (result.first != 200) {
-        if (result.second.contains("selected_delta_rad"))
-            result.second["step"] = checked;
+    // Low-level VLA plans also warn-and-follow rather than aborting on large deltas;
+    // Control::output() still rate-limits all arm motion to api_arm_speed (0.35 rad/s).
+    auto result = handle("api", "target", body, t, n17_sample_ttl, n17_target_ttl, INFINITY);
+    if (result.first != 200)
         return result;
-    }
+    api_support_ = true;
+    target_time_ = std::min(target_time_, stamp);
+    target_->hands = safe[first].hands;
     if (hands) {
         hand_feedback(measured, t);
         sent_hands_ = previous ? previous : measured;
@@ -856,7 +917,7 @@ Reply Control::model_plan(const Json &ids, double stamp, const ModelPlan &plan,
     // Never loop a chunk or extend the lease when the next prediction stalls.
     const double end = std::min(stamp + n17_playback_limit,
                                 std::max(stamp + n17_plan_horizon, t + age + .10));
-    playback_ = Playback{plan, {sent_, sent_hands_}, stamp, t, end};
+    playback_ = Playback{safe, {sent_, sent_hands_}, stamp, t, end};
     result.second["step"] = first;
     result.second["hands"] = hands;
     return result;
@@ -1028,14 +1089,43 @@ bool Control::command(const std::string &verb, Id e, Id sample, double t, bool r
     if (verb == "CMD_RESTART")
         return current && !recording && reserve(t);
     if (verb == "CMD_START") {
-        if (!activated_ && gait_ && !gait_->status().low)
-            return false;
+        bool start_sdk = false;
+        std::optional<Waist> sdk_waist;
+        if (vision_sdk_) {
+            if (!gait_ || !gait_->status().sdk_authority || gait_->status().switching)
+                return false;
+        } else if (!activated_ && gait_) {
+            const auto g = gait_->status();
+            const bool can_low = g.known && !g.switching && (g.low || (g.ai && (g.fsm == 0 || g.fsm == 1)));
+            const bool can_sdk = !g.switching && g.sdk_authority && frame_ && frame_->joints;
+            if (!can_low) {
+                if (!can_sdk)
+                    return false;
+                sdk_waist = valid_waist(*frame_->joints);
+                if (!sdk_waist)
+                    return false;
+                start_sdk = true;
+            }
+        }
         if (reason_ == "vision_return_interrupted" && (!held(t) || xr_ <= since_))
             return false;
         if (!current || following_ || path_ || (activated_ && !runtime_ready_) || !ready(t) ||
             (!independent_ && !fresh(t, mac_, 1.2)) || !fresh(t, xr_, .25) || xr_ < since_)
             return false;
         change("vision", "vision_start", t, true);
+        if (following_ && start_sdk) {
+            vision_sdk_ = true;
+            vision_sdk_weight_ = 0;
+            vision_sdk_progress_ = 0;
+            vision_sdk_waist_ = sdk_waist;
+            runtime_ready_ = true;
+            restart_window_ = false;
+            if (capture_home_) {
+                capture_home_ = false;
+                if (count_ >= 3 && frame_->stamp - steady_ >= .12)
+                    home_ = frame_->q;
+            }
+        }
         return following_;
     }
     if (verb == "CMD_PAUSE_HOME" && !path_) {
@@ -1152,7 +1242,8 @@ bool Control::permits(const Output &c, double t) {
                fresh(t, frame_->stamp, .1) && active(t) && c.arm_sdk == manual_->sdk &&
                (!c.hands || (measured_hands_ && fresh(t, hand_feedback_at_, .15)));
     if (epoch_ != c.epoch || !(t < c.valid_until) || !runtime_ready_ || !ready(t) ||
-        !fresh(t, frame_->stamp, .1) || !active(t))
+        !fresh(t, frame_->stamp, .1) || !active(t) || c.arm_sdk != vision_sdk_ ||
+        (vision_sdk_ && (!gait_ || !gait_->status().sdk_authority)))
         return false;
     if (c.source == "vision")
         return following_ && target_ && !need_pair_ && fresh(t, target_time_, gap);
@@ -1167,8 +1258,20 @@ Output Control::output(double t) {
         hold_ = frame_->q;
     if (following_ && !target_ && !std::isfinite(wait_))
         wait_ = t;
-    if (std::isfinite(last_) && distance(sent_, frame_->q) > .2)
-        fault("tracking_error", t);
+    if (std::isfinite(last_) && distance(sent_, frame_->q) > .2) {
+        // Warn instead of locking VLA; bounded_arm_command still clips writes safely.
+        double worst = 0;
+        int joint = -1;
+        for (int k = 0; k < 14; ++k) {
+            const double d = std::abs(sent_[k] - frame_->q[k]);
+            if (d > worst) {
+                worst = d;
+                joint = 15 + k;
+            }
+        }
+        low_tracking_warning_ = JointWarning{joint, "arm_tracking", worst, .2};
+        low_tracking_warning_until_ = t + 2.5;
+    }
     bool arrived = move_target_ && target_ && source_ == "api" &&
                    distance(sent_, target_->q) <= (preset_ ? 1.e-6 : .005) &&
                    distance(frame_->q, target_->q) <= hold_error_limit && maxabs(frame_->dq) <= hold_speed_limit;
@@ -1303,8 +1406,12 @@ bool Control::step(const Frame &input, double t, const Writer &emit) {
         if (!in_arm_range(k, input.q[k]))
             return invalid("arm_range", k+15, input.q[k],
                            input.q[k] < arm_lower[k] ? arm_lower[k] : arm_upper[k]);
-        if (!(std::abs(input.dq[k]) <= 5))
-            return invalid("arm_speed", k+15, input.dq[k], 5);
+        if (!(std::abs(input.dq[k]) <= 15))
+            return invalid("arm_speed", k+15, input.dq[k], 15);
+        if (std::abs(input.dq[k]) > 5) {
+            arm_speed_warning_ = JointWarning{k + 15, "arm_speed", std::abs(input.dq[k]), 5.};
+            arm_speed_warning_until_ = t + 2.5;
+        }
     }
     if (frame_) {
         const double dt = stamp - frame_->stamp;
@@ -1314,8 +1421,8 @@ bool Control::step(const Frame &input, double t, const Writer &emit) {
             return invalid("feedback_time", -1, dt, 0);
         for (int k = 0; k < 14; ++k) {
             const double diff = std::abs(input.q[k] - frame_->q[k]);
-            if (diff > .08 + 5 * dt)
-                return invalid("arm_jump", k+15, diff, .08 + 5 * dt);
+            if (diff > .25 + 15 * dt)
+                return invalid("arm_jump", k+15, diff, .25 + 15 * dt);
         }
     }
     if (capture_home_) {
@@ -1344,7 +1451,7 @@ bool Control::step(const Frame &input, double t, const Writer &emit) {
     }
     if (manual_ || release_sdk_)
         return manual_step(t, emit);
-    if (!emit || !activated_) {
+    if (!emit || (!activated_ && !vision_sdk_)) {
         if (ever_) {
             fault("writer_unavailable", t);
             last_ = -INFINITY;
@@ -1352,11 +1459,43 @@ bool Control::step(const Frame &input, double t, const Writer &emit) {
         }
         return true;
     }
-    if (!ever_ && mode_ != "stopped")
+    if (!std::isfinite(last_) && mode_ != "stopped")
         hold_ = input.q;
-    ever_ = true;
+    if (!vision_sdk_)
+        ever_ = true;
     auto o = output(t);
-    if (api_support_ && mode_ != "stopped" && (o.source == "api" || o.source == "hold")) {
+    if (vision_sdk_) {
+        const double dt = std::isfinite(last_) ? std::clamp(t - last_, 0., .04) : 0.;
+        vision_sdk_progress_ = std::min(2.0, vision_sdk_progress_ + dt);
+        const double u = std::clamp(vision_sdk_progress_ / 2.0, 0., 1.);
+        vision_sdk_weight_ = u * u * (3. - 2. * u);
+        o.arm_sdk = true;
+        o.arm_weight = vision_sdk_weight_;
+        o.gravity_scale = 0;
+        o.effort = {};
+        if (vision_sdk_weight_ > 0) {
+            const auto measured = frame_->joints ? valid_waist(*frame_->joints) : std::nullopt;
+            if (!measured) {
+                release_vision_sdk(t);
+                fault("waist_feedback_invalid", t);
+                return false;
+            }
+            if (vision_sdk_weight_ < 1. || !vision_sdk_waist_) {
+                vision_sdk_waist_ = measured;
+                o.waist = measured;
+            } else {
+                Waist wq{};
+                for (int k = 0; k < 3; ++k) {
+                    const int id = 12 + k;
+                    const double lo = manual_from_deg(id, manual_joints[id].min_deg);
+                    const double hi = manual_from_deg(id, manual_joints[id].max_deg);
+                    wq[k] = std::clamp(std::clamp((*vision_sdk_waist_)[k], (*measured)[k] - .11, (*measured)[k] + .11), lo, hi);
+                }
+                o.waist = wq;
+            }
+        }
+    }
+    if (!vision_sdk_ && api_support_ && mode_ != "stopped" && (o.source == "api" || o.source == "hold")) {
         // Match the headset's two-second support ramp. A late tick cannot
         // skip ahead. Runtime computes bounded gravity at this output's q,
         // including the very first hold after the API target was revoked.
