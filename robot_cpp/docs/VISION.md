@@ -12,6 +12,8 @@
 
 ## 手动会话与头部移动
 
+头显 1.9.4 在手动上肢模式下读取 `FINGER_FAULT_MASK`、`VISION_START_CODE`（诊断码）、`VISION_START_ISSUE`（提示）和 `VISION_ARMS_ONLY`。手桥已确认发出故障轴停止指令、控制权和静止条件均满足后，头显可显式请求 `GET /cmd?c=CMD_START_ARMS.E.S`。普通开始与仅双臂开始互不替代，PC2 在处理命令时再次校验。E/S 的来源与普通开始一致。新鲜头姿和双手追踪的最大年龄为 150 毫秒。收到成功回执后仍须检查 `START` 与 `VISION_TARGET_FRESH`，后者仅表示手动跟随最近 150 毫秒内收到有效解算目标。详见[手指反馈异常](ASSISTED.md#手指反馈异常)。
+
 配对头显可通过 HTTP 8099 的空请求体 POST 调用 `/cmd?c=CMD_UPPER.E.S`、`CMD_MOBILE.E.S`、`CMD_HEAD_ON.E.S` 和 `CMD_HEAD_OFF`。E/S 来自新鲜状态的代次和样本号。关闭跟随移动无需等待新样本。服务拒绝由头显选择其余模式。切换时要求现场确认和有效头姿。参见[四种模式](ASSISTED.md)。
 
 默认配置允许头显在待命时自行选择模式。已有其他控制端持有 `upper` 或 `mobile` 时，只有 `VISION_CAN_TAKEOVER=true` 才可确认接管。服务器收到请求时会再次核对会话、动作、稳定时间和反馈。接管会更新代次，切换和保活不依赖 Mac。心跳中 `MOVING` 表示机载正在执行移动，旧服务缺少交接字段时不应显示跨端接管。

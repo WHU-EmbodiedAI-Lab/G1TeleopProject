@@ -287,6 +287,20 @@ Json VisionPower::snapshot(Clock::time_point now) const {
 }
 
 const char *mode_message(const std::string &issue) {
+    if (issue == "upper_not_ready")
+        return "上肢控制未就绪，请核对步态、模式交接和双臂控制权";
+    if (issue == "finger_stop_unavailable" || issue == "hand_feedback_expired")
+        return "请检查两侧灵巧手反馈与手桥的单指停止能力";
+    if (issue == "finger_stop_unconfirmed")
+        return "手桥未确认所有故障轴已收到停止指令，请现场核查灵巧手";
+    if (issue == "arms_only_takeover")
+        return "手指异常，请先在头显接管「仅上肢」或「站立 + 上肢」，再核对能否仅启动双臂";
+    if (issue == "confirm_arms_only")
+        return "手指已隔离，请确认现场安全后明确选择仅双臂跟随";
+    if (issue == "arms_only")
+        return "手指隔离期间仅可跟随双臂，不能开启跟随移动";
+    if (issue == "tracking_stale")
+        return "双手追踪未更新，请将双手保持在头显视野中";
     if (issue == "camera_stale")
         return "请保持头显追踪，等头部数据恢复后再切换";
     if (issue == "stale_epoch" || issue == "stale_sample")
@@ -356,9 +370,13 @@ Json vision_state(const Json &s, const Json &c) {
     const bool available = ready && !stopping && !recording && !flag(c, "record_pending");
     const bool runtime = flag(s, "runtime_ready") || flag(s, "can_vision");
     const bool returning = flag(s, "returning");
-    const bool initializing =
-        flag(c, "initializing", (following || flag(c, "activation_claimed")) && !runtime);
     const auto &mode = field(s, "mode");
+    const auto &weight = field(s, "arm_sdk_weight");
+    const bool initializing = flag(c, "initializing", mode == "manual"
+        ? flag(s, "mode_switching") || (field(s, "manual_mode") != "sport" && weight.is_number() && weight < 1)
+        : (following || flag(c, "activation_claimed")) && !runtime);
+    const auto &start_reason = field(s, "vision_start_issue");
+    const char *start_issue = start_reason.is_string() ? mode_message(start_reason.get_ref<const std::string &>()) : nullptr;
     const bool saving = flag(c, "home_saving");
     // The arbiter can allow a return from a settled hold as well as from active following.
     const bool home_controls = available && mode == "vision" && !flag(s, "locked", true) &&
@@ -441,6 +459,11 @@ Json vision_state(const Json &s, const Json &c) {
               {"MOVING", flag(s, "moving") || flag(s, "base_moving")},
               {"HEAD_FOLLOW", flag(s, "head_follow")},
               {"CAN_VISION", flag(s, "can_vision")},
+              {"FINGER_FAULT_MASK", optional(s, "finger_fault_mask", 0)},
+              {"VISION_ARMS_ONLY", flag(s, "vision_arms_only")},
+              {"VISION_START_CODE", start_reason},
+              {"VISION_TARGET_FRESH", flag(s, "vision_target_fresh")},
+              {"VISION_START_ISSUE", start_issue ? Json(start_issue) : Json(nullptr)},
               {"TRACKING_FRESH", flag(s, "vision_online")}};
     const auto &progress = field(c, "progress");
     const auto proc = port && fresh                                            ? "running"
@@ -576,7 +599,7 @@ Reply vision_route(const std::string &method, const std::string &target, const s
     const bool resume = token == "CMD_RESUME";
     const bool headset = token == "CMD_UPPER" || token == "CMD_MOBILE" ||
                          token == "CMD_HEAD_ON" || token == "CMD_HEAD_OFF";
-    if (!(method == "GET" && token == "CMD_START") &&
+    if (!(method == "GET" && (token == "CMD_START" || token == "CMD_START_ARMS")) &&
         !(method == "POST" && (token == "CMD_PAUSE_HOME" || token == "CMD_PAUSE_MODEL" ||
                                token == "CMD_PAUSE_SIDES" || token == "CMD_SET_HOME" || resume || restart || headset)))
         return deny;

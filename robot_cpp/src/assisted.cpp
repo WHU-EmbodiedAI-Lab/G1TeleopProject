@@ -7,9 +7,40 @@ constexpr double solve_lifetime = 2. / 30.;
 constexpr double tracking_timeout = .25;
 } // namespace
 
+const char *Control::headset_blocker(double t, const GaitState &g) const {
+    if (!gait_ || !manual_upper_ready(g, t))
+        return "upper_not_ready";
+    const auto &m = *manual_;
+    if (m.vla || m.positioning)
+        return "controller_busy";
+    // A Start may join an idle manual session, never cancel a live goal.
+    // Recheck inside the writer lock even if an earlier heartbeat allowed it.
+    if (!m.vision) {
+        if (m.ai_busy() || m.jog_open || std::isfinite(m.arm_deadline))
+            return "controller_busy";
+        if (g.moving || g.jogging || (!g.low && !g.still))
+            return "not_stationary";
+        for (int id = m.mode == "full" ? 0 : 15; id < (m.fingers ? 41 : 29); ++id)
+            if (std::abs(m.cursor[id] - m.goal[id]) > 1.e-6)
+                return "controller_busy";
+    }
+    if (!measured_hands_ || !fresh(t, hand_feedback_at_, .15))
+        return "hand_feedback_expired";
+    if (!fresh(t, bridge_stamp_, .15))
+        return "finger_stop_unavailable";
+    if (finger_faults_) {
+        if (bridge_stopped_ != finger_faults_)
+            return "finger_stop_unconfirmed";
+        if (!m.headset_owner || (m.mode != "upper" && m.mode != "mobile"))
+            return "arms_only_takeover";
+        if (m.vision && (m.ai_busy() || m.jog_open || g.moving || g.jogging || (!g.low && !g.still)))
+            return "not_stationary";
+    }
+    return nullptr;
+}
+
 bool Control::headset_available(double t) const {
-    return gait_ && manual_upper_ready(gait_->status(), t) && !manual_->vla && !manual_->positioning &&
-           !finger_faults_ && measured_hands_ && fresh(t, hand_feedback_at_, .15);
+    return gait_ && !headset_blocker(t, gait_->status());
 }
 
 void Control::stop_head() {
@@ -76,16 +107,29 @@ bool Control::headset_command(const std::string &verb, Id e, Id sample, double t
             return reject(reply.second.value("error", "controller_busy"));
         return true;
     }
-    if (!manual_ || !manual_->camera_ms || !headset_available(t) || !reading->hands_valid(t) || !reading->finger_stop_supported() ||
-        !fresh(t, xr_, .15) || std::none_of(history_.rbegin(), history_.rend(), [&](const Sample &s) {
+    if (!manual_ || !manual_->camera_ms)
+        return reject("camera_stale");
+    if (auto reason = headset_blocker(t, gait_ ? gait_->status() : GaitState{}))
+        return reject(reason);
+    if (!reading->hands_valid(t) || !reading->finger_stop_supported())
+        return reject("finger_stop_unavailable");
+    if (!fresh(t, xr_, .15))
+        return reject("tracking_stale");
+    if (std::none_of(history_.rbegin(), history_.rend(), [&](const Sample &s) {
             return s.id == sample && fresh(t, s.stamp, .45);
         }))
-        return false;
+        return reject("stale_sample");
     auto &m = *manual_;
-    if (verb == "CMD_START") {
-        if (m.vision || sample <= m.vla_revision || sample <= m.written)
-            return false;
-        // Freeze any incomplete manual goals, including the lower body in full.
+    if (verb == "CMD_START" || verb == "CMD_START_ARMS") {
+        // Never turn a normal Start (including an older client's tap) into
+        // consent to proceed with a fault, or replay a degraded start as full tracking.
+        if ((verb == "CMD_START_ARMS") != (finger_faults_ != 0))
+            return reject(finger_faults_ ? "confirm_arms_only" : "stale_sample");
+        if (m.vision)
+            return reject("controller_busy");
+        if (sample <= m.vla_revision || sample <= m.written)
+            return reject("stale_sample");
+        // Start from the last published cursor, including the lower body in full.
         m.goal = m.cursor;
         m.fingers = m.holding_fingers = m.positioned = false;
         m.arm_deadline = -INFINITY;
@@ -98,6 +142,8 @@ bool Control::headset_command(const std::string &verb, Id e, Id sample, double t
             manual_hold_();
         return true;
     }
+    if (finger_faults_)
+        return reject("arms_only");
     if (verb != "CMD_HEAD_ON" || !m.vision || m.mode != "mobile" || m.head_follow || m.jog_open ||
         m.ai_busy() || !fresh(t, m.vision_target, .15))
         return false;
@@ -182,12 +228,17 @@ bool Control::apply_headset(const Output &out, double stamp, double t) {
                 return false;
             }
     std::copy(out.q.begin(), out.q.end(), m.goal.begin() + 15);
+    m.vision_target = stamp;
+    if (finger_faults_) {
+        // Continue using tracked wrists for IK, but never send any hand packet.
+        m.fingers = m.holding_fingers = false;
+        return true;
+    }
     for (int k = 0; k < 12; ++k) {
         if (!m.fingers)
             m.cursor[29+k] = (*measured_hands_)[k/6][k%6];
         m.goal[29+k] = (*out.hands)[k/6][k%6];
     }
-    m.vision_target = stamp;
     m.fingers = true;
     return true;
 }

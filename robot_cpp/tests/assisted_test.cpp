@@ -193,6 +193,96 @@ void headset_finger_fault() {
     isolated.tick();
     assert(!isolated.last.hands && !isolated.c.following() && isolated.status()["finger_faults"] == Json::array({36}));
 }
+void start_interlocks() {
+    for (auto action : {"manual_target", "manual_joint", "manual_move", "manual_jog", "manual_deepseek"}) {
+        ManualRig r("mobile");
+        r.c.allow_deepseek(true);
+        camera(r);
+        assert(r.c.status(r.t)["can_vision"]);
+        Arm q{};
+        q[0] = .10;
+        const std::string verb(action);
+        Json fields = instruction;
+        if (verb == "manual_target")
+            fields = {{"seq", 1}, {"q", q}};
+        else if (verb == "manual_joint")
+            fields = {{"joint", 15}, {"angle_deg", 5}};
+        else if (verb == "manual_move")
+            fields = {{"distance_m", .1}, {"yaw_deg", 0}};
+        else if (verb == "manual_jog")
+            fields = {{"jog_id", r.fields()["sample"]}, {"forward",1}, {"left",0}, {"turn",0}};
+        assert(r.request(verb, fields).first == 200);
+        r.tick();
+        camera(r);
+        assert(!r.c.status(r.t)["can_vision"] && !headset(r, "CMD_START") && !r.c.following());
+    }
+}
+void isolated_arm_follow() {
+    for (const bool mobile : {false, true}) {
+        ManualRig r(mobile ? "mobile" : "upper");
+        const auto hb = [&] {
+            return vision_state(r.c.status(r.t), Json{{"ready",true},{"activation_claimed",true}}).at("hb");
+        };
+        camera(r);
+        assert(!headset(r, "CMD_START_ARMS")); // No isolation, no degraded tracking.
+        auto &stop = r.reading.finger_data[1]->reserve[1][1];
+        stop = 1;
+        r.tick();
+        r.tick();
+        camera(r);
+        const auto prior = hb();
+        assert(prior["FINGER_FAULT_MASK"] == 128 && prior["VISION_CAN_TAKEOVER"] && !prior["INITIALIZING"]);
+        assert(!prior["CAN_VISION"] && !prior["VISION_ARMS_ONLY"] && prior["VISION_START_ISSUE"].is_string());
+        assert(!headset(r, "CMD_START")); // Tracking cannot silently inherit another lease.
+        assert(headset(r, mobile ? "CMD_MOBILE" : "CMD_UPPER"));
+        r.tick();
+        camera(r);
+        const auto current = hb();
+        assert(current["VISION_OWNS_MODE"] && current["CAN_VISION"] && current["VISION_ARMS_ONLY"]);
+        assert(current["VISION_START_ISSUE"].is_null() && current["VISION_START_CODE"].is_null());
+        assert(prior["VISION_START_CODE"] == "arms_only_takeover" && !prior["VISION_TARGET_FRESH"]);
+        assert(!headset(r, "CMD_START")); // No implicit consent.
+        assert(headset(r, "CMD_START_ARMS"));
+        const auto waist = r.last.waist;
+        for (int i = 0; i < 7; ++i) {
+            r.tick();
+            camera(r);
+            solve(r, .7);
+            assert(!r.last.hands && r.last.waist == waist && r.last.finger_stops == 128);
+        }
+        assert(r.c.following() && r.last.q[0] > 0 && !headset(r, "CMD_HEAD_ON"));
+        assert(hb()["VISION_TARGET_FRESH"]);
+        assert(!r.gait.moves && !r.gait.jogs);
+        stop = 0; // Still fresh, but the bridge lost its isolation state.
+        r.tick();
+        assert(!r.c.following() && !r.last.hands && !hb()["CAN_VISION"]);
+        r.tick();
+        camera(r);
+        std::string issue;
+        assert(!r.c.headset_command("CMD_START_ARMS", r.c.epoch(), r.fields()["sample"], r.t,
+                                    r.device, &r.reading, &issue) && issue == "finger_stop_unconfirmed");
+        stop = 1;
+        r.tick();
+        assert(!r.c.following());
+        camera(r);
+        assert(headset(r, "CMD_START_ARMS"));
+        r.reading.finger_data[0]->reserve[2][1] = 1;
+        r.tick();
+        assert(!r.c.following() && !r.last.hands && hb()["FINGER_FAULT_MASK"] == 132);
+        r.tick();
+        camera(r);
+        assert(headset(r, "CMD_START_ARMS"));
+        r.reading.finger_data[1]->reserve[1][0] = 0;
+        r.tick();
+        assert(!r.c.following() && !r.last.hands && !hb()["CAN_VISION"]);
+        r.reading.finger_data[1]->reserve[1][0] = 0x47314631u;
+        r.tick();
+        camera(r);
+        assert(headset(r, "CMD_START_ARMS"));
+        assert(r.request("manual_estop").first == 200);
+        assert(!r.c.following() && r.status()["locked"] && !hb()["CAN_VISION"]);
+    }
+}
 void selection() {
     ManualRig r("upper");
     assert(r.request("manual_stop").first == 200);
@@ -571,6 +661,8 @@ int main() {
     manual_hold_handoff();
     tracking();
     headset_finger_fault();
+    start_interlocks();
+    isolated_arm_follow();
     sport();
     deepseek();
 #endif

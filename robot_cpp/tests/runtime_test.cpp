@@ -234,7 +234,7 @@ void service_restart(const std::string &assets) {
 
 // Exercise the paired headset route and the Mac's local API in one runtime.
 // Only the in-memory SDK writer is available. There is no Mac supervisor.
-void mode_handoff(const std::string &assets) {
+void mode_handoff(const std::string &assets, bool report = false) {
     Temp temp;
     ManualRig::TestGait gait;
     auto &g = gait.state;
@@ -242,16 +242,24 @@ void mode_handoff(const std::string &assets) {
     g.fsm = 501;
     struct Drive : ManualRig::TestDevice {
         using TestDevice::TestDevice;
+        std::atomic<bool> arm_target{false};
         std::optional<Reading> poll() override {
             Reading r;
             r.body.stamp = monotonic();
             r.body.joints.emplace();
             r.body.rpy.emplace();
             r.joint_data.emplace();
+            r.hand_stamp.fill(r.body.stamp);
+            for (auto &side : r.finger_data)
+                for (auto &slot : side.emplace().reserve)
+                    slot[0] = 0x47314631u;
+            r.finger_data[1]->reserve[1][1] = 1; // bridge reports stop for bit 7
             return r;
         }
         bool write(Output &out, WriteTrace &) override {
-            assert(out.arm_sdk && !out.hands && !out.lower && out.q == Arm{});
+            assert(out.arm_sdk && !out.hands && !out.lower);
+            if (out.q != Arm{})
+                arm_target = true;
             return true;
         }
     } drive(gait);
@@ -261,6 +269,15 @@ void mode_handoff(const std::string &assets) {
                     [](const auto &) { return Image{}; }, storage, false);
     runtime.start();
     const auto routes = runtime.routes();
+    // Replay the actual paired HTTP payloads in the Swift gate test.
+    Json frames = Json::array();
+    auto snapshot = [&] {
+        if (report) {
+            auto reply = routes.launcher("GET", "/state", peer, {});
+            assert(reply.first == 200);
+            frames.push_back(std::move(reply.second));
+        }
+    };
     auto api = [&](const std::string &action, Json body = Json::object()) {
         return runtime.api("api", "manual_" + action, body);
     };
@@ -302,6 +319,7 @@ void mode_handoff(const std::string &assets) {
     until([&] { return routes.heartbeat().at("VISION_CAN_TAKEOVER").get<bool>(); });
     const auto mobile = routes.heartbeat();
     assert(!mobile["VISION_OWNS_MODE"] && mobile["MANUAL_MODE"] == "mobile");
+    snapshot();
     const auto previous = fields();
     pose(mobile);
     assert(select(mobile, "CMD_UPPER"));
@@ -322,7 +340,70 @@ void mode_handoff(const std::string &assets) {
            !moved.at("MODE_SWITCHING") && !moved.at("START") && !moved.at("HEAD_FOLLOW") &&
            !moved.at("MOVING") && moved.at("MODE_ISSUE").is_null());
     assert(!select(current, "CMD_MOBILE"));
+    // Keep mode and follow separate. A command from the previous control
+    // epoch must never activate the new owner, even with a live socket.
+    auto start = [&](const Json &h, bool arms_only = true) {
+        const std::string verb = arms_only ? "CMD_START_ARMS" : "CMD_START";
+        auto path = "/cmd?c=" + verb + "." + h.at("CONTROL_EPOCH").dump() + "." + h.at("CONTROL_SAMPLE").dump();
+        return routes.launcher("GET", path, peer, {}).second;
+    };
+    assert(!start(current).at("ok").get<bool>());
+    assert(!drive.arm_target);
+    auto send_tracking = [&] {
+        std::this_thread::sleep_for(10ms);
+        pose(routes.heartbeat());
+        auto hands = tracking_fixture::hands();
+        hands["ts"] = Id(monotonic() * 1000);
+        routes.event(parse_vuer(Json::to_msgpack(hands)));
+    };
+    until([&] {
+        send_tracking();
+        const auto h = routes.heartbeat();
+        return h["CONTROL_SAMPLE"] != moved["CONTROL_SAMPLE"] && h["CAN_VISION"] && h["TRACKING_FRESH"];
+    });
+    snapshot();
+    const auto prepared = routes.heartbeat();
+    until([&] {
+        send_tracking();
+        return routes.heartbeat().at("CONTROL_SAMPLE") != prepared.at("CONTROL_SAMPLE");
+    });
+    snapshot();
+    const auto armed = report ? frames.back().at("hb") : routes.heartbeat();
+    assert(armed.at("FINGER_FAULT_MASK") == 128 && armed.at("VISION_ARMS_ONLY") == true);
+    assert(start(armed, false).at("ok") == false); // never silently downgrade an old client
+    assert(start(armed).at("ok") == true);
+    until([&] {
+        send_tracking();
+        auto h = routes.heartbeat();
+        assert(h["START"] && !h["HEAD_FOLLOW"] && !h["MOVING"]);
+        return drive.arm_target.load();
+    });
+    snapshot();
+    assert(routes.launcher("GET", "/cmd?c=CMD_PAUSE", peer, {}).second.at("ok") == true);
+    assert(!routes.heartbeat().at("START").get<bool>());
+    until([&] {
+        send_tracking();
+        return api("status").second.at("can_takeover_vision").get<bool>();
+    });
+    auto back = fields();
+    back.update(Json{{"mode", "mobile"}, {"direct", true}, {"takeover", true}});
+    assert(api("mode", back).first == 200);
+    assert(!routes.heartbeat().at("VISION_OWNS_MODE").get<bool>());
+    assert(start(armed).at("ok") == false);
+    // Re-selecting mobile is an explicit ownership transfer even when the
+    // physical gait stays in FSM 501. No prior start may follow it across.
+    until([&] { return routes.heartbeat().at("VISION_CAN_TAKEOVER").get<bool>(); });
+    const auto idle_mac = routes.heartbeat();
+    snapshot();
+    pose(idle_mac);
+    assert(select(idle_mac, "CMD_MOBILE"));
+    const auto idle_headset = routes.heartbeat();
+    assert(idle_headset.at("VISION_OWNS_MODE") == true && idle_headset.at("START") == false);
+    assert(idle_headset.at("CONTROL_EPOCH") != idle_mac.at("CONTROL_EPOCH"));
+    assert(!start(armed).at("ok").get<bool>());
+    snapshot();
     runtime.stop();
+    if (report) std::cout << frames.dump() << std::endl;
     assert(!gait.moves && !gait.jogs && !gait.transitions && !drive.disarms);
 }
 
@@ -1013,6 +1094,12 @@ void presets(const std::string &assets) {
 }
 } // namespace
 int main(int argc, char **argv) {
+#ifndef G1_WITH_DDS
+    if (argc == 3 && std::string(argv[2]) == "--handoff-json") {
+        mode_handoff(argv[1], true);
+        return 0;
+    }
+#endif
     assert(argc == 2);
     hand_feedback_window();
 #ifndef G1_WITH_DDS

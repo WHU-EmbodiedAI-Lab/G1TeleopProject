@@ -338,12 +338,14 @@ void Control::shutdown_manual(double now, const Writer &emit) {
 void Control::manual_watchdog(double now, Device &device, const Reading *reading) {
     // The bridge also latches stops. A PC2 restart or a retake cannot turn
     // an already isolated joint back into a writable position channel.
+    bridge_stopped_ = 0;
+    bridge_stamp_ = -INFINITY;
     if (reading && reading->hands_valid(now) && reading->finger_stop_supported()) {
-        std::uint16_t stopped = 0;
+        bridge_stamp_ = std::min(reading->hand_stamp[0], reading->hand_stamp[1]);
         for (int k = 0; k < 12; ++k)
             if (reading->finger_data[k/6]->reserve[k%6][1] == 1)
-                stopped |= 1u << k;
-        isolate_fingers(stopped, std::nullopt);
+                bridge_stopped_ |= 1u << k;
+        isolate_fingers(bridge_stopped_, std::nullopt);
     }
     gait_ = device.gait();
     if (!gait_)

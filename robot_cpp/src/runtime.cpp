@@ -655,7 +655,7 @@ struct Runtime::State {
     }
     Json command(const std::string &msg, const std::string &path = "") {
         static const std::regex form(
-            R"(^(CMD_UPPER|CMD_MOBILE|CMD_HEAD_ON|CMD_HEAD_OFF|CMD_START|CMD_PAUSE_HOME|CMD_PAUSE_MODEL|CMD_PAUSE_SIDES|CMD_SET_HOME|CMD_RESTART|CMD_RESUME)\.([1-9][0-9]{0,15})\.([1-9][0-9]{0,15})$)");
+            R"(^(CMD_UPPER|CMD_MOBILE|CMD_HEAD_ON|CMD_HEAD_OFF|CMD_START|CMD_START_ARMS|CMD_PAUSE_HOME|CMD_PAUSE_MODEL|CMD_PAUSE_SIDES|CMD_SET_HOME|CMD_RESTART|CMD_RESUME)\.([1-9][0-9]{0,15})\.([1-9][0-9]{0,15})$)");
         std::smatch m;
         bool with_id = std::regex_match(msg, m, form);
         Lock guard(mu);
@@ -691,7 +691,7 @@ struct Runtime::State {
             const auto verb = m[1].str();
             const bool select = verb == "CMD_UPPER" || verb == "CMD_MOBILE";
             if (select || verb == "CMD_HEAD_ON" || verb == "CMD_HEAD_OFF" ||
-                (verb == "CMD_START" && ctrl.status(t).at("mode") == "manual")) {
+                verb == "CMD_START_ARMS" || (verb == "CMD_START" && ctrl.status(t).at("mode") == "manual")) {
                 const bool was_started = ctrl.started();
                 if (select && (recording || pending_home || convert_pending || r.at("flushing").get<bool>()))
                     return {{"ok", false}, {"msg", "请等待录制、保存和数据处理结束"}};

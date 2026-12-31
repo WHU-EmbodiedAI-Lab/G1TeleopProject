@@ -441,6 +441,12 @@ Json controls(const std::string &dir) {
         CHECK(req("POST", path, peer).second.at("ok") == true);
         CHECK(commands.back() == action + ".25.43");
     }
+    const std::string arms = "/cmd?c=CMD_START_ARMS.25.43";
+    CHECK(req("POST", arms, peer).first == 403);
+    CHECK(req("GET", arms, monitor).first == 403);
+    CHECK(req("GET", arms + ".1", peer).first == 403);
+    CHECK(req("GET", arms, peer).second.at("ok") == true);
+    CHECK(commands.back() == "CMD_START_ARMS.25.43");
     for (const std::string action : {"CMD_FULL", "CMD_SPORT"})
         CHECK(req("POST", "/cmd?c=" + action + ".25.43", peer).first == 403);
     CHECK(req("POST", "/cmd?c=CMD_HEAD_OFF", peer).second.at("ok") == true);

@@ -471,6 +471,7 @@ Json Control::status(double t) {
     bool selectable = mode_ == "hold" && ok && online;
     const bool holding = ok && source_ == "hold" && hold_;
     const auto gait = gait_ ? gait_->status() : GaitState{};
+    const auto blocker = headset_blocker(t, gait);
     Peak error, speed;
     if (holding) {
         error.include(frame_->q, *hold_);
@@ -503,7 +504,10 @@ Json Control::status(double t) {
         {"can_release_supervision",
          !operator_.empty() && mode_ == "hold" && !activated_ && (simulation_ || !ever_)},
         {"vision_following", following()},
-        {"can_vision", headset_available(t)},
+        {"can_vision", !blocker},
+        {"vision_target_fresh", manual_following() && fresh(t, manual_->vision_target, .15)},
+        {"vision_arms_only", !blocker && finger_faults_ != 0},
+        {"vision_start_issue", manual_ && blocker ? Json(blocker) : Json(nullptr)},
         {"vision_owns_mode", manual_ && manual_->headset_owner && !manual_->releasing},
         {"vision_can_takeover", manual_ && !manual_->headset_owner && mode_transfer_ready(gait, t)},
         {"base_moving", gait.moving || gait.jogging},
@@ -1094,7 +1098,7 @@ bool Control::command(const std::string &verb, Id e, Id sample, double t, bool r
     if (verb == "CMD_RESTART")
         return current && !recording && reserve(t);
     if (verb == "CMD_START") {
-        if (!activated_ && gait_ && !gait_->status().low)
+        if (finger_faults_ || (!activated_ && gait_ && !gait_->status().low))
             return false;
         if (reason_ == "vision_return_interrupted" && (!held(t) || xr_ <= since_))
             return false;

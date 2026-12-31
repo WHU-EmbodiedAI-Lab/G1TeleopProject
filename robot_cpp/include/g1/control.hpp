@@ -213,6 +213,7 @@ class Control {
     bool deepseek_enabled_ = false;
     Id vision_revision_ = 0;
     double camera_stamp_ = -INFINITY;
+    const char *headset_blocker(double, const GaitState &) const;
     bool headset_available(double) const;
     void stop_head();
     void pause_headset();
@@ -221,6 +222,9 @@ class Control {
     // Sticky across retakes and changes of manual mode. A faulty encoder is
     // not a safe hold target, even for an already queued command.
     std::uint16_t finger_faults_ = 0;
+    // Unlike the sticky fault mask, bridge confirmation expires on every loss of feedback.
+    std::uint16_t bridge_stopped_ = 0;
+    double bridge_stamp_ = -INFINITY;
     std::optional<double> finger_error_;
     bool finger_paused_vla_ = false;
     void isolate_fingers(std::uint16_t mask, std::optional<double> error);
