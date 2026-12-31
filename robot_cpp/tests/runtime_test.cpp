@@ -233,10 +233,22 @@ void service_restart(const std::string &assets) {
 }
 
 // Exercise the paired headset route and the Mac's local API in one runtime.
-// Only the in-memory SDK writer is available. There is no Mac supervisor.
+// Only in-memory writers are available. There is no Mac supervisor.
 void mode_handoff(const std::string &assets, bool report = false) {
     Temp temp;
-    ManualRig::TestGait gait;
+    struct GaitFixture : ManualRig::TestGait {
+        bool transition(bool regular, int initial) override {
+            // Complete the two simulated service changes synchronously.
+            assert(initial == (regular ? -1 : 501));
+            ++transitions;
+            state.low = !regular;
+            state.ai = state.ready = state.sdk_authority = regular;
+            state.fsm = regular ? 501 : -1;
+            state.handoff_done = true;
+            return true;
+        }
+    } gait;
+    gait.allow_transition = true;
     auto &g = gait.state;
     g.known = g.ready = g.ai = g.still = g.odometry = g.sdk_authority = true;
     g.fsm = 501;
@@ -257,7 +269,9 @@ void mode_handoff(const std::string &assets, bool report = false) {
             return r;
         }
         bool write(Output &out, WriteTrace &) override {
-            assert(out.arm_sdk && !out.hands && !out.lower);
+            assert(!out.hands && out.arm_sdk != backend.state.low);
+            if (out.arm_sdk)
+                assert(!out.lower);
             if (out.q != Arm{})
                 arm_target = true;
             return true;
@@ -301,7 +315,7 @@ void mode_handoff(const std::string &assets, bool report = false) {
     };
     until([&] { return fields()["sample"] > 1; });
     const auto idle = routes.heartbeat();
-    assert(idle["VISION_INDEPENDENT"] && !idle["MAC_ONLINE"]);
+    assert(idle["VISION_INDEPENDENT"] && !idle["MAC_ONLINE"] && idle.at("MODE_CONTROL_V2"));
     assert(!select(idle, "CMD_UPPER")); // no camera observation yet
     pose(idle);
     assert(select(idle, "CMD_UPPER"));
@@ -392,7 +406,17 @@ void mode_handoff(const std::string &assets, bool report = false) {
     assert(start(armed).at("ok") == false);
     // Re-selecting mobile is an explicit ownership transfer even when the
     // physical gait stays in FSM 501. No prior start may follow it across.
-    until([&] { return routes.heartbeat().at("VISION_CAN_TAKEOVER").get<bool>(); });
+    // Simulated feedback holds zero after the last tracking target. Mac
+    // alone must maintain the new lease until any alignment finishes.
+    auto renewed = back.at("sample");
+    until([&] {
+        const auto live = fields();
+        if (live.at("sample") != renewed) {
+            assert(api("keepalive", live).first == 200);
+            renewed = live.at("sample");
+        }
+        return routes.heartbeat().at("VISION_CAN_TAKEOVER").get<bool>();
+    });
     const auto idle_mac = routes.heartbeat();
     snapshot();
     pose(idle_mac);
@@ -401,10 +425,49 @@ void mode_handoff(const std::string &assets, bool report = false) {
     assert(idle_headset.at("VISION_OWNS_MODE") == true && idle_headset.at("START") == false);
     assert(idle_headset.at("CONTROL_EPOCH") != idle_mac.at("CONTROL_EPOCH"));
     assert(!start(armed).at("ok").get<bool>());
+    assert(!routes.try_replace_tracking()); // A second 8012 connection cannot displace a paused owner.
+    const auto protected_owner = routes.heartbeat();
+    assert(protected_owner.at("CONTROL_EPOCH") == idle_headset.at("CONTROL_EPOCH") &&
+           protected_owner.at("VISION_OWNS_MODE") && !protected_owner.at("LOCKED") &&
+           protected_owner.at("TRACKING_BUSY_REJECTIONS") == 1);
+    until([&] {
+        std::this_thread::sleep_for(10ms);
+        auto h = routes.heartbeat();
+        pose(h);
+        return h.at("MANUAL_READY").get<bool>();
+    });
     snapshot();
+
+    // Follow the live 8099 command and heartbeat paths, including pending
+    // ownership, gait service changes and an explicit owner-only exit.
+    for (const auto &choice : {std::pair{"CMD_FULL", "full"}, {"CMD_SPORT", "sport"}, {"CMD_OFF", "off"}}) {
+        const auto before = routes.heartbeat();
+        until([&] { return routes.heartbeat().at("CONTROL_SAMPLE") != before.at("CONTROL_SAMPLE"); });
+        const auto source = routes.heartbeat();
+        pose(source);
+        assert(select(source, choice.first));
+        assert(!select(source, choice.first));
+        const bool leaving = std::string(choice.second) == "off";
+        if (!leaving) {
+            const auto entering = routes.heartbeat();
+            assert(entering.at("PENDING_MODE") == choice.second && entering.at("VISION_OWNS_MODE") &&
+                   !entering.at("MANUAL_READY") && entering.at("INITIALIZING"));
+            snapshot();
+        }
+        until([&] {
+            std::this_thread::sleep_for(15ms);
+            auto h = routes.heartbeat();
+            assert(!h.at("MOVING") && !h.at("START") && !h.at("HEAD_FOLLOW") && !h.at("LOCKED"));
+            if (!leaving)
+                pose(h);
+            return h.at("MANUAL_MODE") == choice.second && !h.at("MODE_SWITCHING") &&
+                   h.at("VISION_OWNS_MODE") == !leaving && (leaving || h.at("MANUAL_READY"));
+        });
+        snapshot();
+    }
     runtime.stop();
     if (report) std::cout << frames.dump() << std::endl;
-    assert(!gait.moves && !gait.jogs && !gait.transitions && !drive.disarms);
+    assert(!gait.moves && !gait.jogs && gait.transitions == 2 && drive.disarms == 1);
 }
 
 // Exercise the actual runtime threads while the planner is intentionally

@@ -129,7 +129,8 @@ struct N17Panel: View {
                     if h.modelPositioning == true { manual.holdPose() }
                     else { app.requestManualExit() }
                 }
-                .disabled(app.vlaBusy || manual.busy || h.switching || manualPoseConfirmation != nil)
+                .disabled(app.vlaBusy || manual.busy || h.switching || manualPoseConfirmation != nil ||
+                          (h.modelPositioning != true && manual.exitRequest == nil))
                 .help(h.modelPositioning == true ? "停止摆位并保持当前接管" : "交还上肢控制权，手臂可能下落")
             }
             if h.modelPositioning == true || h.poseInterrupted {
@@ -162,6 +163,7 @@ struct N17Panel: View {
 
     private func upperStatus(_ h: ManualStatus) -> String {
         if h.visionFollowing == true { return "Vision Pro 正在遥操" }
+        if h.smoothing { return "正在平滑对齐关节" }
         if !h.ready { return "正在接管上肢" }
         if h.mode == "full" { return "全身控制 · 无步态平衡" }
         if h.mode == "upper" { return "仅上肢" }

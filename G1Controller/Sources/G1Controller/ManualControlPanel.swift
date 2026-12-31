@@ -76,7 +76,8 @@ import SwiftUI
         return manual.retakeBlocker(for: retakeMode.rawValue)
     }
     private var retakeHint: String {
-        retakeBlocker ?? "点击「重新接管」将以当前实测角度接管「\(retakeMode.title)」，原会话和未执行的目标将失效。"
+        retakeBlocker ?? "点击「重新接管」将接管「\(retakeMode.title)」，原会话和未执行的目标将失效。" +
+            (state?.lowLevel == true ? "低层无平衡，须确认独立支撑。" : "")
     }
     private var canDrive: Bool {
         guard let state, let mode else { return false }
@@ -88,6 +89,10 @@ import SwiftUI
     private var modeTitle: String {
         if let pending { return "正在切换到" + pending.title }
         guard let mode else { return "等待机载反馈" }
+        if state?.smoothing == true { return mode.title + " · 对齐中" }
+        if mode != .off && !switching && state?.ready == false && state?.locked != true {
+            return mode.title + " · 未就绪"
+        }
         return mode == .off ? "未启用手动控制" : mode.title
     }
     private var modeColor: Color {
@@ -176,16 +181,36 @@ import SwiftUI
         .help(retakeHint)
     }
 
+    private var exitButton: some View {
+        let request = manual.exitRequest
+        let stopPose = state?.modelPositioning == true && !manual.externalOwner
+        let title = pending != nil ? "停止切换" : stopPose ? "停止摆位" : "退出接管"
+        return Button {
+            resetInputs()
+            if stopPose { manual.holdPose() }
+            else if let request, request == manual.exitRequest {
+                if request.pendingMode != nil { manual.exitMode(request) }
+                else { app.requestManualExit() }
+            }
+        } label: {
+            Label(title, systemImage: "stop.fill")
+        }.disabled(!manual.connected || manual.busy || app.vlaBusy || poseConfirmation != nil ||
+                   (!stopPose && request == nil))
+        .help(manual.externalOwner ? "仅当前持有端可以退出或取消切换。请先接管。" :
+              stopPose ? "停止摆位并持位" : state?.activityBlocker ?? title)
+        .id(request)
+    }
+
     private var controlBar: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Text("当前模式").foregroundStyle(.secondary)
                 StatusDot(modeTitle, modeColor)
-                if switching && pending == nil { StatusDot("交接中", .orange) }
+                if switching && pending == nil && state?.smoothing != true { StatusDot("交接中", .orange) }
                 if state?.visionFollowing == true {
                     StatusDot(state?.headFollow == true ? "头显跟随移动" : "头显控制上肢", .orange)
                 } else if manual.externalOwner {
-                    StatusDot("外部会话控制中", .orange)
+                    StatusDot(state?.visionOwnsMode == true ? "头显持有" : "外部会话控制中", .orange)
                 } else if state?.modelPositioning == true {
                     StatusDot("上肢摆位中", .orange)
                 } else if state?.vlaActive == true {
@@ -198,16 +223,7 @@ import SwiftUI
                 Button { manual.refresh() } label: { Image(systemName: "arrow.clockwise") }
                     .help("刷新机载状态").disabled(!manual.connected || manual.busy || switching || posing)
                 retakeButton
-                Button {
-                    resetInputs()
-                    if pending != nil { manual.stop() }
-                    else if state?.modelPositioning == true && !manual.externalOwner { manual.holdPose() }
-                    else { app.requestManualExit() }
-                } label: {
-                    Label(pending != nil ? "停止切换" : state?.modelPositioning == true && !manual.externalOwner ? "停止摆位" : "退出接管",
-                          systemImage: "stop.fill")
-                }.disabled(!manual.connected || (pending == nil &&
-                    (mode == .off || mode == nil || switching || manual.busy || app.vlaBusy || poseConfirmation != nil)))
+                exitButton
                 Button { resetInputs(); manual.emergencyStop() } label: {
                     Label("急停", systemImage: "exclamationmark.octagon.fill")
                 }.buttonStyle(.borderedProminent).tint(.red)
@@ -226,7 +242,7 @@ import SwiftUI
     }
 
     private func modeButton(_ target: Mode, _ action: ManualModeAction) -> some View {
-        let current = mode == target && !manual.externalOwner && !switching
+        let current = mode == target && !manual.externalOwner && !switching && state?.ready == true
         let request = action.request
         let subtitle = pending == target ? "正在切换" : current ? "当前模式" :
             request?.title ?? (switching ? "交接中" : "暂不可用")
@@ -298,7 +314,7 @@ import SwiftUI
                 Label(issue, systemImage: "exclamationmark.triangle").font(.callout).foregroundStyle(.orange)
             }
             if requests.contains(where: { $0.takeover }) {
-                Label("点击接管会结束头显的模式控制权，改由这台 Mac 控制。", systemImage: "visionpro")
+                Label("选择带「接管」的模式后，改由这台 Mac 独立控制并保活。可选择头显当前的模式。", systemImage: "visionpro")
                     .font(.callout).foregroundStyle(.orange)
             }
             if requests.contains(where: { $0.confirmation == .grounded }) {

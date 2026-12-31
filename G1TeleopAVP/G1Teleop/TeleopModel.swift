@@ -215,7 +215,8 @@ final class TeleopModel {
         return ticket.identity
     }
     var homeLabel: String {
-        if movement?.mode == .sport { return "请在 Mac 或 API 切换模式。" }
+        if movement?.mode == .sport { return "原厂步态模式不支持双臂跟随，停稳后可在模式栏切换。" }
+        if movement?.mode == .full { return "全身低层控制无自主平衡，必须保持悬吊。头显仅跟随上肢。" }
         if gate.phase == "manual" { return "手动模式下仅遥操双臂和双手，暂停后保留原模式。" }
         if savingHome { return "正在保存回位姿态…" }
         if supportsHomeCapture == false { return "旧版 PC2 不支持设置回位姿态" }
@@ -669,7 +670,7 @@ final class TeleopModel {
     // MARK: 机器人端启动器（8099）
 
     @ObservationIgnored private var robotPollTask: Task<Void, Never>?
-    @ObservationIgnored private var readingStatusAt: Int?
+    @ObservationIgnored private var statusReads = RobotStatusReads()
 
     // The settings window and the immersive space share one timer. Keep observing
     // active operations even while switching between them, but skip idle traffic.
@@ -688,22 +689,20 @@ final class TeleopModel {
         robotPollTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
-                if self.needsRobotStatus && self.readingStatusAt != self.endpointRevision {
+                if self.needsRobotStatus && self.statusReads.endpoint != self.endpointRevision {
                     await self.refreshRobot()
                 }
-                try? await Task.sleep(nanoseconds: 180_000_000)
+                // Confirm the new generation promptly even during a slow POST.
+                let waitingForLease = self.modeLease.awaitingGrant(now: self.now)
+                try? await Task.sleep(nanoseconds: waitingForLease ? 60_000_000 : 180_000_000)
             }
         }
     }
 
     func refreshRobot() async {
         let revision = endpointRevision
-        statusRevision &+= 1
-        let serial = statusRevision
-        // An explicit refresh after a command may supersede an older read.
-        // The timer must not supersede that explicit refresh in turn.
-        readingStatusAt = revision
-        defer { if serial == statusRevision { readingStatusAt = nil } }
+        let serial = statusReads.begin(revision)
+        defer { statusReads.finish(serial) }
         let startedAt = now
         let address = robotClient
         let known = powerPeer?.matches(address, revision: revision, now: startedAt) == true
@@ -713,7 +712,7 @@ final class TeleopModel {
         catch RobotClient.AccessError.forbidden { issue = RobotClient.deniedMessage }
         catch is DecodingError { issue = "PC2 状态格式不完整，请检查头显和机载版本" }
         catch { issue = "请检查 PC2 状态连接和头显网络" }
-        guard revision == endpointRevision, serial == statusRevision,
+        guard revision == endpointRevision, statusReads.current(serial),
               !Task.isCancelled else { return }
         statusReadIssue = issue
         detectionFinished = true
@@ -850,7 +849,6 @@ final class TeleopModel {
     private var pausePending = false
     private var recordingPending = false
     private var actionRevision = 0
-    private var statusRevision = 0
     private var now: Double { ProcessInfo.processInfo.systemUptime }
     var followIntentActive: Bool { gate.armed || startTask != nil }
     var controlAvailable: Bool { !stopping && !restarting && !resuming && robotAvailable && gate.available(now) }
@@ -1041,9 +1039,12 @@ final class TeleopModel {
     // Keep the confirmation bound to the displayed PC2 generation.
     // A stale confirmation never waits for readiness or retries.
     func movementConfirmation(_ action: VisionMotion.Action) -> VisionMotion.Confirmation? {
-        guard movementRequest == nil, modeAttempt == nil, !stoppingHead, !stopping, !resuming, !restarting, !savingHome,
+        guard movementRequest == nil, !stoppingHead, !stopping, !resuming, !restarting, !savingHome,
               !recordingPending, !pausePending, !robotReturning, !leavingVR, isImmersive,
               isConnected, motionReady, motion.worldTrackingReady else { return nil }
+        if action == .cancelMode {
+            guard modeAttempt?.cancelling == nil, modeLease.canCancel(movement, now: now) else { return nil }
+        } else if modeAttempt != nil { return nil }
         if action == .headOn {
             guard showsFollowToolbar, motion.handsFresh else { return nil }
         } else if !gate.allowsModeSelection || startTask != nil || robotRecording || robotFollowing {
@@ -1088,16 +1089,24 @@ final class TeleopModel {
             if movementRequest?.id == id { movementNotice = "头显或机载状态已变化，未提交请求。请重新核对。" }
             return
         }
+        let previousAttempt = modeAttempt
+        if selection.action == .cancelMode && !modeLease.canCancel(latest, now: now) { return }
         if selection.action == .headOn {
             guard checkHandStream(), motion.headSample(at: pressed) != nil else { return }
+            statusReads.invalidate()
         } else {
             guard !followIntentActive, !robotRecording, !robotFollowing, gate.allowsModeSelection else { return }
+            // A pre-POST status read (including a late failure) cannot
+            // confirm the new owner or revoke a newly requested lease.
+            statusReads.invalidate()
             let sentAt = now
             modeAttempt = VisionModeAttempt(selection, now: sentAt)
             modeLease.request(selection, now: sentAt)
-            movementNotice = "正在核对 PC2 的模式切换结果。"
+            movementNotice = selection.action == .cancelMode ? "已请求取消切换，正在核对 PC2 状态。" :
+                "正在核对 PC2 的模式切换结果。"
         }
         let reply = await address.setMotion(latest, confirmed: selection)
+        TeleopDiagnostics.record("mode", "command=\(selection.action.rawValue) accepted=\(reply?.ok == true) reason=\(TeleopDiagnostics.code(reply?.reason)) elapsedMs=\(Int((CACurrentMediaTime() - pressed) * 1000))")
         guard movementRequest?.id == id, selection.action != .headOn || revision == actionRevision else { return }
         if selection.action == .headOn && reply?.ok == nil {
             // A lost reply could mean that walking has already been enabled.
@@ -1108,7 +1117,9 @@ final class TeleopModel {
         // replace that result with an HTTP acceptance or missing reply.
         if let refusal = reply?.movementRejection, selection.action == .headOn || modeAttempt != nil {
             modeLease.cancelRequest()
-            modeAttempt = nil
+            // A refused cancel cannot revoke a still-live entry or change
+            // its deadline. No fallback exit or second cancellation is sent.
+            modeAttempt = selection.action == .cancelMode ? previousAttempt : nil
             movementNotice = refusal
         }
         await refreshRobot()
@@ -1122,16 +1133,17 @@ final class TeleopModel {
         case .waiting: return
         case .entering(let progress):
             modeAttempt = attempt
-            if modeLease.hasActiveLease { movementNotice = progress }
+            if attempt.target == .off || modeLease.hasActiveLease { movementNotice = progress }
             else { movementNotice = "头姿上行已停，等待 PC2 报告本次切换结果。" }
             return
         case .completed:
             // The mode label itself now names the confirmed headset owner
             // and mode. Never restart a stream that was already revoked.
-            movementNotice = modeLease.permitsHeadOnly(movement, now: now) ? nil :
+            movementNotice = attempt.target == .off || modeLease.permitsHeadOnly(movement, now: now) ? nil :
                 "PC2 已切换，但本机头姿上行已停。请核对控制权。"
+            TeleopDiagnostics.record("mode", "confirmed=\(attempt.target.rawValue) lease=\(modeLease.hasActiveLease)")
         case .interrupted(let reason):
-            movementNotice = "切换至「\(attempt.target.title)」已中止。\(reason)"
+            movementNotice = attempt.cancelling == nil ? "切换至「\(attempt.target.title)」已中止。\(reason)" : reason
         case .unknown:
             movementNotice = "未确认「\(attempt.target.title)」切换结果，请核对当前控制权和机载状态。"
         }
@@ -1164,19 +1176,23 @@ final class TeleopModel {
 
     // A missing poll revokes streaming. Keep the read-only result check
     // separate: a later poll may still explain why PC2 exited the handoff.
-    private func loseMovementStatus() {
+    private func loseMovementStatus(expired: Bool = false) {
         if modeLease.hasActiveLease && modeAttempt == nil {
             movementNotice = "头姿上行已停，请核对机载模式和控制权。"
         }
-        modeLease = VisionModeLease()
+        if expired { modeLease.expireStatus(now: now) }
+        else { modeLease = VisionModeLease() }
         movement = nil
         stoppingHead = false
         if let attempt = modeAttempt {
             if attempt.expired(at: now) {
                 modeAttempt = nil
                 movementNotice = "未确认「\(attempt.target.title)」切换结果，请核对当前控制权和机载状态。"
+            } else if modeLease.awaitingGrant(now: now) {
+                movementNotice = "等待 PC2 确认新会话，旧头姿上行已停。"
             } else {
-                movementNotice = "头姿上行已停，等待 PC2 报告本次切换结果。"
+                movementNotice = attempt.target == .off ? "正在等待 PC2 确认待命状态。" :
+                    "头姿上行已停，等待 PC2 报告本次切换结果。"
             }
         } else {
             movementRequest = nil
@@ -1206,8 +1222,7 @@ final class TeleopModel {
         let manual = gate.phase == "manual"
         let ticketDeadline = gate.supervisorFreshUntil - 0.25
         let sent = startUplink
-        statusRevision &+= 1
-        readingStatusAt = nil
+        statusReads.invalidate()
         startTask = Task { @MainActor [weak self] in
             guard let self, revision == self.actionRevision, !Task.isCancelled else { return }
             // Bind the ping to a pair actually sent *before* it. Hand samples
@@ -1340,8 +1355,7 @@ final class TeleopModel {
             self.robotMessage = ""
             // An outstanding poll started before the press cannot confirm
             // this request. Do not let a late response replace the new epoch.
-            self.statusRevision &+= 1
-            self.readingStatusAt = nil
+            self.statusReads.invalidate()
             let response = await address.command(command)
             guard !Task.isCancelled, revision == self.actionRevision else { return }
             self.returnTask = nil
@@ -1439,8 +1453,7 @@ final class TeleopModel {
         captureNotice = nil
         uplinkInterruption = nil
         robotMessage = ""
-        statusRevision &+= 1
-        readingStatusAt = nil
+        statusReads.invalidate()
         let reply = await robotClient.restart(ticket, confirmed: identity)
         // Status polling continues concurrently and may already have verified the new process.
         guard restartAttempt == attempt else { return }
@@ -1551,7 +1564,7 @@ final class TeleopModel {
                 try? await Task.sleep(nanoseconds: UInt64(lifetime * 1_000_000_000))
                 guard !Task.isCancelled, let self else { return }
                 self.panelStatus = nil
-                self.loseMovementStatus()
+                self.loseMovementStatus(expired: true)
                 self.homeTicket = nil
                 self.serverSavingHome = false
                 self.resumeTicket = nil
@@ -1601,6 +1614,8 @@ final class TeleopModel {
             "gait=\(code(h?.GAIT_REASON)) issue=\(code(h?.MODE_ISSUE)) progress=\(code(h?.MODE_PROGRESS))",
             "locked=\(flag(h?.LOCKED)) fatal=\(flag(h?.FATAL)) hold=\(flag(h?.HOLD_CONFIRMED)) mac=\(flag(h?.MAC_ONLINE))",
             "owns=\(flag(h?.VISION_OWNS_MODE)) canTakeOver=\(flag(h?.VISION_CAN_TAKEOVER)) canVision=\(flag(h?.CAN_VISION))",
+            "modeV2=\(flag(h?.MODE_CONTROL_V2)) manualReady=\(flag(h?.MANUAL_READY))",
+            "busyRejected=\(h?.TRACKING_BUSY_REJECTIONS ?? -1) replaced=\(h?.TRACKING_REPLACEMENTS ?? -1) replacementStops=\(h?.TRACKING_REPLACEMENT_STOPS ?? -1)",
             "switch=\(flag(h?.MODE_SWITCHING)) headFollow=\(flag(h?.HEAD_FOLLOW)) moving=\(flag(h?.MOVING))",
             "armsOnly=\(flag(h?.VISION_ARMS_ONLY)) fingerMask=\(h?.FINGER_FAULT_MASK ?? -1) startIssue=\(code(h?.VISION_START_CODE)) armTargetFresh=\(flag(h?.VISION_TARGET_FRESH))",
             "tracking=\(flag(h?.TRACKING_FRESH)) start=\(flag(h?.START)) following=\(snap.following) initializing=\(flag(h?.INITIALIZING))",

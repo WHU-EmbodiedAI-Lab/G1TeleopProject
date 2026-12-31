@@ -13,6 +13,10 @@ constexpr double hand_tolerance = .08;
 constexpr double finger_tracking_limit = .22;
 constexpr double release_speed = .25; // commanded peak rad/s, below manual 15 deg/s
 constexpr double release_blend = 3.;
+// 0.06 rad in 0.9 s with cubic easing: <= 0.10 rad/s and <= 0.445 rad/s²,
+// below both the 8°/s lower-body and 15°/s arm speed limits.
+constexpr double alignment_duration = .90;
+constexpr double alignment_deadband = .002;
 double ease(double u) {
     u = std::clamp(u, 0., 1.);
     return u * u * (3. - 2. * u);
@@ -130,7 +134,8 @@ const char *stand_issue(const Reading &r, const GaitState &g) {
 // Full control keeps the low-level leg/waist writer at the manual cursor.
 bool Control::manual_upper_ready(const GaitState &g, double t) const {
     if (!manual_ || mode_ != "manual" || !manual_->upper_mode() || !g.known || g.switching ||
-        manual_->entering || manual_->releasing || release_sdk_ || std::isfinite(manual_->gait_pause) ||
+        manual_->entering || manual_->handoff_active() || manual_->releasing || release_sdk_ ||
+        std::isfinite(manual_->gait_pause) ||
         !fresh(t, manual_->refreshed, lease_seconds) || !ready(t) || !frame_->joints ||
         !fresh(t, frame_->stamp, .1) || !active(t) || source_ != "manual")
         return false;
@@ -142,6 +147,8 @@ bool Control::manual_upper_ready(const GaitState &g, double t) const {
 }
 
 std::string Control::mode_progress(const GaitState &g) const {
+    if (manual_ && manual_->handoff_active())
+        return "handoff_smoothing";
     if (!manual_ || !manual_->entering || manual_->submitted)
         return g.reason;
     if (!manual_->heartbeat)
@@ -151,24 +158,60 @@ std::string Control::mode_progress(const GaitState &g) const {
     return manual_->sdk ? "arm_release" : "handoff_wait_still";
 }
 
-// Only a deliberate mode selection may transfer a quiet upper/mobile lease.
-// Use the same stationary observation window as manual retake. A fresh
-// keepalive is still required from the new owner for any hardware handoff.
-bool Control::mode_transfer_ready(const GaitState &g, double t) const {
-    if (!independent_ || !stop_only_ || simulation_ || emergency_latched_ || fatal_ || restart_ ||
-        !manual_upper_ready(g, t) || !std::isfinite(retake_still_since_) || t - retake_still_since_ < .5 ||
-        g.moving || g.jogging || (!g.low && !g.still) || activation_requested_ || following_ ||
-        target_ || path_ || playback_ || preset_ || !fresh(t, frame_->stamp, .09) ||
-        !arm_hold(*frame_, sent_))
+// Sport deliberately has no arm writer after its SDK weight fades out.
+// Its readiness still requires live feedback and vendor gait authority.
+bool Control::manual_sport_ready(const GaitState &g, double t) const {
+    return mode_ == "manual" && manual_ && manual_->mode == "sport" && manual_->sdk &&
+           !manual_->entering && !manual_->releasing && !manual_->handoff_active() &&
+           !release_sdk_ && manual_->weight == 0 && !std::isfinite(manual_->gait_pause) &&
+           g.known && !g.low && !g.switching && g.sdk_authority && g.ready &&
+           fresh(t, manual_->refreshed, lease_seconds) && ready(t) && frame_->joints &&
+           fresh(t, frame_->stamp, .10);
+}
+
+bool Control::manual_motion_idle() const {
+    if (!manual_)
         return false;
     const auto &m = *manual_;
-    if ((m.mode != "upper" && m.mode != "mobile") || m.vision || m.vla || m.positioning ||
-        m.head_follow || m.jog_open || m.ai_busy() || std::isfinite(m.arm_deadline) ||
-        sample_ <= m.transfer_barrier())
+    if (m.vision || m.vla || m.positioning || m.head_follow || m.jog_open ||
+        m.ai_busy() || std::isfinite(m.arm_deadline) || m.handoff_active())
         return false;
-    for (int id = 15; id < (m.fingers ? 41 : 29); ++id)
+    for (int id = m.mode == "full" ? 0 : 15; id < (m.fingers ? 41 : 29); ++id)
         if (std::abs(m.cursor[id] - m.goal[id]) > 1.e-6)
             return false;
+    return true;
+}
+
+// Only a deliberate mode selection may transfer a quiet manual lease.
+// Use the same stationary observation window as manual retake. A fresh
+// keepalive is still required from the new owner for any hardware handoff.
+bool Control::mode_transfer_ready(const GaitState &g, double t, const Reading *latest) const {
+    if (!independent_ || !stop_only_ || simulation_ || emergency_latched_ || fatal_ || restart_ ||
+        !manual_motion_idle() || !std::isfinite(retake_still_since_) || t - retake_still_since_ < .5 ||
+        g.moving || g.jogging || (!g.low && !g.still) || activation_requested_ || following_ ||
+        target_ || path_ || playback_ || preset_ || !ready(t) || !fresh(t, frame_->stamp, .09) ||
+        sample_ <= manual_->transfer_barrier())
+        return false;
+    // Both live status endpoints and the grant see the 250 Hz observation,
+    // which may be newer than the last completed 30 Hz writer frame.
+    if (latest && (!fresh(t, latest->body.stamp, .09) || !latest->body.joints ||
+                   !stationary(*latest) || (!g.low && !within_tilt(*latest, .14))))
+        return false;
+    if (manual_sport_ready(g, t))
+        return true;
+    if (!manual_upper_ready(g, t) || !arm_hold(*frame_, sent_) ||
+        (latest && !arm_hold(latest->body, sent_)))
+        return false;
+    // Only advertise a transfer if the torso and leg targets that the
+    // current writer already owns can also be handed over without a jump.
+    const auto &m = *manual_;
+    const int first = m.mode == "full" || m.lower_hold ? 0 : m.waist ? 12 : 15;
+    for (int id = first; id < 15; ++id) {
+        const double target = first == 12 ? (*m.waist)[id-12] : m.cursor[id];
+        if (!(std::abs(target - (*frame_->joints)[id]) <= hold_error_limit &&
+              (!latest || std::abs(target - (*latest->body.joints)[id]) <= hold_error_limit)))
+            return false;
+    }
     return true;
 }
 
@@ -245,6 +288,8 @@ void Control::abort_entry(double now, const std::string &reason) {
 void Control::leave_manual(double now, const char *reason) {
     if (!manual_)
         return;
+    const bool aligning = manual_->handoff_active();
+    manual_->alignment.reset();
     pause_headset();
     if (manual_->ai_busy())
         manual_->ai_state = "cancelled";
@@ -274,6 +319,9 @@ void Control::leave_manual(double now, const char *reason) {
             std::copy(h.origin.begin(), h.origin.end(), m.cursor.begin()+15);
             m.goal = m.cursor;
         }
+        // A lease or tracking loss cancels the frozen trajectory immediately.
+        // Use the normal fast fade without a first-tick jump to measurement.
+        manual_->cancelled_alignment = aligning && !manual_->handover;
         manual_->releasing = true;
         manual_->fingers = false;
         gait_->stop();
@@ -286,7 +334,86 @@ void Control::leave_manual(double now, const char *reason) {
     }
     const bool low = !manual_->sdk;
     change("vision", reason, now);
+    if (aligning && low && ready(now) && active(now) && arm_hold(*frame_, sent_))
+        hold_ = sent_;
     api_support_ = low;
+}
+
+// Only axes shared by two live writers have a command to carry across.
+// Newly claimed joints start at feedback, as does a fresh SDK weight ramp.
+// A low -> gait transition separately retains its existing support target.
+bool Control::prepare_alignment(Manual &next, const Reading &reading, double t) const {
+    if (!manual_ || !manual_->upper_mode())
+        return true;
+    const auto &old = *manual_;
+    const bool holding_lower = !old.sdk && (old.mode == "full" || old.lower_hold);
+    if (holding_lower && next.mode != "full") {
+        // Dropping out.lower here would ask the DDS driver to latch a
+        // different measured pose in a single tick. Carry the fixed
+        // command, never a pending goal or a new lower-body grant.
+        for (int id = 0; id < 15; ++id) {
+            if (!(std::abs(old.cursor[id] - (*reading.body.joints)[id]) <= hold_error_limit &&
+                  std::abs(old.cursor[id] - (*frame_->joints)[id]) <= hold_error_limit))
+                return false;
+            next.cursor[id] = next.goal[id] = old.cursor[id];
+            next.aligned[id] = old.aligned[id];
+        }
+        next.lower_hold = true;
+    }
+    // A pending low-to-gait handoff keeps its original arm hold and
+    // gravity-settling path until the writer has been disarmed.
+    if (next.entering && !next.sdk)
+        return true;
+    if (!active(t) || source_ != "manual" || old.handoff_active() || (old.sdk && old.weight < 1) ||
+        !arm_hold(*frame_, sent_) || !arm_hold(reading.body, sent_) || !stationary(reading))
+        return false;
+    Manual::Alignment a;
+    if (holding_lower && next.mode == "full")
+        a.first = 0;
+    else if (old.sdk && old.waist && next.waist)
+        a.first = 12;
+    const auto &q = *reading.body.joints;
+    const auto &cached = *frame_->joints;
+    if ((a.first == 0 && (!lower_in_range(q) || !lower_in_range(cached))) ||
+        (a.first == 12 && (!waist_pose(q) || !waist_pose(cached))))
+        return false;
+    bool changed = false;
+    for (int id = a.first; id < 29; ++id) {
+        const double origin = id >= 15 ? sent_[id-15] : old.sdk ? (*old.waist)[id-12] : old.cursor[id];
+        const double measured = id >= 15 ? reading.body.q[id-15] : q[id];
+        if (!(std::abs(origin - measured) <= hold_error_limit &&
+              std::abs(origin - cached[id]) <= hold_error_limit &&
+              std::abs(origin - q[id]) <= hold_error_limit))
+            return false;
+        const bool align = !old.aligned[id] && std::abs(measured - origin) > alignment_deadband;
+        a.origin[id] = next.cursor[id] = next.goal[id] = origin;
+        if (id < 15 && old.sdk)
+            (*next.waist)[id-12] = origin;
+        a.target[id] = align ? measured : origin;
+        next.aligned[id] = old.aligned[id] || align;
+        changed |= align;
+    }
+    if (changed)
+        next.alignment = a;
+    return true;
+}
+
+void Control::advance_alignment(Manual &m, double dt) {
+    auto &a = *m.alignment;
+    // Even if a heartbeat preceded this first tick, publish the exact old
+    // target once. Never catch up after an inhibited or delayed writer tick.
+    if (!m.heartbeat)
+        return;
+    if (a.started)
+        a.elapsed = std::min(alignment_duration, a.elapsed + dt);
+    a.started = true;
+    const double u = ease(a.elapsed / alignment_duration);
+    for (int id = a.first; id < 29; ++id) {
+        const double q = a.origin[id] + u * (a.target[id] - a.origin[id]);
+        m.cursor[id] = m.goal[id] = q;
+        if (m.sdk && id < 15)
+            (*m.waist)[id-12] = q;
+    }
 }
 
 // Keep full SDK support while returning to the actual pre-claim stance.
@@ -371,13 +498,26 @@ void Control::manual_watchdog(double now, Device &device, const Reading *reading
     if (!manual_)
         return;
     check_tracking(now, reading);
-    if (manual_->entering) {
-        advance_handoff(now, device, reading);
-        return;
-    }
     if (manual_->sdk && !state.sdk_authority) {
+        // Loss of authority precludes *any* positive SDK weight, including
+        // an alignment, an ordinary fade or the first tick of an abort.
         gait_issue_ = gait_issue(state);
         change("vision", "gait_lost", now);
+        return;
+    }
+    if (manual_->handoff_active()) {
+        // The new owner must keep renewing during the entire alignment.
+        // Never resume a cancelled segment on later feedback recovery.
+        if (!fresh(now, manual_->refreshed, lease_seconds))
+            return leave_manual(now, "manual_expired");
+        if (!reading || !reading->body.joints || !fresh(now, reading->body.stamp, .09) ||
+            !stationary(*reading) || !arm_hold(reading->body, sent_) ||
+            state.moving || state.jogging || state.switching || !state.known ||
+            (manual_->sdk ? !state.ready || !state.still : !state.low))
+            return leave_manual(now, "handoff_interrupted");
+    }
+    if (manual_->entering) {
+        advance_handoff(now, device, reading);
         return;
     }
     if (!manual_->sdk && (!state.known || !state.low)) {
@@ -568,6 +708,7 @@ void Control::advance_handoff(double t, Device &device, const Reading *reading) 
             revoke_();
         activated_ = left_standby_ = ever_ = runtime_ready_ = api_support_ = false;
         paused_hold_ = false;
+        m.lower_hold = false;
         published_support_ = 0;
         last_ = -INFINITY;
         source_.clear();
@@ -645,10 +786,23 @@ bool Control::manual_step(double t, const Writer &emit) {
         return true;
     }
     const double dt = std::isfinite(last_) ? std::clamp(t - last_, 0., .04) : 0.;
+    if (m.handoff_active()) {
+        if (!fresh(t, m.refreshed, lease_seconds) || !arm_hold(*frame_, sent_)) {
+            leave_manual(t, "handoff_interrupted");
+            return false;
+        }
+        for (int id = m.alignment->first; id < 15; ++id) {
+            if (!(std::abs(m.cursor[id] - (*frame_->joints)[id]) <= hold_error_limit)) {
+                fault("handoff_tracking_error", t);
+                return false;
+            }
+        }
+        advance_alignment(m, dt);
+    }
     out.arm_sdk = m.sdk;
     if (m.sdk) {
         const bool paused = std::isfinite(m.gait_pause);
-        const double delta = m.entering ? (m.heartbeat ? -dt : 0.) :
+        const double delta = m.handoff_active() ? 0. : m.entering ? (m.heartbeat ? -dt : 0.) :
                              (m.releasing || m.mode == "sport") ? -dt : paused ? 0. : dt;
         if (m.handover)
             advance_release(m, dt);
@@ -658,7 +812,9 @@ bool Control::manual_step(double t, const Writer &emit) {
         if (m.waist && m.weight > 0) {
             // Keep the waist fixed during the return, then ease away the
             // residual position error together with the SDK weight.
-            const bool follow = m.entering || m.mode == "sport" || (m.releasing && !m.handover);
+            // A deliberate SDK fade keeps its bounded target instead of
+            // dropping straight to the latest reading on the first tick.
+            const bool follow = m.releasing && !m.handover && !m.cancelled_alignment;
             out.waist = follow ? waist_pose(*frame_->joints) : m.waist;
             if (m.handover) {
                 const auto measured = waist_pose(*frame_->joints);
@@ -730,9 +886,9 @@ bool Control::manual_step(double t, const Writer &emit) {
         auto &cursor = m.cursor[id];
         const double measured = id < 29 ? frame_->joints->at(id)
                                         : measured_hands_->at((id-29)/6)[(id-29)%6];
-        if (m.handover) {
-            // advance_release has already produced all 14 arm setpoints.
-            if (std::abs(cursor - measured) > .108) {
+        if (m.handover || m.cancelled_alignment) {
+            // Use the return setpoints or freeze the last alignment command.
+            if (!(std::abs(cursor - measured) <= .108)) {
                 feedback_issue_ = "manual_tracking_error";
                 feedback_joint_ = id;
                 feedback_value_ = std::abs(cursor - measured);
@@ -740,7 +896,7 @@ bool Control::manual_step(double t, const Writer &emit) {
                 fault("manual_tracking_error", t);
                 return false;
             }
-        } else if (m.releasing || (m.entering && m.sdk) || (m.sdk && m.weight < 1) ||
+        } else if (m.releasing || (m.sdk && !m.entering && m.mode != "sport" && m.weight < 1) ||
             (id >= 29 && (m.skipped[id-29] || (finger_faults_ & (1u << (id-29)))))) {
             // The hand bridge takes six values at once. Keep isolated
             // channels at measured position even when VLA updates m.goal.
@@ -784,6 +940,8 @@ bool Control::manual_step(double t, const Writer &emit) {
                 increment = std::clamp(increment, std::min(0., measured - .08 - cursor),
                                                   std::max(0., measured + .08 - cursor));
             }
+            if (id < 29 && !m.handoff_active() && increment != 0.)
+                m.aligned[id] = false;
             cursor += increment;
         }
         if (id < 15)
@@ -832,6 +990,20 @@ bool Control::manual_step(double t, const Writer &emit) {
             reason_ = "manual_" + m.mode;
         }
     }
+    if (m.lower_hold) {
+        if (m.sdk || !activated_) {
+            fault("low_authority_lost", t, true);
+            return false;
+        }
+        auto &fixed = out.lower.emplace();
+        for (int id = 0; id < 15; ++id) {
+            if (!(std::abs(m.cursor[id] - (*frame_->joints)[id]) <= manual_tracking_limit)) {
+                fault("manual_tracking_error", t);
+                return false;
+            }
+            fixed[id] = m.cursor[id];
+        }
+    }
     if (emit(out).result != Publication::sent) {
         fault("manual_writer_failed", t);
         return false;
@@ -840,15 +1012,26 @@ bool Control::manual_step(double t, const Writer &emit) {
     published_support_ = out.gravity_scale;
     source_ = "manual";
     sent_ = out.q;
+    if (m.handoff_active() && m.alignment->elapsed >= alignment_duration) {
+        m.alignment.reset();
+        // Reject delayed motion requests based on observations taken before
+        // the final successful write, on all command channels.
+        m.aligned_at = m.written = m.vision_barrier = m.base_barrier = m.vla_revision = sample_;
+    }
     if (m.sdk && !m.entering && m.weight < 1)
         m.written = sample_;
     if (m.mode == "sport" && !m.entering && !m.releasing && m.weight == 0) {
         m.waist.reset();
+        m.aligned.fill(false);
         last_ = -INFINITY;
         source_.clear();
         if (revoke_)
             revoke_();
     } else if (m.entering && m.sdk && m.weight == 0) {
+        // Low-level full-body control gets a fresh pose after the vendor
+        // transition. Its waist must no longer track the SDK's old anchor.
+        m.waist.reset();
+        m.aligned.fill(false);
         m.sdk = false;
         last_ = -INFINITY;
         if (revoke_)
@@ -877,6 +1060,10 @@ Reply Control::manual(const std::string &a, const Json &b, double t, Device &dev
     if (a == "manual_stop" || a == "manual_estop") {
         if (!b.empty())
             return rejected(400, "invalid_fields");
+        // Older companion apps send an unscoped Stop on disconnect. It
+        // cannot release a later headset lease. Emergency stop stays global.
+        if (a == "manual_stop" && manual_ && manual_->headset_owner)
+            return rejected(409, "manual_owned");
         manual_stop_sample_ = sample_;
         if (gait)
             gait->stop();
@@ -888,21 +1075,20 @@ Reply Control::manual(const std::string &a, const Json &b, double t, Device &dev
     }
     const auto g = gait ? gait->status() : GaitState{};
     const bool entering = manual_ && manual_->entering;
-    const bool switching = entering || g.switching || release_sdk_ || (manual_ && manual_->releasing);
+    const bool smoothing = manual_ && manual_->handoff_active();
+    const bool switching = entering || smoothing || g.switching || release_sdk_ || (manual_ && manual_->releasing);
     const bool valid = ready(t) && fresh(t, frame_->stamp, .10) && frame_->joints && reading &&
                        fresh(t, reading->body.stamp, .10) && reading->body.joints;
     const bool hands = valid && measured_hands_ && reading->hands_valid(t);
     const bool stop_supported = hands && reading->finger_stop_supported();
     const bool waist_active = manual_ && manual_->sdk && manual_->waist && !switching &&
                                manual_->weight >= 1 && valid && active(t) && source_ == "manual" && g.sdk_authority;
-    const bool sport_ready = manual_ && manual_->mode == "sport" && manual_->sdk && manual_->weight == 0 &&
-                             !switching && valid && g.sdk_authority && g.ready && !std::isfinite(manual_->gait_pause) &&
-                             fresh(t, manual_->refreshed, lease_seconds);
+    const bool sport_ready = valid && manual_sport_ready(g, t);
     const bool upper_ready = valid && manual_upper_ready(g, t);
     const bool armed = upper_ready || sport_ready;
     const bool vision_owner = manual_ && manual_->headset_owner && !manual_->releasing;
-    const bool can_take_vision = vision_owner && valid && stationary(*reading) && arm_hold(reading->body, sent_) &&
-                                 mode_transfer_ready(g, t);
+    const bool transfer_ready = valid && mode_transfer_ready(g, t, reading);
+    const bool can_take_vision = vision_owner && transfer_ready;
     // Live alignment is informational only. It never gates a VLA grant.
     int pose_joint = -1;
     double worst = 0;
@@ -939,8 +1125,10 @@ Reply Control::manual(const std::string &a, const Json &b, double t, Device &dev
             return "retake_unsupported";
         if (emergency_latched_ || emergency())
             return "retake_emergency";
-        if (vision_owner && !can_take_vision)
-            return "retake_busy";
+        // Cross-device takeover must specify the desired mode, including any
+        // required support confirmation. A generic retake cannot substitute.
+        if (vision_owner)
+            return "manual_owned";
         if (fatal_ || restart_ || (mode_ == "stopped" &&
             (last_manual_mode_.empty() || activated_ || ever_ ||
              (reason_ != "invalid_feedback" && reason_ != "waist_tracking_error" &&
@@ -948,7 +1136,7 @@ Reply Control::manual(const std::string &a, const Json &b, double t, Device &dev
               reason_ != "feedback_timeout"))))
             return "retake_fault";
         if (switching || g.moving || activation_requested_ || following_ || target_ ||
-            (manual_ && (manual_->positioning || manual_->vision || manual_->head_follow)) ||
+            (manual_ && !manual_motion_idle()) ||
             playback_ || path_ || preset_ || (manual_ && (!armed || !fresh(t, manual_->refreshed, lease_seconds))))
             return "retake_busy";
         if (!valid || !g.known || !stationary(*reading) || !std::isfinite(retake_still_since_) ||
@@ -1007,6 +1195,7 @@ Reply Control::manual(const std::string &a, const Json &b, double t, Device &dev
                       {"deepseek_pending", manual_ && manual_->ai_state == "pending"},
                       {"deepseek_state", manual_ ? manual_->ai_state : "idle"}, {"travel_m", g.travel_m},
                       {"direct_modes", true}, {"standby_ready", !issue}, {"preflight", issue ? issue : "ready"},
+                      {"mode_control_v2", independent_ && stop_only_ && !simulation_ && gait},
                       {"vision_owns_mode", vision_owner}, {"can_takeover_vision", can_take_vision},
                       {"speed_control", true}, {"max_speed_m_s", Gait::max_speed_m_s},
                       {"max_turn_deg_s", Gait::max_turn_deg_s},
@@ -1077,7 +1266,7 @@ Reply Control::manual(const std::string &a, const Json &b, double t, Device &dev
         return rejected(400, "invalid_client");
     if (b["runtime_id"] != runtime_ || b["epoch"] != epoch_)
         return rejected(409, "stale_epoch");
-    const bool servicing = (entering || (manual_ && manual_->sdk && g.sdk_authority)) &&
+    const bool servicing = (entering || smoothing || (manual_ && manual_->sdk && g.sdk_authority)) &&
                            (a == "manual_keepalive" ||
                            (a == "manual_mode" && b.contains("mode") && b["mode"] == "off"));
     if (switching && !servicing)
@@ -1086,9 +1275,18 @@ Reply Control::manual(const std::string &a, const Json &b, double t, Device &dev
     if (transfer) {
         // Never allow two API clients to use this path to displace one another.
         if (!manual_ || manual_->headset_owner == headset || !b.contains("direct") || b.at("direct") != true ||
-            !b.contains("mode") || (b.at("mode") != "upper" && b.at("mode") != "mobile"))
+            !b.contains("mode") || (b.at("mode") != "upper" && b.at("mode") != "mobile" &&
+                                    b.at("mode") != "full" && b.at("mode") != "sport"))
             return rejected(409, "manual_owned");
-        if (!valid || !stationary(*reading) || !arm_hold(reading->body, sent_) || !mode_transfer_ready(g, t))
+        if (!valid || !fresh(t, reading->body.stamp, .09))
+            return rejected(409, "feedback_unavailable");
+        if (g.moving || g.jogging || !stationary(*reading) || (!g.low && !g.still))
+            return rejected(409, "not_stationary");
+        if (!g.low && !within_tilt(*reading, .14))
+            return rejected(409, "unsafe_posture");
+        if (upper_ready && (!arm_hold(*frame_, sent_) || !arm_hold(reading->body, sent_)))
+            return rejected(409, "hold_unsettled");
+        if (!transfer_ready)
             return rejected(409, "controller_busy");
     } else if (!retake && manual_ && (manual_->client != client || manual_->headset_owner != headset))
         return rejected(409, "manual_owned");
@@ -1149,8 +1347,8 @@ Reply Control::manual(const std::string &a, const Json &b, double t, Device &dev
         return rejected(409, "feedback_unavailable");
     if ((jog || a == "manual_move") && !Gait::valid_speed(linear, turn))
         return rejected(400, "invalid_speed");
-    if (sample <= manual_stop_sample_ ||
-        ((transfer || (retake && vision_owner)) && sample <= manual_->transfer_barrier()))
+    if (sample <= manual_stop_sample_ || (transfer && sample <= manual_->transfer_barrier()) ||
+        (manual_ && !entering && (retake || a == "manual_mode") && sample <= manual_->aligned_at))
         return rejected(409, "stale_sample");
     if (std::none_of(history_.rbegin(), history_.rend(), [&](const auto &s) {
             return s.id == sample && fresh(t, s.stamp, jog ? .20 : .45);
@@ -1168,17 +1366,26 @@ Reply Control::manual(const std::string &a, const Json &b, double t, Device &dev
         next.mode = requested;
         next.sdk = !g.low;
         next.weight = manual_ && manual_->sdk ? manual_->weight : 0;
-        if (next.sdk)
-            next.gait_arms = manual_ && manual_->sdk ? manual_->gait_arms :
-                             std::optional<Arm>(reading->body.q);
+        if (next.sdk && next.upper_mode())
+            next.gait_arms = manual_ && manual_->sdk && manual_->upper_mode()
+                                 ? manual_->gait_arms : std::optional<Arm>(reading->body.q);
         next.refreshed = t;
         next.written = next.jog_sample = sample_;
         if (requested == "mobile")
             next.waist = waist_pose(*reading->body.joints);
         std::copy(reading->body.joints->begin(), reading->body.joints->end(), next.goal.begin());
+        if (!manual_ && g.low) {
+            // Retaking a confirmed low-level hold must not drop its support
+            // target to the measured angle, even for a small deviation.
+            if (!arm_hold(reading->body, sent_))
+                return rejected(409, "hold_unsettled");
+            std::copy(sent_.begin(), sent_.end(), next.goal.begin() + 15);
+        }
         next.cursor = next.goal;
-        // Invalidate old packets under the runtime lock. A fresh lease
-        // starts from the measured posture with no hand or velocity command.
+        if (!prepare_alignment(next, *reading, t))
+            return rejected(409, "hold_unsettled");
+        // Invalidate old packets under the runtime lock. The new owner
+        // inherits no old hand, velocity or pending motion command.
         gait->stop();
         change("manual", "manual_" + requested, t);
         if (fatal_ || mode_ != "manual")
@@ -1188,24 +1395,36 @@ Reply Control::manual(const std::string &a, const Json &b, double t, Device &dev
     }
     if (a == "manual_mode") {
         if (!b.contains("mode") || !b["mode"].is_string() ||
-            b.size() != 5 + b.count("supported") + b.count("direct") + b.count("grounded") + b.count("takeover") ||
+            b.size() != 5 + b.count("supported") + b.count("direct") + b.count("grounded") +
+                        b.count("takeover") + b.count("cancel_pending") ||
+            (b.contains("cancel_pending") && (b["mode"] != "off" || b["cancel_pending"] != true)) ||
             (b.contains("takeover") && !b["takeover"].is_boolean()) ||
             (b.contains("supported") && !b["supported"].is_boolean()) ||
             (b.contains("direct") && !b["direct"].is_boolean()) ||
             (b.contains("grounded") && !b["grounded"].is_boolean()))
             return rejected(400, "invalid_fields");
         const auto requested = b["mode"].get<std::string>();
+        // A pending handoff completes without changing its epoch. A late
+        // cancellation must never start a return in the newly armed mode.
+        if (b.contains("cancel_pending") && !entering)
+            return rejected(409, "stale_epoch");
+        if (manual_ && !fresh(t, manual_->refreshed, lease_seconds))
+            return rejected(409, "manual_inactive");
+        if (!entering && manual_ && (!manual_motion_idle() || g.moving || g.jogging))
+            return rejected(409, "controller_busy");
+        if (!entering && manual_ && (!stationary(*reading) || (!g.low && !g.still)))
+            return rejected(409, "not_stationary");
         if (requested == "off") {
-            if (!manual_ || !manual_->releasing)
-                leave_manual(t, "manual_exit");
+            if (!manual_ || manual_->releasing)
+                return rejected(409, "manual_inactive");
+            leave_manual(t, "manual_exit");
             return ack();
         }
-        if (manual_ && (manual_->vla || manual_->positioning || manual_->vision || manual_->head_follow ||
-                        manual_->jog_open || manual_->ai_busy()))
+        if (manual_ && !armed)
             return rejected(409, "controller_busy");
         if (requested != "upper" && requested != "full" && requested != "mobile" && requested != "sport")
             return rejected(400, "invalid_mode");
-        if (following_ || path_ || target_ || activation_requested_ || g.moving || g.jogging ||
+        if (following_ || path_ || target_ || playback_ || preset_ || activation_requested_ || g.moving || g.jogging ||
             (!manual_ && left_standby_ && !activated_))
             return rejected(409, "controller_busy");
         const bool regular = requested == "mobile" || requested == "sport";
@@ -1265,6 +1484,8 @@ Reply Control::manual(const std::string &a, const Json &b, double t, Device &dev
             if (from_low_manual || settle || (activated_ && active(t) && distance(sent_, frame_->q) <= hold_error_limit))
                 std::copy(sent_.begin(), sent_.end(), next.goal.begin()+15);
             next.cursor = next.goal;
+            if (!prepare_alignment(next, *reading, t))
+                return rejected(409, "hold_unsettled");
             change("manual", "manual_handoff", t);
             paused_hold_ = from_pause || from_low_manual;
             manual_ = std::move(next);
@@ -1317,10 +1538,12 @@ Reply Control::manual(const std::string &a, const Json &b, double t, Device &dev
         next.refreshed = t;
         next.sdk = !g.low;
         next.weight = manual_ && manual_->sdk ? manual_->weight : 0;
-        if (next.sdk)
-            next.gait_arms = manual_ && manual_->sdk ? manual_->gait_arms :
-                             std::optional<Arm>(reading->body.q);
-        if (next.sdk && regular && (!g.still || !stationary(*reading)))
+        // Sport returns the arms to the vendor. Reclaiming them starts a
+        // new standing reference, even if the owner and FSM did not change.
+        if (next.sdk && next.upper_mode())
+            next.gait_arms = manual_ && manual_->sdk && manual_->upper_mode()
+                                 ? manual_->gait_arms : std::optional<Arm>(reading->body.q);
+        if (next.sdk && (!g.still || !stationary(*reading)))
             return rejected(409, "not_stationary");
         if (next.sdk && requested == "sport" && manual_ && next.weight > 0)
             next.waist = manual_->waist;
@@ -1333,6 +1556,8 @@ Reply Control::manual(const std::string &a, const Json &b, double t, Device &dev
         if (activated_ && active(t) && distance(sent_, frame_->q) <= hold_error_limit)
             std::copy(sent_.begin(), sent_.end(), next.goal.begin()+15);
         next.cursor = next.goal;
+        if (!prepare_alignment(next, *reading, t))
+            return rejected(409, "hold_unsettled");
         change("manual", "manual_" + requested, t);
         manual_ = std::move(next);
         return ack();

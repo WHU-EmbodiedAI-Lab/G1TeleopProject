@@ -14,6 +14,9 @@ struct Routes {
     std::function<Reply(const std::string &, const std::string &, const std::string &, const Json &)>
         launcher;
     std::function<void(Json)> event;
+    // An incoming socket may be denied. An already lost pose stream cannot
+    // be denied and must still trigger the discontinuity protections.
+    std::function<bool()> try_replace_tracking;
     std::function<void()> replace_tracking;
     std::function<Image(const std::string &)> frame;
     std::function<Json(const std::string &)> command;

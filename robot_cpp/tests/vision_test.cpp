@@ -434,10 +434,13 @@ Json controls(const std::string &dir) {
     CHECK(commands.back() == "CMD_RESUME.25.43");
     s["reason"] = "writer_failed";
     CHECK(req("POST", resume, peer).second.at("ok") == false);
-    for (const std::string action : {"CMD_UPPER", "CMD_MOBILE", "CMD_HEAD_ON", "CMD_HEAD_OFF"}) {
+    for (const std::string action : {"CMD_UPPER", "CMD_MOBILE", "CMD_FULL", "CMD_SPORT", "CMD_OFF", "CMD_CANCEL_MODE",
+                                     "CMD_HEAD_ON", "CMD_HEAD_OFF"}) {
         const auto path = "/cmd?c=" + action + ".25.43";
         CHECK(req("GET", path, peer).first == 403);
         CHECK(req("POST", path, monitor).first == 403);
+        CHECK(req("POST", path + ".5", peer).first == 403);
+        CHECK(req("POST", "/cmd?c=" + action + ".0.43", peer).first == 403);
         CHECK(req("POST", path, peer).second.at("ok") == true);
         CHECK(commands.back() == action + ".25.43");
     }
@@ -447,7 +450,7 @@ Json controls(const std::string &dir) {
     CHECK(req("GET", arms + ".1", peer).first == 403);
     CHECK(req("GET", arms, peer).second.at("ok") == true);
     CHECK(commands.back() == "CMD_START_ARMS.25.43");
-    for (const std::string action : {"CMD_FULL", "CMD_SPORT"})
+    for (const std::string action : {"CMD_TAKEOVER", "CMD_STOP", "CMD_FULL_AUTO"})
         CHECK(req("POST", "/cmd?c=" + action + ".25.43", peer).first == 403);
     CHECK(req("POST", "/cmd?c=CMD_HEAD_OFF", peer).second.at("ok") == true);
     if (!dir.empty())

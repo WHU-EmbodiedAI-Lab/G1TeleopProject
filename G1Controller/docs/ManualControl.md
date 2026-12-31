@@ -4,13 +4,15 @@
 
 **操作前先停止头显跟随、回位和模型任务，核对支撑、运动范围与现场硬件急停。** 低层持位没有步态平衡。全身控制要求机身和四肢有独立支撑。控制器会检查单轴角度、速度与跟踪误差，仍需在现场检查自碰撞、负载和障碍物。
 
-参见[头显跟随、Mac 急停与 DeepSeek 单次限距](../../robot_cpp/docs/ASSISTED.md)。Vision Pro 面板只能切入「仅上肢」和「移动 + 上肢」。已有「全身控制」会话时，头显或 VLA 可控制上肢，腿腰保持最后已下发目标。切换上肢来源前先暂停当前来源，原会话所有者须继续保活。
+参见[头显跟随、Mac 急停与 DeepSeek 单次限距](../../robot_cpp/docs/ASSISTED.md)。配套新版 Mac 和 Vision Pro 均可独立选择四种模式、接管同一模式或退出自己的会话。一次只有一端持有控制权。头显在「全身控制」中仅跟随上肢，腿腰保持持位。「全身运动控制」由原厂步态控制，不提供上肢跟随。
 
 ## 选择模式与调整关节
 
 在「手动控制」点目标模式即可提交一次切换。先看按钮第二行和下方提示。「直接切换」不改变硬件模式。「确认着地并站立」和「确认悬挂并切换」同时确认相应的[现场条件](#在低层与原厂运动服务之间交接)，请在现场核实后再点。PC2 自动进行所需的控制权交接。切换期间可点「停止切换」，退出已有会话请用顶部「退出接管」。
 
-头显持有「仅上肢」或「移动 + 上肢」时，先在头显暂停跟随、停止移动。等 PC2 确认静止后，在 Mac 上点带「接管」的目标模式，即可将控制权从头显交给 Mac。也可接管同一模式。切换到全身模式之前，须先接管上肢。其他客户端的手动会话仍须使用[重新接管](#重新接管)。
+**跨端接管**　先暂停跟随，停止移动、摆位和 VLA 等任务，等待录制、保存和转换结束。原控制端保持在线，等 PC2 确认静止。在 Mac 上点带「接管」的目标模式，或在头显选择并确认要接管的模式，可直接接管当前模式或切换为另一种模式。等待新端显示已接管并就绪，再断开原端。接管后由新端独立保活。头显跟随和移动均需另行启动。原端不能替新端保活、取消切换或退出。两端都保留急停。其他 Mac 或 API 会话仍须使用[重新接管](#重新接管)。
+
+**对齐与就绪**　两端连续控制同一关节时，PC2 从最后成功下发的目标开始，在允许的偏差范围内平滑对齐到交接时的实测角度。无需重复点按。对齐期间继续保活，关节调节、移动、VLA 和跟随暂不可用。小幅噪声和重复交接不会持续追逐反馈。偏差超限、反馈过期或失稳会阻止或中断交接。请核对实际关节和机载状态后再操作。
 
 | 面板 | `mode` | 可发送的目标 | 下盘由谁控制 |
 | --- | --- | --- | --- |
@@ -65,7 +67,7 @@
 先停止移动，等机器人静止，核对现场条件，再点目标模式。头显暂停后，如果双臂静止但持位偏差略大，PC2 会在满足安全条件时先逐步补偿重力，等持位稳定再继续。切换期间请保持防倒保护和连接，等到顶部显示目标模式且所需关节已可写，再开始调角或发送移动指令。
 
 - **移动 + 上肢、全身运动控制**　若原厂常规步态尚未就绪，切换会让机器人主动伸腿、站立并开始平衡。请先摆好可站立姿势，确认双脚平稳接触平整地面、防倒保护到位、关节能自由活动且运动范围已清空。双脚悬空时不要启动。PC2 按需解除低层持位、恢复原厂服务，依次确认阻尼（FSM 1）、锁定站立（FSM 4）、常规步态（本机三腰轴 G1 为 FSM 501）和里程计反馈。「移动 + 上肢」随后接管上肢，「全身运动控制」交还腰臂。切换本身不发送前进或转向指令。锁定站立阶段仍需扶稳，详见[宇树 G1 操作说明](https://oss-global-cdn.unitree.com/static/da72214a63d44dc893de363de7c17d1c.pdf#page=2)。
-- **仅上肢**　若原厂常规步态已就绪，保留下盘平衡，只接管上肢。若原厂处于零力矩（FSM 0）、阻尼或锁定站立，须先确认机身和四肢有独立支撑。PC2 确认阻尼后释放原厂服务，再启用双臂。已在低层时直接限制可写范围，原有腿腰持位会保留。
+- **仅上肢**　若原厂常规步态已就绪，保留下盘平衡，只接管上肢。若原厂处于零力矩（FSM 0）、阻尼或锁定站立，须先确认机身和四肢有独立支撑。PC2 确认阻尼后释放原厂服务，再启用双臂。已在低层时仍须确认独立支撑，再限制可写范围，原有腿腰持位会保留。
 - **全身控制**　始终先独立悬挂机身并支撑四肢。切换会解除步态平衡。PC2 按需交还上肢、进入阻尼、释放原厂服务，按实测角接管全部关节。已在低层时直接申请全身控制。
 
 从低层、零力矩或阻尼模式起身时，面板显示实测横滚和俯仰，起身前没有 8° 限制。项目按以下阶段检查姿态。
@@ -78,11 +80,11 @@
 
 ### 重新接管
 
-其他客户端持有手动会话，或手动控制因可恢复故障中止时，可用面板右上角的 **重新接管**。
+其他 Mac 或 API 客户端持有手动会话，或手动控制因可恢复故障中止时，可用面板右上角的 **重新接管**。头显持有时请直接点带「接管」的目标模式。
 
 1. 松开方向键，协调原操作者停止发送动作。核对故障原因、现场支撑和实机姿态。PC2 需连续至少 0.5 秒确认机器人静止、反馈稳定。
 2. 核对接管模式，点「重新接管」。已有手动会话沿用原模式。只有正在运行的全身会话才能按全身模式接管，此时仍须保持独立悬挂和四肢支撑。
-3. 等面板显示关节控制就绪，重新核对实际角度和目标。PC2 从实测姿态建立新会话，旧会话失效，之前的移动、转向和关节目标不会自动恢复。
+3. 等面板显示关节控制就绪，重新核对实际角度和目标。PC2 建立新会话并按需平滑对齐，旧会话失效，之前的移动、转向和关节目标不会自动恢复。
 
 重新接管不会启动原厂步态或启用低层控制。如需改变硬件模式，请按[模式交接步骤](#在低层与原厂运动服务之间交接)操作。急停或严重故障仍会阻止接管。
 
@@ -140,6 +142,7 @@ sed 's/^/Authorization: Bearer /' "$token" |
 | `runtime_id`、`epoch`、`sample` | 机载进程、控制权代次、反馈样本号。均按整数原样传回 |
 | `hardware_known`、`low_level`、`low_active`、`fsm` | 是否已确认硬件模式、是否为低层、低层写入是否已启用、原厂状态机编号。未取得编号时为 −1 |
 | `direct_modes`、`standby_ready` | 是否支持直接切换、机载预检是否就绪。传感器预检不能确认双脚实际着地或防倒保护 |
+| `mode_control_v2`、`vision_owns_mode`、`can_takeover_vision` | 是否支持四模式双向交接、是否由头显持有、是否可以从头显显式接管 |
 | `preflight`、`roll_deg`、`pitch_deg` | 常规步态预检原因和实测横滚、俯仰角。起身前要求姿态反馈有效、关节静止、里程计有效且静止。平衡检查从锁定站立阶段开始 |
 | `locked_stance` | 仅在 FSM 4 识别到符合上述条件的屈膝前倾姿态时为 `true`。是否通过整体预检请看 `standby_ready` |
 | `pending_mode` | 交接中的目标为 `upper`、`mobile`、`full` 或 `sport`，没有待处理目标时为 `null`。交接中 `mode` 可能为 `off` |
@@ -185,7 +188,7 @@ sed 's/^/Authorization: Bearer /' "$token" |
 | 请求 | 请求内容 | 行为 |
 | --- | --- | --- |
 | `GET /status` | 无请求体 | 只读，不保活 |
-| `POST /mode` | 公共字段、`mode`、`direct`，按需传 `supported`、`grounded`、`takeover` | 选择 `upper`、`mobile`、`full`、`sport` 或 `off`。参见下方直接切换条件 |
+| `POST /mode` | 公共字段、`mode`、`direct`，按需传 `supported`、`grounded`、`takeover`、`cancel_pending` | 选择 `upper`、`mobile`、`full`、`sport` 或 `off`。参见下方直接切换条件 |
 | `POST /retake` | 公共字段、`mode` | 重新接管手动会话，成功后返回新的 `epoch` |
 | `POST /joint` | 公共字段、整数 `joint`、`angle_deg` | 设置一轴绝对目标角。必须满足该轴 `writable=true` 和角度范围 |
 | `POST /target` | 公共字段、严格递增的正整数 `seq` 和 `q` | 双臂 14 个弧度值，先左后右各 7 轴。要求 `arm_target_supported=true`，使用 200 毫秒内的新样本，目标自样本时间起最多有效 250 毫秒。相对样本与最新实测角的单轴偏差均不得超过 0.12 弧度 |
@@ -196,10 +199,10 @@ sed 's/^/Authorization: Bearer /' "$token" |
 | `POST /move` | 公共字段、`distance_m`、`yaw_deg`，可选 `lateral_m`、`speed_m_s`、`turn_deg_s` | 定距移动，先平移再转向 |
 | `POST /jog` | 公共字段、`jog_id`、`forward`、`left`、`turn`，可选 `speed_m_s`、`turn_deg_s` | 开始、更新或停止点动 |
 | `POST /keepalive` | 仅公共字段 | 续期当前手动会话，不能延长点动 |
-| `POST /stop` | `{}` | 停止手动动作并退出，不需要会话归属 |
+| `POST /stop` | `{}` | 通用停止，不能退出新版 PC2 上由头显持有的会话。正常退出请使用带会话身份的 `mode=off` |
 | `POST /estop` | `{}` | 软件急停并锁定，不需要会话归属 |
 
-**公共字段** 为 `runtime_id`、`epoch`、`sample` 和 `client`。前三项取自最新状态。`client` 由调用方为本次会话随机生成，固定为 32 位小写十六进制字符串。面板、Mac 脚本和 PC2 客户端共享一个手动控制权。其他客户端可读取状态和请求停止，不能续期或修改当前目标。
+**公共字段** 为 `runtime_id`、`epoch`、`sample` 和 `client`。前三项取自最新状态。`client` 由调用方为本次会话随机生成，固定为 32 位小写十六进制字符串。面板、Mac 脚本和 PC2 客户端共享一个手动控制权。其他客户端可以读取状态和急停，不能续期或修改当前目标。
 
 ### 直接切换模式
 
@@ -207,18 +210,19 @@ sed 's/^/Authorization: Bearer /' "$token" |
 
 | 目标和当前条件 | 追加字段 |
 | --- | --- |
-| 仅上肢，当前已在低层或常规步态已就绪 | `{"mode":"upper","direct":true}` |
-| 仅上肢，当前原厂处于 FSM 0、1 或 4 | `{"mode":"upper","direct":true,"supported":true}` |
+| 仅上肢，常规步态已就绪 | `{"mode":"upper","direct":true}` |
+| 仅上肢，已在低层或当前原厂处于 FSM 0、1 或 4，已独立支撑 | `{"mode":"upper","direct":true,"supported":true}` |
 | 移动 + 上肢，已有 `mobile_ready=true` | `{"mode":"mobile","direct":true}` |
 | 移动 + 上肢，需恢复原厂服务或主动站立进入常规步态 | `{"mode":"mobile","direct":true,"supported":true,"grounded":true}` |
 | 全身运动控制，已有 `mobile_ready=true` | `{"mode":"sport","direct":true}` |
 | 全身运动控制，需恢复原厂服务或主动站立 | `{"mode":"sport","direct":true,"supported":true,"grounded":true}` |
 | 全身控制，已独立悬挂并支撑四肢 | `{"mode":"full","direct":true,"supported":true}` |
-| 退出自己的手动会话或取消交接 | `{"mode":"off"}` |
+| 退出自己的手动会话 | `{"mode":"off"}` |
+| 新版 PC2 仅取消自己仍在进行的硬件交接 | `{"mode":"off","cancel_pending":true}` |
 
 为兼容旧客户端，省略 `direct` 时仍沿用原来的分步交接，单独传 `supported=true` 不会触发主动站立。若服务未报告 `direct_modes=true`，请更新 PC2 后再使用直接切换。
 
-从头显接管时，核对最新 `GET /status` 的 `vision_owns_mode=true` 和 `can_takeover_vision=true`。仅在操作者明确发起接管时，使用新的 `client`，向上表中的 `upper` 或 `mobile` 直接切换请求追加 `"takeover":true`。核对回执中的新 `epoch` 后续约。不得自动重发或借此替换其他 API 客户端。
+从头显接管时，核对最新 `GET /status` 的 `vision_owns_mode=true` 和 `can_takeover_vision=true`。仅在操作者明确发起接管时，使用新的 `client`，向上表中的目标模式直接切换请求追加 `"takeover":true`。`mode_control_v2=true` 时支持全部四种模式，旧版仅支持在 `upper` 和 `mobile` 之间接管。核对回执中的新 `epoch` 后续约。不得自动重发或借此替换其他 API 客户端。
 
 ### 通过 API 重新接管
 
@@ -228,10 +232,10 @@ sed 's/^/Authorization: Bearer /' "$token" |
 
 ### 保活和确认接管
 
-1. 受理回执中的 `accepted=true` 表示已收到请求。记录回执的 `runtime_id` 和 `epoch`。交接中会显示 `mode=off`、`pending_mode=目标模式`、`switching=true` 和 `ready=false`。此时不接受关节和移动指令，无需再次提交模式请求。
+1. 受理回执中的 `accepted=true` 表示已收到请求。记录回执的 `runtime_id` 和 `epoch`。硬件切换中可见 `mode=off` 和 `pending_mode=目标模式`。关节平滑对齐中可见 `mode=目标模式`、`pending_mode=null`、`gait_reason=handoff_smoothing`。两种状态均为 `switching=true` 且 `ready=false`。此时不接受关节和移动指令，无需再次提交模式请求。
 2. **收到受理回执后 200 毫秒内开始保活，包括整个切换阶段。** 每隔约 150–200 毫秒读取新状态，核对进程和控制权代次，用最新样本及原 `client` 提交 `POST /keepalive`。默认租期为 `lease_ms=850` 毫秒。成功的关节或移动请求也会续期。租期届满将取消未完成的手动目标。
 3. 交接完成后沿用回执的 `epoch`。等 `mode` 等于目标、`switching=false` 且 `ready=true` 后重新取样，再发送关节或移动指令。常规请求的样本年龄必须小于 450 毫秒。关节与定距移动共用递增样本号，保活、点动分别独立递增。进程或控制权变化后停止保活并丢弃在途目标。
-4. 按 `actual_deg` 判断实际角度。定距移动结束时检查 `moving=false`、`gait_reason=move_done` 和实机状态。里程计异常、偏离路径、无进展或超时都会中止定距移动。结束操作后主动退出。交接期间也可用带身份的 `mode=off` 取消，或发送 `POST /stop`、`POST /estop`。
+4. 按 `actual_deg` 判断实际角度。定距移动结束时检查 `moving=false`、`gait_reason=move_done` 和实机状态。里程计异常、偏离路径、无进展或超时都会中止定距移动。结束操作后主动退出。取消自己的硬件切换时，核对 `pending_mode`，新版 PC2 在 `mode=off` 上追加 `cancel_pending=true`，防止延迟的取消变成主动退出。
 
 下列伪代码展示从低层待机进入上肢会话并提交一次关节请求的过程。即使目标等于实测值，控制器接管也可能产生动作。
 
@@ -240,12 +244,12 @@ client = random_hex(16 bytes)
 fields(s) = {runtime_id: s.runtime_id, epoch: s.epoch, sample: s.sample, client: client}
 s = GET /status
 核对 s.direct_modes、s.low_level 和现场支撑
-ack = POST /mode  { ...fields(s), mode: "upper", direct: true }
+ack = POST /mode  { ...fields(s), mode: "upper", direct: true, supported: true }
 确认受理后，以 ack.epoch 为准，立即开始每 150 毫秒取新样本 POST /keepalive
 等 mode == "upper" 且 switching == false 且 ready == true，读取最新状态 s
 核对 s.runtime_id、s.epoch、s.joints[18].writable 和实际肘角
 POST /joint  { ...fields(s), joint: 18, angle_deg: s.joints[18].actual_deg }
-回读实际角度，结束时 POST /stop {}
+待关节停稳、回读实际角度，核对现场后使用新样本 POST /mode { ...fields(s), mode: "off" }
 ```
 
 ### 移动模式的摆位和 VLA 授权
@@ -281,7 +285,8 @@ Mac 和 PC2 的接口相同。开始移动前确认本客户端持有控制权�
 | --- | --- |
 | HTTP 400、`invalid_fields`、`angle_out_of_range` | 核对字段、单位和当前轴范围。越界请求会被拒绝 |
 | HTTP 401 / 403 | 核对地址、令牌和角色。PC2 手动接口需要 `api.token` |
-| `manual_owned`、`controller_busy`、`manual_busy` | 先结束原任务。其他手动客户端占用时，可核对状态后[重新接管](#重新接管)。上肢 VLA 或头显跟随可使用仅上肢、移动 + 上肢或全身控制会话，其他独立任务需先退出手动控制 |
+| `manual_owned`、`controller_busy`、`manual_busy` | 先停止动作并等关节停稳。头显持有时请在目标模式上明确接管。其他 Mac 或 API 客户端占用时，可核对状态后[重新接管](#重新接管) |
+| `handoff_interrupted`、`handoff_tracking_error` | 平滑对齐中断或持位偏差超限。请保持支撑，排查关节、运动服务和反馈，勿自动重发 |
 | `hold_unsettled` | 双臂持位未稳定，检查关节偏差、支撑和是否受阻。确认停稳后重新选择模式 |
 | `recording_busy` | 先停止录制，等机载数据处理完成后重新选择模式 |
 | `checkpoint_12000_unavailable`、`checkpoint_12000_stats_invalid`、`invalid_calibration` | 检查[三相机部署](../../robot_cpp/tools/native_n17/README.md#checkpoint-12000)中的服务端统计文件和双手 12 路标定 |
@@ -306,3 +311,14 @@ Mac 和 PC2 的接口相同。开始移动前确认本客户端持有控制权�
 | HTTP 503、连接超时、`stop_unconfirmed` | 指令结果未知。先现场确认机器状态，再核查 SSH 与服务，避免自动重发 |
 
 实现入口见[机载手动控制](../../robot_cpp/src/manual.cpp)、[移动与里程计](../../robot_cpp/src/gait.cpp)、[Mac 回环 API](../Sources/G1Controller/ManualHTTPServer.swift)和[控制桥原有接口](API.md)。
+
+## 离线回放机载状态
+
+在仓库根目录按[离线构建说明](../../AGENT.md#提交前的核对)构建关闭 DDS 的测试后，以下命令将四种模式分别由 Mac 和头显持有时的八份状态交给 Mac 测试。该测试不连接设备。
+
+```sh
+set -eu
+out=$(mktemp -d)
+robot_cpp/build-offline/mode_matrix_test --manual-ndjson > "$out/status.ndjson"
+(cd G1Controller && G1_MANUAL_STATUS_FIXTURE="$out/status.ndjson" swift test --filter ManualModeTests)
+```

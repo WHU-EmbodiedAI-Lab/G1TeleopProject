@@ -137,7 +137,11 @@ struct Secure : std::enable_shared_from_this<Secure> {
         if (tracking_id <= hub.accepted_tracking)
             return false;
         if (auto previous = hub.tracking.lock()) {
-            hub.routes.replace_tracking();
+            // Never let a second successful upgrade evict a driving or
+            // paused mode owner. A refused socket must not send a disconnect
+            // event or deliver a single pose to the current session.
+            if (!hub.routes.try_replace_tracking())
+                return false;
             previous->admitted = false;
             previous->finish();
         }
@@ -227,7 +231,7 @@ struct Secure : std::enable_shared_from_this<Secure> {
                     return s->message("busy");
                 // Do not evict an existing controller on a failed HTTP upgrade.
                 if (!s->camera && !s->claim_tracking())
-                    return s->finish();
+                    return s->message("busy");
                 s->receive();
                 if (s->camera)
                     s->resume();

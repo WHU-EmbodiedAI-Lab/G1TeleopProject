@@ -123,12 +123,7 @@ struct RestartConfirmation: Equatable {
     @Published var browsingRobotRecordings = false
     @Published private(set) var snapshot: Snapshot?
     @Published private(set) var events = [Event]()
-    @Published var exitControl: ManualExit?
-    struct ManualExit {
-        let runtime: Int
-        let epoch: UInt64
-        let external: Bool
-    }
+    @Published var exitControl: ManualExitRequest?
     @Published private(set) var live = false
     @Published private(set) var preview = false
     @Published private(set) var awaitingStop = false
@@ -392,23 +387,14 @@ struct RestartConfirmation: Equatable {
         return "断开将停止续约，可能导致手臂下落。请先在控制面板确认退出接管。"
     }
     func requestManualExit() {
-        guard let s = manual.status, s.inSession, !s.locked, !s.switching,
-              !manual.busy, !vlaBusy, !awaitingStop else { return }
-        manual.stopJog()
-        exitControl = ManualExit(runtime: s.runtimeId, epoch: s.epoch, external: manual.externalOwner)
+        guard let request = manual.exitRequest, request.pendingMode == nil else { return }
+        exitControl = request
     }
     func confirmManualExit() {
         defer { exitControl = nil }
-        guard let request = exitControl, let s = manual.status,
-              s.runtimeId == request.runtime, s.epoch == request.epoch,
-              snapshot?.validRuntime == s.runtimeId, snapshot?.epoch == Int(exactly: s.epoch),
-              s.inSession, !s.locked, !s.switching, !manual.busy, !manual.jogging,
-              !vlaBusy, !awaitingStop, manual.externalOwner == request.external else { return }
-        if request.external {
-            manual.stop()
-        } else if manual.owns(s) {
-            manual.exitMode(epoch: s.epoch)
-        }
+        guard let request = exitControl, request == manual.exitRequest,
+              snapshot?.validRuntime == request.runtime, snapshot?.epoch == Int(exactly: request.epoch) else { return }
+        manual.exitMode(request)
         record("已确认退出接管，正在交还控制权。")
     }
     func leaveControlPage() {

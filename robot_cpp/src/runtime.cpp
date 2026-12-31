@@ -176,7 +176,7 @@ struct Runtime::State {
     std::optional<Output> permitted;
     std::optional<Arm> pending_home;
     Id home_revision = 0;
-    std::uint64_t tracking_replacements = 0, tracking_replacement_stops = 0;
+    std::uint64_t tracking_replacements = 0, tracking_replacement_stops = 0, tracking_busy_rejections = 0;
     bool skipped_write = false;
     struct Measurement {
         Id epoch, sample;
@@ -639,6 +639,9 @@ struct Runtime::State {
         auto c = context;
         auto status = recorder.status();
         c["hb_age"] = std::isfinite(last_tick) ? std::max(0., t - last_tick) : 999.;
+        c["tracking_busy_rejections"] = tracking_busy_rejections;
+        c["tracking_replacements"] = tracking_replacements;
+        c["tracking_replacement_stops"] = tracking_replacement_stops;
         c["recording"] = status.at("recording");
         c["record_pending"] = status.at("flushing").get<bool>() || convert_pending.load();
         c["record_frames"] = status.at("frames");
@@ -655,7 +658,7 @@ struct Runtime::State {
     }
     Json command(const std::string &msg, const std::string &path = "") {
         static const std::regex form(
-            R"(^(CMD_UPPER|CMD_MOBILE|CMD_HEAD_ON|CMD_HEAD_OFF|CMD_START|CMD_START_ARMS|CMD_PAUSE_HOME|CMD_PAUSE_MODEL|CMD_PAUSE_SIDES|CMD_SET_HOME|CMD_RESTART|CMD_RESUME)\.([1-9][0-9]{0,15})\.([1-9][0-9]{0,15})$)");
+            R"(^(CMD_UPPER|CMD_MOBILE|CMD_FULL|CMD_SPORT|CMD_OFF|CMD_CANCEL_MODE|CMD_HEAD_ON|CMD_HEAD_OFF|CMD_START|CMD_START_ARMS|CMD_PAUSE_HOME|CMD_PAUSE_MODEL|CMD_PAUSE_SIDES|CMD_SET_HOME|CMD_RESTART|CMD_RESUME)\.([1-9][0-9]{0,15})\.([1-9][0-9]{0,15})$)");
         std::smatch m;
         bool with_id = std::regex_match(msg, m, form);
         Lock guard(mu);
@@ -689,12 +692,12 @@ struct Runtime::State {
         else if (with_id) {
             auto e = std::stoull(m[2]), s = std::stoull(m[3]);
             const auto verb = m[1].str();
-            const bool select = verb == "CMD_UPPER" || verb == "CMD_MOBILE";
+            const bool select = headset_mode(verb);
             if (select || verb == "CMD_HEAD_ON" || verb == "CMD_HEAD_OFF" ||
                 verb == "CMD_START_ARMS" || (verb == "CMD_START" && ctrl.status(t).at("mode") == "manual")) {
                 const bool was_started = ctrl.started();
                 if (select && (recording || pending_home || convert_pending || r.at("flushing").get<bool>()))
-                    return {{"ok", false}, {"msg", "请等待录制、保存和数据处理结束"}};
+                    return {{"ok", false}, {"msg", mode_message("recording_busy")}, {"reason", "recording_busy"}};
                 std::string issue;
                 const auto state = ctrl.status(t);
                 if (state.at("locked") == true)
@@ -1302,8 +1305,7 @@ struct Runtime::State {
                 return failure(409, "restart_pending");
             if (action == "manual_deepseek" && (!running || planning || maintenance))
                 return failure(409, "controller_busy");
-            if ((action == "manual_mode" && (!b.contains("mode") || b.at("mode") != "off")) ||
-                action == "manual_retake") {
+            if (action == "manual_mode" || action == "manual_retake") {
                 if (!running || maintenance)
                     return failure(409, "controller_busy");
                 const auto rec = recorder.status();
@@ -1311,6 +1313,12 @@ struct Runtime::State {
                     return failure(409, "recording_busy");
             }
             auto result = ctrl.manual(action, b, now, device, latest ? &*latest : nullptr, start12000);
+            if (action == "manual_status" && result.first == 200 && result.second.at("can_takeover_vision") == true) {
+                const auto rec = recorder.status();
+                if (!running || maintenance || pending_home || convert_pending ||
+                    rec.at("recording") == true || rec.at("flushing") == true)
+                    result.second["can_takeover_vision"] = false;
+            }
             if (result.first == 200 && action == "manual_deepseek") {
                 request = Request{ctrl.epoch(), b.at("sample").get<Id>(), b.at("instruction").get<std::string>(),
                                   b.at("max_travel_m").get<double>()};
@@ -1432,35 +1440,42 @@ struct Runtime::State {
         }
         return r;
     }
+    bool replace_tracking(bool forced) {
+        // Serialize admission and pose invalidation with every control command.
+        // Even a paused headset keeps its manual mode alive through this socket.
+        Lock guard(mu);
+        const bool driving = ctrl.tracking_authority();
+        if (driving && !forced) {
+            ++tracking_busy_rejections;
+            return false;
+        }
+        ++tracking_replacements;
+        const auto now = monotonic();
+        ctrl.replace_tracking(now);
+        if (driving) {
+            ++tracking_replacement_stops;
+            save_stop(now, "vision");
+        }
+        hands = head = nullptr;
+        hand_t = head_t = -INFINITY;
+        return true;
+    }
     Routes routes() {
         Routes r;
         r.event = [this](Json e) { event(std::move(e)); };
-        r.replace_tracking = [this] {
-            Lock guard(mu);
-            ++tracking_replacements;
-            const bool driving = ctrl.tracking_authority();
-            if (driving)
-                ++tracking_replacement_stops;
-            const auto now = monotonic();
-            ctrl.replace_tracking(now);
-            if (driving)
-                save_stop(now, "vision");
-            hands = head = nullptr;
-            hand_t = head_t = -INFINITY;
-        };
+        r.try_replace_tracking = [this] { return replace_tracking(false); };
+        r.replace_tracking = [this] { replace_tracking(true); };
         r.frame = camera;
         r.command = [this](const std::string &cmd) { return command(cmd); };
         r.heartbeat = [this] {
             Lock guard(mu);
             auto t = monotonic();
-            const auto state = ctrl.status(t);
+            const auto state = ctrl.status(t, latest ? &*latest : nullptr);
             Json hb = vision_state(state, indicators(t)).at("hb");
             // Joint snapshots stay on PC2's local diagnostic channel, outside /state.
             hb["FIRST_WRITE_FAULT"] = first_write_fault;
-            hb["TRACKING_REPLACEMENTS"] = tracking_replacements;
             hb["LAST_RETURN_INTERRUPTION"] = state.at("last_return_interruption");
             hb["RETURN_HEAD_FRAMES"] = state.at("return_head_frames");
-            hb["TRACKING_REPLACEMENT_STOPS"] = tracking_replacement_stops;
             hb["VISION_HAND_SKIPS"] = context.value("vision_hand_skips", 0u);
             hb["API_HAND_SKIPS"] = context.value("api_hand_skips", 0u);
             hb["LATE_IK_SKIPS"] = context.value("late_ik_skips", 0u);
@@ -1477,7 +1492,7 @@ struct Runtime::State {
             {
                 Lock guard(mu);
                 auto t = monotonic();
-                status = ctrl.status(t);
+                status = ctrl.status(t, latest ? &*latest : nullptr);
                 c = indicators(t);
             }
             return vision_route(

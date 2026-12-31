@@ -286,7 +286,28 @@ Json VisionPower::snapshot(Clock::time_point now) const {
             {"vision_power_age_ms", std::round(age * 100.0) / 100.0}};
 }
 
+const char *headset_mode(const std::string &verb) {
+    if (verb == "CMD_UPPER") return "upper";
+    if (verb == "CMD_MOBILE") return "mobile";
+    if (verb == "CMD_FULL") return "full";
+    if (verb == "CMD_SPORT") return "sport";
+    if (verb == "CMD_OFF" || verb == "CMD_CANCEL_MODE") return "off";
+    return nullptr;
+}
+
 const char *mode_message(const std::string &issue) {
+    if (issue == "takeover_required")
+        return "请先选择模式并接管控制权，再开始遥操";
+    if (issue == "owner_required")
+        return "仅当前控制端可以退出模式，请先接管";
+    if (issue == "lower_out_of_range")
+        return "下肢或腰部关节超出全身控制范围，请先核查姿态";
+    if (issue == "recording_busy")
+        return "请等待录制、保存和数据处理结束";
+    if (issue == "handoff_interrupted")
+        return "平滑交接中断，请检查反馈、控制连接和机器人是否停稳";
+    if (issue == "handoff_tracking_error")
+        return "平滑交接时关节偏差超限，请核查实际姿态和支撑";
     if (issue == "upper_not_ready")
         return "上肢控制未就绪，请核对步态、模式交接和双臂控制权";
     if (issue == "finger_stop_unavailable" || issue == "hand_feedback_expired")
@@ -321,7 +342,7 @@ const char *mode_message(const std::string &issue) {
         return "软件急停已锁定，请核查急停原因并恢复待命后再切换";
     if (issue == "maintenance_lock" || issue == "manual_unavailable")
         return "PC2 未开放手动控制，请核查维护锁和机载配置";
-    if (issue == "transition_lease_lost" || issue == "manual_expired")
+    if (issue == "transition_lease_lost" || issue == "manual_expired" || issue == "manual_inactive")
         return "新控制会话的心跳中断，切换已取消，请检查追踪和连接";
     if (issue == "transition_feedback_lost" || issue == "feedback_timeout" || issue == "manual_feedback_expired")
         return "切换时机载反馈中断，请核对关节、姿态和步态状态";
@@ -373,7 +394,8 @@ Json vision_state(const Json &s, const Json &c) {
     const auto &mode = field(s, "mode");
     const auto &weight = field(s, "arm_sdk_weight");
     const bool initializing = flag(c, "initializing", mode == "manual"
-        ? flag(s, "mode_switching") || (field(s, "manual_mode") != "sport" && weight.is_number() && weight < 1)
+        ? flag(s, "mode_switching") || (weight.is_number() &&
+          (field(s, "manual_mode") == "sport" ? weight > 0 : weight < 1))
         : (following || flag(c, "activation_claimed")) && !runtime);
     const auto &start_reason = field(s, "vision_start_issue");
     const char *start_issue = start_reason.is_string() ? mode_message(start_reason.get_ref<const std::string &>()) : nullptr;
@@ -437,6 +459,9 @@ Json vision_state(const Json &s, const Json &c) {
               {"FINGER_WAIT_MS", field(c, "finger_wait_ms")},
               {"TRACKING_HOLD", flag(s, "tracking_hold")},
               {"TRACKING_RECOVERY", flag(s, "tracking_recovery")},
+              {"TRACKING_BUSY_REJECTIONS", optional(c, "tracking_busy_rejections", 0)},
+              {"TRACKING_REPLACEMENTS", optional(c, "tracking_replacements", 0)},
+              {"TRACKING_REPLACEMENT_STOPS", optional(c, "tracking_replacement_stops", 0)},
               {"FIRST_FEEDBACK_EXPIRY", field(c, "first_feedback_expiry")},
               {"ACK_PEAK_MS", field(c, "ack_peak_ms")},
               {"IK_PEAK_MS", field(c, "ik_peak_ms")},
@@ -454,6 +479,8 @@ Json vision_state(const Json &s, const Json &c) {
               {"MANUAL_MODE", optional(s, "manual_mode", "off")},
               {"PENDING_MODE", field(s, "pending_mode")},
               {"MODE_SWITCHING", flag(s, "mode_switching")},
+              {"MODE_CONTROL_V2", flag(s, "mode_control_v2")},
+              {"MANUAL_READY", flag(s, "manual_ready")},
               {"VISION_OWNS_MODE", flag(s, "vision_owns_mode")},
               {"VISION_CAN_TAKEOVER", available && !saving && flag(s, "vision_can_takeover")},
               {"MOVING", flag(s, "moving") || flag(s, "base_moving")},
@@ -597,7 +624,7 @@ Reply vision_route(const std::string &method, const std::string &target, const s
     const auto token = wire.substr(0, dot);
     const bool restart = token == "CMD_RESTART";
     const bool resume = token == "CMD_RESUME";
-    const bool headset = token == "CMD_UPPER" || token == "CMD_MOBILE" ||
+    const bool headset = headset_mode(token) ||
                          token == "CMD_HEAD_ON" || token == "CMD_HEAD_OFF";
     if (!(method == "GET" && (token == "CMD_START" || token == "CMD_START_ARMS")) &&
         !(method == "POST" && (token == "CMD_PAUSE_HOME" || token == "CMD_PAUSE_MODEL" ||

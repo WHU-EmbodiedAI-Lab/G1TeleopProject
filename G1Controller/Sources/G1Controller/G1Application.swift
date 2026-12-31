@@ -187,6 +187,7 @@ private struct ManualSessionBanner: View {
         guard let s = manual.status, s.runtimeId == app.snapshot?.validRuntime,
               Int(exactly: s.epoch) == app.snapshot?.epoch else { return "等待手动控制状态" }
         if let note = s.releaseNote { return note }
+        if s.smoothing { return s.detail }
         if s.switching { return "控制权交接中" }
         if s.visionFollowing == true { return "上肢正在跟随 Vision Pro" }
         if s.deepSeekBusy { return s.deepSeekNotice }
@@ -309,8 +310,7 @@ struct ContentView: View {
                 }
                 if let request = app.exitControl {
                     HStack(spacing: 12) {
-                        Label(request.external ? "退出会终止外部控制，手臂可能下落。请确认已有支撑并已清场。" :
-                            app.manual.status?.smoothExitSupported == true && app.manual.status?.lowLevel == false
+                        Label(request.returnArms
                             ? "双臂将缓慢回到接管前的姿态，再逐步交还原厂控制。请确认双手空载、已有支撑且回程路径畅通。"
                             : "退出会交还控制权，手臂可能下落。请确认已有支撑并已清场。",
                             systemImage: "exclamationmark.triangle.fill")

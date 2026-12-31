@@ -465,7 +465,7 @@ std::string Control::return_state() const {
     }
     return "idle";
 }
-Json Control::status(double t) {
+Json Control::status(double t, const Reading *latest) {
     expire(t);
     bool ok = ready(t), online = fresh(t, mac_, 1.2), locked = mode_ == "stopped", confirmed = held(t);
     bool selectable = mode_ == "hold" && ok && online;
@@ -487,7 +487,10 @@ Json Control::status(double t) {
         {"arm_sdk_weight", manual_ && manual_->sdk ? Json(manual_->weight) : Json(nullptr)},
         {"pending_mode", manual_ && manual_->entering ? Json(manual_->mode) : Json(nullptr)},
         {"gait_reason", gait.reason},
-        {"mode_progress", manual_ && manual_->entering ? Json(mode_progress(gait)) : Json(nullptr)},
+        {"mode_progress", manual_ && (manual_->entering || manual_->handoff_active())
+                              ? Json(mode_progress(gait)) : Json(nullptr)},
+        {"mode_control_v2", independent_ && stop_only_ && !simulation_ && gait_},
+        {"manual_ready", manual_upper_ready(gait, t) || manual_sport_ready(gait, t)},
         {"reason", reason_},
         {"locked", locked},
         {"fatal", fatal_},
@@ -509,10 +512,11 @@ Json Control::status(double t) {
         {"vision_arms_only", !blocker && finger_faults_ != 0},
         {"vision_start_issue", manual_ && blocker ? Json(blocker) : Json(nullptr)},
         {"vision_owns_mode", manual_ && manual_->headset_owner && !manual_->releasing},
-        {"vision_can_takeover", manual_ && !manual_->headset_owner && mode_transfer_ready(gait, t)},
+        {"vision_can_takeover", manual_ && !manual_->headset_owner && mode_transfer_ready(gait, t, latest)},
         {"base_moving", gait.moving || gait.jogging},
         {"head_follow", manual_ && manual_->head_follow},
-        {"mode_switching", release_sdk_ || (manual_ && (manual_->entering || manual_->releasing))},
+        {"mode_switching", release_sdk_ || gait.switching ||
+                           (manual_ && (manual_->entering || manual_->releasing || manual_->handoff_active()))},
         {"tracking_hold", mode_ == "vision" && (reason_ == "tracking_lost" || reason_ == "vision_timeout" ||
                                                 reason_ == "stale_ik" || reason_ == "tracking_wait")},
         {"tracking_recovery", std::isfinite(recovery_) && !need_pair_},
@@ -1020,7 +1024,7 @@ void Control::pulse(double stamp, bool tracked, double t, bool missing) {
     if (!tracked || !fresh(t, stamp, .25)) {
         if (!missing) {
             camera_stamp_ = -INFINITY;
-            if (manual_ && manual_->headset_owner && manual_->entering)
+            if (manual_ && manual_->headset_owner && (manual_->entering || manual_->handoff_active()))
                 leave_manual(t, "transition_lease_lost");
         }
         if (manual_following())

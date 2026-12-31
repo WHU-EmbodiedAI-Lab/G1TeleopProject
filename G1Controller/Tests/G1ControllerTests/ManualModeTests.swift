@@ -119,7 +119,7 @@ final class ManualModeTests: XCTestCase {
         }
     }
 
-    func testOnlyAnExplicitPausedHeadsetCanTransferUpperModes() throws {
+    func testLegacyHeadsetTransferRequiresExplicitConsentAndOnlyAllowsUpperModes() throws {
         let flags: [String: Any] = [
             "direct_modes": true, "vision_owns_mode": true, "can_takeover_vision": true,
             "standby_ready": true
@@ -148,6 +148,111 @@ final class ManualModeTests: XCTestCase {
         XCTAssertNil(legacy.modeAction(for: "mobile", externalOwner: true).request)
     }
 
+    func testFourModeTransfersRequireAnExplicitTargetAndOperatorConfirmation() throws {
+        let modes = ["upper", "mobile", "full", "sport"]
+        let flags: [String: Any] = ["mode_control_v2": true, "direct_modes": true, "standby_ready": true]
+        func check(_ s: ManualStatus) throws {
+            let external = try XCTUnwrap(s.visionOwnsMode)
+            XCTAssertEqual(s.modeControlV2, true)
+            XCTAssertEqual(s.canTakeoverVision, external)
+            for target in modes {
+                let action = s.modeAction(for: target, externalOwner: external)
+                if !external && target == s.mode {
+                    XCTAssertEqual(action, .current)
+                    continue
+                }
+                let request = try XCTUnwrap(action.request, "\(s.mode) → \(target)")
+                XCTAssertEqual(request.fields["mode"] as? String, target)
+                XCTAssertEqual(request.fields["direct"] as? Bool, true)
+                XCTAssertEqual(request.fields["takeover"] as? Bool, external ? true : nil)
+                XCTAssertEqual(request.title.contains("接管"), external)
+                let grounding = s.lowLevel && ["mobile", "sport"].contains(target)
+                let suspension = target == "full" || (s.lowLevel && target == "upper")
+                XCTAssertEqual(request.confirmation, suspension ? .suspended : grounding ? .grounded : .ordinary)
+                XCTAssertEqual(request.fields["supported"] as? Bool, suspension || grounding ? true : nil)
+                XCTAssertEqual(request.fields["grounded"] as? Bool, grounding ? true : nil)
+            }
+            XCTAssertNil(s.modeAction(for: "off", externalOwner: external).request)
+            XCTAssertEqual(s.exitRequest(ownsSession: !external) != nil, !external)
+        }
+        for source in modes {
+            for external in [true, false] {
+                var fields = flags
+                fields["vision_owns_mode"] = external
+                fields["can_takeover_vision"] = external
+                try check(status(source, fields))
+            }
+        }
+        // Optional replay of eight settled status objects from the PC2
+        // offline fixture. No live endpoint, hardware, or credentials.
+        if let file = ProcessInfo.processInfo.environment["G1_MANUAL_STATUS_FIXTURE"] {
+            let data = try Data(contentsOf: URL(fileURLWithPath: file))
+            let states = try data.split(separator: 10).map { try ManualStatus.decode(Data($0)) }
+            for external in [true, false] {
+                XCTAssertEqual(Set(states.filter { $0.visionOwnsMode == external }.map(\.mode)), Set(modes))
+            }
+            try states.forEach(check)
+        }
+    }
+
+    func testModeV2FailsClosedForUnreadyOrUnauthorisedSessions() throws {
+        let flags: [String: Any] = ["mode_control_v2": true, "direct_modes": true, "standby_ready": true,
+                                    "vision_owns_mode": true, "can_takeover_vision": true]
+        for change: [String: Any] in [["vision_owns_mode": false], ["can_takeover_vision": false],
+                                      ["mode_control_v2": false], ["ready": false], ["standby_ready": false],
+                                      ["vision_following": true], ["finger_faults": [36], "vla_enabled": true],
+                                      ["locked": true], ["moving": true], ["switching": true],
+                                      ["model_positioning": true], ["head_follow": true]] {
+            let s = try status("full", flags.merging(change) { _, value in value })
+            XCTAssertNotNil(s.modeAction(for: "sport", externalOwner: true).issue)
+        }
+        let s = try status("full", flags)
+        XCTAssertNotNil(s.modeAction(for: "full", externalOwner: false).issue)
+        XCTAssertNil(s.exitRequest(ownsSession: true))
+        let isolated = try status("full", flags.merging(["finger_faults": [36]]) { _, value in value })
+        XCTAssertNotNil(isolated.modeAction(for: "mobile", externalOwner: true).request)
+    }
+
+    func testSmoothingPreservesLeaseButDisablesInputAndReleaseDropsLease() throws {
+        let progress: [String: Any] = ["switching": true, "ready": false, "gait_reason": "handoff_smoothing",
+                                      "mode_control_v2": true, "direct_modes": true]
+        for mode in ["upper", "mobile", "full", "sport"] {
+            let s = try status(mode, progress)
+            XCTAssertTrue(s.inSession)
+            XCTAssertTrue(s.smoothing)
+            XCTAssertTrue(s.detail.contains("平滑"))
+            XCTAssertFalse(s.canDriveBase)
+            XCTAssertNotNil(s.manualVlaIssue)
+            XCTAssertNil(s.exitRequest(ownsSession: true))
+            XCTAssertNil(s.modeAction(for: "mobile", externalOwner: false).request)
+            XCTAssertThrowsError(try status(mode, progress, writable: 15))
+        }
+        let released = try status("mobile", ["switching": true, "ready": false, "release_phase": "blend"])
+        XCTAssertFalse(released.inSession)
+        XCTAssertNil(released.exitRequest(ownsSession: true))
+    }
+
+    func testExitAndCancelBindToOwnerAndEntryStateEvenAtSameEpoch() throws {
+        let pending = try status("off", ["mode_control_v2": true, "pending_mode": "mobile",
+                                         "ready": false, "switching": true])
+        let live = try status("mobile", ["mode_control_v2": true, "smooth_exit_supported": true])
+        XCTAssertEqual(pending.epoch, live.epoch)
+        for s in [pending, live] { XCTAssertNil(s.exitRequest(ownsSession: false)) }
+        let cancel = try XCTUnwrap(pending.exitRequest(ownsSession: true))
+        let exit = try XCTUnwrap(live.exitRequest(ownsSession: true))
+        XCTAssertNotEqual(cancel, exit)
+        XCTAssertEqual(cancel.fields["cancel_pending"] as? Bool, true)
+        XCTAssertEqual(cancel.fields["mode"] as? String, "off")
+        XCTAssertTrue(exit.returnArms)
+        XCTAssertEqual(exit.fields as? [String: String], ["mode": "off"])
+        for flag in ["vision_owns_mode", "vision_following", "moving", "deepseek_pending", "jogging",
+                     "vla_enabled", "model_positioning", "locked"] {
+            XCTAssertNil(try status("mobile", [flag: true]).exitRequest(ownsSession: true))
+        }
+        let old = try status("off", ["pending_mode": "mobile", "ready": false, "switching": true])
+        XCTAssertEqual(old.exitRequest(ownsSession: true)?.fields as? [String: String], ["mode": "off"])
+    }
+
     func testHandoffProgressAndRejectionAreVisible() throws {
         let pending = try status("off", ["pending_mode": "mobile", "switching": true,
                                          "ready": false, "gait_reason": "hold_settling"])
@@ -155,6 +260,8 @@ final class ManualModeTests: XCTestCase {
         let failed = try status("off", ["reason": "hold_unsettled"])
         XCTAssertTrue(failed.detail.contains("关节偏差"))
         XCTAssertTrue(ManualStatus.explain("recording_busy").contains("录制"))
+        XCTAssertTrue(try status("off", ["reason": "handoff_interrupted"]).detail.contains("对齐已中断"))
+        XCTAssertTrue(try status("off", ["locked": true, "reason": "handoff_tracking_error"]).detail.contains("偏差超限"))
     }
 
     func testDeepSeekRequiresIdleGaitAndOneBoundedInstruction() throws {

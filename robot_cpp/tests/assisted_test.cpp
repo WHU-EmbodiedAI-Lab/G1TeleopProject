@@ -35,6 +35,14 @@ void solve(ManualRig &r, double thumb = 0) {
     assert(r.c.vision(r.c.epoch(), target, r.t, r.t));
 }
 void follow(ManualRig &r) {
+    const auto mode = r.status().at("mode").get<std::string>();
+    if (mode == "full")
+        for (int i = 0; i < 18; ++i)
+            r.tick();
+    camera(r);
+    assert(!headset(r, "CMD_START") && r.c.status(r.t)["vision_start_issue"] == "takeover_required");
+    assert(headset(r, mode == "full" ? "CMD_FULL" : mode == "upper" ? "CMD_UPPER" : "CMD_MOBILE"));
+    r.tick();
     camera(r);
     assert(headset(r, "CMD_START"));
     r.tick();
@@ -52,7 +60,7 @@ void walk(ManualRig &r) {
     assert(r.gait.forward == 1 && r.gait.jogs == 1 && r.gait.speed <= .15);
     const auto hb = vision_state(r.c.status(r.t), Json{{"ready",true}}).at("hb");
     assert(hb["MANUAL_MODE"] == "mobile" && hb["HEAD_FOLLOW"] && hb["START"] && hb["CAN_VISION"] &&
-           !hb["INITIALIZING"] && !hb["VISION_OWNS_MODE"]);
+           !hb["INITIALIZING"] && hb["VISION_OWNS_MODE"] && hb["MANUAL_READY"] && hb["MODE_CONTROL_V2"]);
 }
 void targets() {
     for (auto mode : {"upper", "mobile", "full", "sport"}) {
@@ -83,9 +91,9 @@ void targets() {
 void tracking() {
     for (auto mode : {"upper", "mobile", "full"}) {
         ManualRig r(mode);
-        auto e = r.c.epoch();
         assert(!headset(r, "CMD_START"));
         follow(r);
+        auto e = r.c.epoch();
         // A delayed preset request must never pause or take over a manual session.
         const auto hb = vision_state(r.c.status(r.t), Json{{"ready", true}}).at("hb");
         for (const auto *verb : {"CMD_PAUSE_HOME", "CMD_PAUSE_MODEL", "CMD_PAUSE_SIDES"}) {
@@ -93,7 +101,8 @@ void tracking() {
             assert(!r.c.command(verb, e, r.fields()["sample"], r.t));
             assert(r.c.following() && r.c.epoch() == e);
         }
-        assert(!headset(r, "CMD_MOBILE") && !headset(r, "CMD_UPPER"));
+        for (auto verb : {"CMD_MOBILE", "CMD_UPPER", "CMD_FULL", "CMD_SPORT", "CMD_OFF"})
+            assert(!headset(r, verb) && r.c.epoch() == e && r.c.following());
         if (std::string(mode) != "mobile")
             assert(!headset(r, "CMD_HEAD_ON"));
         assert(r.request("manual_vla", {{"enabled", true}}).first == 409);
@@ -117,6 +126,8 @@ void tracking() {
     }
     ManualRig a("mobile");
     walk(a);
+    assert(!a.c.headset_command("CMD_HEAD_OFF", a.c.epoch() - 1, a.fields()["sample"], a.t, a.device, &a.reading));
+    assert(a.status()["head_follow"] && a.gait.state.moving);
     assert(a.request("manual_move", {{"distance_m", .1}, {"yaw_deg", 0}}).first != 200);
     assert(a.request("manual_deepseek", instruction).first != 200);
     const Id old = a.fields()["sample"];
@@ -146,7 +157,6 @@ void tracking() {
     d.tick();
     assert(!d.c.following() && !d.gait.state.moving);
     ManualRig f("mobile");
-    walk(f);
     for (int i = 0; i < 32; ++i) {
         f.tick();
         if (!f.status()["ready"].get<bool>())
@@ -154,6 +164,14 @@ void tracking() {
         camera(f);
     }
     assert(!f.status()["ready"]); // A camera never renews someone else's lease.
+    ManualRig independent("mobile");
+    follow(independent);
+    for (int i = 0; i < 60; ++i) {
+        independent.tick();
+        camera(independent);
+        solve(independent);
+        assert(independent.c.following() && independent.status()["ready"]);
+    }
 }
 void headset_finger_fault() {
     ManualRig r("mobile");
@@ -198,7 +216,7 @@ void start_interlocks() {
         ManualRig r("mobile");
         r.c.allow_deepseek(true);
         camera(r);
-        assert(r.c.status(r.t)["can_vision"]);
+        assert(!r.c.status(r.t)["can_vision"] && r.c.status(r.t)["vision_can_takeover"]);
         Arm q{};
         q[0] = .10;
         const std::string verb(action);
@@ -215,6 +233,8 @@ void start_interlocks() {
         r.tick();
         camera(r);
         assert(!r.c.status(r.t)["can_vision"] && !headset(r, "CMD_START") && !r.c.following());
+        assert(!r.c.status(r.t)["vision_can_takeover"] && !headset(r, "CMD_MOBILE"));
+        assert(r.request("manual_mode", {{"mode","upper"}}).first == 409);
     }
 }
 void isolated_arm_follow() {
@@ -290,7 +310,7 @@ void selection() {
         r.tick();
     assert(r.status()["mode"] == "off");
     camera(r, 0, false);
-    assert(!headset(r, "CMD_FULL") && !headset(r, "CMD_SPORT"));
+    assert(!headset(r, "CMD_OFF"));
     assert(headset(r, "CMD_MOBILE"));
     auto stale = tracking_fixture::camera();
     r.tick();
@@ -313,12 +333,23 @@ void mode_transfer() {
     ManualRig r("upper");
     const auto old = r.fields();
     const auto advertised = [&] {
-        return vision_state(r.c.status(r.t), Json{{"ready",true}}).at("hb").at("VISION_CAN_TAKEOVER").get<bool>();
+        return vision_state(r.c.status(r.t, &r.reading), Json{{"ready",true}}).at("hb").at("VISION_CAN_TAKEOVER").get<bool>();
     };
-    assert(advertised() && !r.c.status(r.t)["mac_online"]);
+    assert(advertised() && !r.c.status(r.t)["mac_online"] && r.status()["mode_control_v2"]);
+    auto old_frame = tracking_fixture::camera();
+    old_frame["manual_runtime"] = old["runtime_id"];
+    old_frame["manual_epoch"] = r.c.epoch() - 1;
+    assert(!r.c.headset_frame(old_frame, r.t, r.t) && advertised());
     assert(r.request("manual_mode", claim).first == 409); // not another API lease
     assert(!headset(r, "CMD_MOBILE")); // no current head observation
     camera(r, 0, false);
+    r.reading.body.q[0] = .079; // A newer watchdog observation preempts an older good frame.
+    std::string reason;
+    assert(!advertised() && !r.c.headset_command("CMD_MOBILE", r.c.epoch(), old.at("sample"), r.t,
+                                                 r.device, &r.reading, &reason));
+    assert(reason == "hold_unsettled" && r.c.epoch() == old.at("epoch"));
+    r.reading.body.q[0] = 0;
+    assert(advertised());
     assert(headset(r, "CMD_MOBILE"));
     assert(!advertised() && r.status()["vision_owns_mode"] && r.status()["mode"] == "mobile");
     assert(r.request("manual_keepalive", old).second["error"] == "stale_epoch");
@@ -329,6 +360,9 @@ void mode_transfer() {
     }
     const auto e = r.c.epoch();
     assert(r.status()["can_takeover_vision"]);
+    assert(r.request("manual_stop").second["error"] == "manual_owned");
+    assert(r.request("manual_retake", {{"mode","mobile"}}).second["error"] == "manual_owned");
+    assert(r.c.epoch() == e);
     r.reading.body.q[0] = .079;
     assert(!r.status()["can_takeover_vision"] && r.request("manual_mode", claim).first == 409);
     r.reading.body.q[0] = 0;
@@ -345,19 +379,102 @@ void mode_transfer() {
     assert(!r.status()["vision_owns_mode"] && r.c.epoch() != e);
     assert(!r.c.headset_command("CMD_MOBILE", e, r.fields()["sample"], r.t, r.device, &r.reading));
     assert(r.gait.moves == 0 && r.gait.jogs == 0);
-    for (auto name : {"upper", "mobile", "sport", "full"}) {
-        ManualRig s(name);
-        camera(s, 0, false);
-        const bool allowed = s.status()["mode"] == "upper" || s.status()["mode"] == "mobile";
-        assert(headset(s, s.status()["mode"] == "upper" ? "CMD_UPPER" : "CMD_MOBILE") == allowed);
-    }
     ManualRig busy("mobile");
     busy.gait.state.moving = true;
     camera(busy);
     assert(!headset(busy, "CMD_UPPER"));
     busy.gait.state.moving = false;
+    busy.gait.state.still = false;
+    assert(!headset(busy, "CMD_UPPER"));
+    assert(busy.request("manual_mode", {{"mode","upper"}}).second["error"] == "not_stationary");
+    busy.gait.state.still = true;
     assert(busy.request("manual_vla", {{"enabled",true}}).first == 200);
     assert(!headset(busy, "CMD_UPPER"));
+    ManualRig lower("full");
+    for (int i = 0; i < 18; ++i)
+        lower.tick();
+    assert(lower.c.status(lower.t)["vision_can_takeover"]);
+    assert(lower.request("manual_joint", {{"joint",3},{"angle_deg",25.}}).first == 200);
+    lower.tick();
+    camera(lower);
+    assert(!lower.c.status(lower.t)["vision_can_takeover"] && !headset(lower, "CMD_FULL"));
+    assert(lower.request("manual_mode", {{"mode","upper"}}).second["error"] == "controller_busy");
+}
+
+void cancel_pending() {
+    const Json cancel{{"mode", "off"}, {"cancel_pending", true}};
+    for (bool late : {false, true}) {
+        ManualRig r("upper", true);
+        auto &g = r.gait.state;
+        g.odometry = g.still = r.gait.allow_transition = true;
+        assert(r.request("manual_mode", {{"mode","sport"}, {"cancel_pending",true}}).first == 400);
+        assert(r.request("manual_mode", {{"mode","sport"}, {"direct",true},
+                                         {"supported",true}, {"grounded",true}}).first == 200);
+        r.tick();
+        assert(r.status()["pending_mode"] == "sport");
+        camera(r, 0, false);
+        assert(!headset(r, "CMD_CANCEL_MODE"));
+        auto wrong_owner = cancel;
+        wrong_owner["client"] = std::string(32, 'd');
+        assert(r.request("manual_mode", wrong_owner).second["error"] == "manual_owned");
+        if (!late) {
+            assert(r.request("manual_mode", cancel).first == 200);
+            assert(!r.gait.transitions && !r.device.disarms && r.status()["authority"] == "vision");
+            continue;
+        }
+        auto delayed = r.fields();
+        delayed.update(cancel);
+        assert(r.request("manual_keepalive").first == 200);
+        r.tick();
+        assert(r.gait.transitions == 1 && r.device.disarms == 1);
+        g.low = g.switching = false;
+        g.fsm = 501;
+        g.ai = g.ready = g.handoff_done = g.sdk_authority = true;
+        r.tick();
+        assert(r.status()["ready"] && r.status()["mode"] == "sport");
+        assert(r.request("manual_mode", delayed).second["error"] == "stale_epoch");
+        assert(r.status()["ready"] && r.status()["epoch"] == delayed["epoch"]);
+    }
+    for (bool completed : {false, true}) {
+        ManualRig r("full");
+        auto &g = r.gait.state;
+        g.odometry = g.still = r.gait.allow_transition = true;
+        for (int i = 0; i < 18; ++i)
+            r.tick();
+        camera(r, 0, false);
+        assert(headset(r, "CMD_SPORT"));
+        r.tick();
+        camera(r, 0, false);
+        assert(!headset(r, "CMD_OFF")); // Only a pending-specific cancellation is valid here.
+        r.tick();
+        assert(g.switching && r.gait.transitions == 1 && r.device.disarms == 1);
+        camera(r, 0, false);
+        const auto epoch = r.c.epoch();
+        const auto sample = r.fields()["sample"].get<Id>();
+        if (completed) {
+            g.low = g.switching = false;
+            g.ai = g.ready = g.handoff_done = g.sdk_authority = true;
+            g.fsm = 501;
+            r.tick();
+            camera(r, 0, false);
+            std::string reason;
+            assert(!r.c.headset_command("CMD_CANCEL_MODE", epoch, sample, r.t, r.device, &r.reading, &reason));
+            assert(reason == "stale_epoch" && r.c.epoch() == epoch && r.status()["mode"] == "sport");
+            continue;
+        }
+        const auto stops = r.gait.stops;
+        assert(headset(r, "CMD_CANCEL_MODE") && r.gait.stops > stops);
+        const auto state = r.c.status(r.t);
+        assert(state["mode"] == "vision" && state["reason"] == "manual_exit" && state["mode_switching"] &&
+               state["epoch"] != epoch && !state["vision_owns_mode"]);
+        assert(!r.c.headset_command("CMD_CANCEL_MODE", epoch, sample, r.t, r.device, &r.reading));
+        // A vendor RPC that was already in flight must not rearm the cancelled lease.
+        g.low = g.switching = false;
+        g.ai = g.ready = g.handoff_done = g.sdk_authority = true;
+        g.fsm = 501;
+        r.tick();
+        assert(!r.status()["switching"] && r.status()["mode"] == "off" && !r.c.following());
+    }
 }
 
 // Recreate a deliberate pause with the left shoulder 0.079 rad below its
@@ -599,6 +716,22 @@ void sport() {
             assert(mobile.request("manual_keepalive").first == 200);
     }
     assert(mobile.status()["ready"] && !mobile.status()["waist_hold"] && mobile.last.arm_weight == 0);
+    // Sport is a real release. On a later claim, exit to the new vendor
+    // posture instead of an obsolete arm position saved before sport.
+    mobile.reading.body.q[0] = (*mobile.reading.body.joints)[15] = .05;
+    mobile.tick();
+    camera(mobile);
+    assert(headset(mobile, "CMD_MOBILE"));
+    for (int i = 0; i < 40; ++i) {
+        mobile.tick();
+        camera(mobile);
+    }
+    assert(mobile.status()["ready"] && headset(mobile, "CMD_OFF"));
+    for (int i = 0; i < 135; ++i) {
+        mobile.tick();
+        assert(std::abs(mobile.last.q[0] - .05) < 1.e-6);
+    }
+    assert(mobile.status()["mode"] == "off");
 }
 void deepseek() {
     for (auto mode : {"upper", "full"}) {
@@ -657,6 +790,7 @@ int main() {
     targets();
     selection();
     mode_transfer();
+    cancel_pending();
     settle_then_switch();
     manual_hold_handoff();
     tracking();

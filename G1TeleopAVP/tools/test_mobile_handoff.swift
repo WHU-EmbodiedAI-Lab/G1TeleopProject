@@ -5,7 +5,7 @@ import Foundation
 struct MobileHandoff {
     static func main() throws {
         let snapshots = try JSONDecoder().decode([RobotSnapshot].self, from: FileHandle.standardInput.readDataToEndOfFile())
-        precondition(snapshots.count == 6)
+        precondition(snapshots.count == 11)
         var gate = VisionGate()
         let time = 10.0
         func observe(_ index: Int) -> VisionMotion? {
@@ -29,6 +29,33 @@ struct MobileHandoff {
         precondition(gate.showsFollowToolbar(time))
         precondition(observe(4)?.canTakeOver == true && !gate.armed)
         precondition(observe(5)?.ownsMode == true && !gate.following(time) && !gate.armed)
-        print("PC2 → Swift: mobile handoff, explicit arms-only start, pause, Mac takeover and stale intent rejection passed.")
+        // Directly replay PC2's HTTP states. Entry confirms the new lease
+        // before the new writer is ready. Exit must retire that lease.
+        var lease = VisionModeLease()
+        for (origin, action, target) in [(5, VisionMotion.Action.full, 7), (7, .sport, 9), (9, .off, 10)] {
+            let state = observe(origin)!
+            let selection = state.confirmation(action, now: time)!
+            let hb = snapshots[origin].hb!
+            precondition(state.path(selection, now: time) == "/cmd?c=\(action.rawValue).\(hb.CONTROL_EPOCH).\(hb.CONTROL_SAMPLE)")
+            var attempt = VisionModeAttempt(selection, now: time)!
+            lease.request(selection, now: time)
+            for index in (origin + 1)...target {
+                let current = observe(index)!
+                let snapshot = snapshots[index]
+                let panel = RobotPanelStatus(snapshot, startedAt: time, now: time)
+                lease.observe(current, now: time, pollStarted: time)
+                precondition(lease.permitsHeadOnly(current, now: time) == (action != .off))
+                let outcome = attempt.observe(snapshot, panel: panel, state: current,
+                                              revision: 1, pollStarted: time, now: time)
+                if index == target {
+                    precondition(outcome == .completed && current.ready && current.mode == action.target)
+                } else {
+                    guard case .entering = outcome else { preconditionFailure("Premature grant: \(outcome)") }
+                    precondition(!current.ready && current.pending == action.target)
+                }
+                precondition(!gate.armed && !gate.following(time))
+            }
+        }
+        print("PC2 → Swift: four modes, pending and ready states, arms-only start, pause, bidirectional takeover, exit and stale intent rejection passed.")
     }
 }

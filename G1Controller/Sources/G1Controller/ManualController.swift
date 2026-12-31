@@ -19,7 +19,7 @@ struct ManualStatus: Decodable {
     let pendingMode: String?
     let retakeAvailable: Bool?
     let retakeMode, retakeReason: String?
-    let directModes, standbyReady, lockedStance: Bool?
+    let directModes, modeControlV2, standbyReady, lockedStance: Bool?
     let visionOwnsMode, canTakeoverVision: Bool?
     let preflight: String?
     let rollDeg, pitchDeg: Double?
@@ -102,7 +102,10 @@ struct ManualStatus: Decodable {
     var emergencyStopActive: Bool {
         reason == "mac_stop" || reason == "vision_stop_emergency" || retakeReason == "retake_emergency"
     }
-    var inSession: Bool { pendingMode != nil || (mode != "off" && !switching) }
+    // The new owner must renew through alignment. A normal SDK release
+    // also has switching=true and a non-off mode, but has revoked the lease.
+    var smoothing: Bool { switching && gaitReason == "handoff_smoothing" }
+    var inSession: Bool { pendingMode != nil || (mode != "off" && (!switching || smoothing)) }
     // Display only. Pose mismatch must not revoke a grant or block dispatch.
     var readyFor12000: Bool {
         !hasFingerFault && modelPositioning != true && modelPoseWarning != true && modelPoseSkipped?.isEmpty != false &&
@@ -199,7 +202,7 @@ struct ManualStatus: Decodable {
     }
     func confirmation(for requested: String) -> Confirmation {
         if Self.gaitModes.contains(requested) && !mobileReady { return .grounded }
-        if requested == "full" || (requested == "upper" && !lowLevel && fsm != 501) {
+        if requested == "full" || (requested == "upper" && (lowLevel ? modeControlV2 == true : fsm != 501)) {
             return .suspended
         }
         return .ordinary
@@ -251,6 +254,7 @@ struct ManualStatus: Decodable {
         if let releaseNote { return releaseNote }
         if let trackingFailure { return (locked ? "控制已锁定 · " : "") + trackingFailure }
         if locked { return "控制已锁定 · " + lockDetail }
+        if smoothing { return Self.explain(gaitReason) }
         if modelPositioning == true { return poseProgress }
         if poseInterrupted { return "摆位已中断，请核对站姿和双手反馈后重新摆位。" }
         if controlsGait, !switching, !ready, let gaitFault {
@@ -262,7 +266,7 @@ struct ManualStatus: Decodable {
         if !switching && mode == "off" && reason == "stand_not_level" && standbyReady == true {
             return "上次切换因站姿中止，现在可重新申请。"
         }
-        if reason.hasPrefix("transition_") ||
+        if reason.hasPrefix("transition_") || reason == "handoff_interrupted" ||
            ["hold_unsettled", "recording_busy", "unsafe_posture", "stand_not_level", "balance_not_stable", "odometry_unavailable", "not_stationary", "unsupported_fsm", "ground_required",
             "gait_lost", "waist_tracking_error", "waist_feedback_invalid", "manual_tracking_error", "manual_expired", "hand_feedback_expired",
             "low_authority_lost"].contains(reason) { return Self.explain(reason) }
@@ -328,6 +332,10 @@ struct ManualStatus: Decodable {
         case "gait_worker_failed": "原厂运动服务连接失败。"
         case "manual_handoff": "正在交接控制权"
         case "handoff_wait_lease": "正在确认手动会话"
+        case "handoff_wait_still": "正在等待静止和关节反馈稳定。"
+        case "handoff_smoothing": "正在平滑对齐关节与实测姿态。请保持支撑，等待控制就绪。"
+        case "handoff_interrupted": "关节对齐已中断，请核对姿态、关节反馈和运动服务。"
+        case "handoff_tracking_error": "交接中关节持位偏差超限，请保持支撑并检查关节和反馈。"
         case "arm_release": "正在交还双臂控制权"
         case "restoring_service": "正在恢复原厂运动服务"
         case "enter_damping": "正在进入阻尼模式，请保持支撑。"
@@ -430,7 +438,7 @@ struct ManualDriveSpeed: Equatable {
     @Published private(set) var releasingVla = false
     var externalOwner: Bool {
         guard let status, status.inSession else { return false }
-        return ownedEpoch != status.epoch
+        return !owns(status)
     }
     func retakeBlocker(for mode: String) -> String? {
         guard connected, let s = status, runtime == s.runtimeId else {
@@ -438,7 +446,7 @@ struct ManualDriveSpeed: Equatable {
         }
         if s.emergencyStopActive { return ManualStatus.explain("retake_emergency") }
         if s.visionOwnsMode == true { return "请暂停头显跟随并停稳，再点目标模式接管。" }
-        if busy || jogging || s.moving || s.deepSeekBusy || s.visionFollowing == true || s.switching || s.modelPositioning == true ||
+        if busy || jogging || s.activityBlocker != nil || s.switching ||
            releasingVla || console?.manualBlocked != false {
             return ManualStatus.explain("retake_busy")
         }
@@ -458,7 +466,7 @@ struct ManualDriveSpeed: Equatable {
             return ManualStatus.explain("retake_mode_required")
         }
         guard s.hardwareKnown, mode != "sport" || s.sportSupported == true,
-              s.confirmation(for: mode) == .ordinary else {
+              s.confirmation(for: mode) == .ordinary || (mode == "upper" && s.lowLevel && s.lowActive) else {
             return ManualStatus.explain("retake_unstable")
         }
         return nil
@@ -601,7 +609,7 @@ struct ManualDriveSpeed: Equatable {
         ["runtime_id": s.runtimeId, "epoch": s.epoch, "sample": s.sample, "client": client]
     }
     func owns(_ s: ManualStatus) -> Bool {
-        connected && !s.locked && runtime == s.runtimeId && ownedEpoch == s.epoch && s.inSession
+        connected && !s.locked && s.visionOwnsMode != true && runtime == s.runtimeId && ownedEpoch == s.epoch && s.inSession
     }
     var canRequestModelPose: Bool {
         guard visible, let s = status, owns(s), s.manualVlaIssue == nil,
@@ -782,13 +790,15 @@ struct ManualDriveSpeed: Equatable {
         }
     }
     private func submit(_ action: String, _ fields: [String: Any]) {
-        guard !busy, visible, let s = status, s.runtimeId == runtime, !s.switching else { return }
+        guard !busy, visible, let s = status, s.runtimeId == runtime else { return }
+        let exiting = action == "mode" && fields["mode"] as? String == "off"
+        guard !s.switching || (exiting && s.pendingMode != nil) else { return }
         let retaking = action == "retake"
         if retaking {
             guard let mode = fields["mode"] as? String, retakeBlocker(for: mode) == nil else { return }
         } else if s.locked {
             return
-        } else if action != "mode" && ownedEpoch != s.epoch {
+        } else if (action != "mode" || exiting) && !owns(s) {
             message = ManualStatus.explain("manual_owned")
             return
         }
@@ -814,14 +824,13 @@ struct ManualDriveSpeed: Equatable {
                 let requested = fields["mode"] as? String
                 self.renewedSample = nil
                 self.lastRenewal = nil
-                if requested == "off" {
-                    self.ownedEpoch = nil
-                } else if target == requested, ack?["accepted"] as? Bool == true,
-                          ack?["runtime_id"] as? Int == s.runtimeId,
-                          let epoch = (ack?["epoch"] as? NSNumber)?.uint64Value,
-                          !takingOver || epoch != s.epoch {
+                // A smooth exit can retain the mode until the blend finishes.
+                // Its acknowledgement must still retire the previous epoch.
+                if ack?["accepted"] as? Bool == true, ack?["runtime_id"] as? Int == s.runtimeId,
+                   let epoch = (ack?["epoch"] as? NSNumber)?.uint64Value, epoch > 0, epoch != s.epoch,
+                   exiting ? (target == "off" || target == s.mode) : target == requested {
                     self.client = nextClient
-                    self.ownedEpoch = epoch
+                    self.ownedEpoch = exiting ? nil : epoch
                 } else {
                     self.ownedEpoch = nil
                     self.message = "机载回执与请求不一致，请确认机器人当前模式。"
@@ -835,20 +844,27 @@ struct ManualDriveSpeed: Equatable {
     }
     func retake(_ mode: String, epoch: UInt64) {
         guard status?.epoch == epoch else { return }
-        // A new owner starts at measured angles. No previous target or key
-        // press belongs to the new session, even when the mode is unchanged.
+        // PC2 handles alignment. Never replay a target or a held key press.
         submit("retake", ["mode": mode])
     }
-    func exitMode(epoch: UInt64) {
-        stopJog()
-        guard let s = status, s.epoch == epoch, owns(s) else { return }
-        submit("mode", ["mode": "off"])
+    var exitRequest: ManualExitRequest? {
+        guard visible, !busy, !jogging, !releasingVla, let s = status,
+              console?.manualBlocked == false else { return nil }
+        return s.exitRequest(ownsSession: owns(s))
+    }
+    func exitMode(_ request: ManualExitRequest) {
+        guard request == exitRequest else { return }
+        submit("mode", request.fields)
     }
     func modeAction(for target: String) -> ManualModeAction {
         guard connected, let s = status, s.runtimeId == runtime, let console else {
             return .blocked("请连接 PC2 并等待关节反馈。")
         }
-        if busy || s.switching { return .blocked(ManualStatus.explain("switching")) }
+        if busy { return .blocked(ManualStatus.explain("switching")) }
+        if console.exitControl != nil { return .blocked("请先确认或取消退出接管。") }
+        if let r = console.snapshot?.recorder, r.recording || r.flushing || r.converting == true {
+            return .blocked(ManualStatus.explain("recording_busy"))
+        }
         if console.awaitingStop || console.resuming || console.snapshot?.locked == true {
             return .blocked("请先核对急停或故障状态。")
         }
@@ -999,17 +1015,6 @@ struct ManualDriveSpeed: Equatable {
         guard !Task.isCancelled else { return }
         message = "点动反馈中断或控制状态已变化，请核对机器人并松开按键。"
         stopJog()
-    }
-    func stop() {
-        revoke()
-        let ticket = generation
-        Task { [weak self] in
-            guard let self, ticket == self.generation else { return }
-            let (code, data) = await self.forward("/v1/manual/stop", Data("{}".utf8))
-            guard ticket == self.generation else { return }
-            if code != 200 { self.message = self.errorText(code, data) }
-            await self.read()
-        }
     }
     func emergencyStop() { console?.stop() }
 }

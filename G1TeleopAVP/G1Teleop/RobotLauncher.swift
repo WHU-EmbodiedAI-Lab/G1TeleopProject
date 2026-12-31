@@ -562,6 +562,8 @@ struct SupervisorHeartbeat: Decodable {
     let CONTROL_REASON, GAIT_REASON, MODE_ISSUE, MODE_PROGRESS: String?
     let CAN_VISION, HEAD_FOLLOW, MODE_SWITCHING, VISION_OWNS_MODE: Bool?
     let VISION_CAN_TAKEOVER, MOVING: Bool?
+    let MODE_CONTROL_V2, MANUAL_READY: Bool?
+    let TRACKING_BUSY_REJECTIONS, TRACKING_REPLACEMENTS, TRACKING_REPLACEMENT_STOPS: Int?
     let FINGER_FAULT_MASK: Int?
     let VISION_ARMS_ONLY: Bool?
     let VISION_START_ISSUE, VISION_START_CODE: String?
@@ -582,10 +584,12 @@ struct SupervisorHeartbeat: Decodable {
         (1...4095).contains(FINGER_FAULT_MASK ?? 0) && ["upper", "mobile"].contains(MANUAL_MODE ?? "")
     }
 
-    // The PC2 manual session retains its owner and epoch. Only the upper
-    // limbs are delegated to the headset, never the legs or waist.
+    // A manual session must belong to this headset before preparing hands.
+    // Older PC2 builds could advertise CAN_VISION under a Mac lease.
     var manualVision: Bool {
-        CONTROL_PHASE == "manual" && CAN_VISION == true && MODE_SWITCHING == false &&
+        CONTROL_PHASE == "manual" && VISION_OWNS_MODE == true && CAN_VISION == true &&
+        MODE_SWITCHING == false && PENDING_MODE == nil &&
+        (MODE_CONTROL_V2 != true || MANUAL_READY == true) &&
         VISION_INDEPENDENT == true && ["upper", "mobile", "full"].contains(MANUAL_MODE ?? "") &&
         (((FINGER_FAULT_MASK ?? 0) == 0 && VISION_ARMS_ONLY != true) || armsOnly)
     }
@@ -628,10 +632,17 @@ struct SupervisorHeartbeat: Decodable {
         if stopped { return "G1 已停止，请现场核查机载状态" }
         return nil
     }
+    var smoothing: Bool { MODE_PROGRESS == "handoff_smoothing" || GAIT_REASON == "handoff_smoothing" }
     var connectionIssue: String? {
-        if MODE_SWITCHING == true { return "模式切换中，请等待 PC2 就绪" }
+        if MODE_SWITCHING == true {
+            if smoothing { return "关节正在平滑对齐，请保持头姿追踪，等待停稳" }
+            return "模式切换中，请等待 PC2 就绪"
+        }
         if CONTROL_PHASE == "manual", !manualVision {
-            if MANUAL_MODE == "sport" { return "全身运动控制由原厂步态接管，不能遥操上肢" }
+            if INITIALIZING || (MODE_CONTROL_V2 == true && MANUAL_READY != true) {
+                return "当前模式尚未就绪，请等待 PC2 确认"
+            }
+            if MANUAL_MODE == "sport" { return "原厂步态不支持上肢跟随，请先在模式栏切换" }
             if let issue = VISION_START_ISSUE, !issue.isEmpty { return issue }
             if let fingerIssue { return fingerIssue + "，等待 PC2 确认仅双臂跟随条件" }
             if VISION_CAN_TAKEOVER == true { return "请在模式栏确认接管，再准备双手" }
@@ -1110,7 +1121,30 @@ struct VisionPowerPeer {
     }
 }
 
-/// The read-only mode list is deliberately wider than the command list.
+/// A pre-command poll cannot clear the new session, even if that poll fails.
+/// The timer and explicit refreshes use the same serial on the main actor.
+struct RobotStatusReads {
+    private var serial = 0
+    private(set) var endpoint: Int?
+
+    mutating func invalidate() {
+        serial &+= 1
+        endpoint = nil
+    }
+
+    mutating func begin(_ revision: Int) -> Int {
+        invalidate()
+        endpoint = revision
+        return serial
+    }
+
+    func current(_ ticket: Int) -> Bool { ticket == serial && endpoint != nil }
+
+    mutating func finish(_ ticket: Int) {
+        if current(ticket) { endpoint = nil }
+    }
+}
+
 struct VisionMotion {
     enum Mode: String {
         case off, upper, mobile, full, sport
@@ -1121,7 +1155,7 @@ struct VisionMotion {
             case .upper: return "仅上肢"
             case .mobile: return "站立 + 上肢"
             case .full: return "全身控制"
-            case .sport: return "全身运动控制"
+            case .sport: return "原厂步态"
             }
         }
     }
@@ -1129,13 +1163,29 @@ struct VisionMotion {
     enum Action: String {
         case upper = "CMD_UPPER"
         case mobile = "CMD_MOBILE"
+        case full = "CMD_FULL"
+        case sport = "CMD_SPORT"
+        case off = "CMD_OFF"
+        case cancelMode = "CMD_CANCEL_MODE"
         case headOn = "CMD_HEAD_ON"
+
+        var target: Mode? {
+            switch self {
+            case .upper: return .upper
+            case .mobile: return .mobile
+            case .full: return .full
+            case .sport: return .sport
+            case .off, .cancelMode: return .off
+            case .headOn: return nil
+            }
+        }
     }
 
     struct Confirmation: Equatable {
         let action: Action
         let identity: RuntimeIdentity
         let mode: Mode
+        let pending: Mode?
         let takesOwnership: Bool
         let renewsOwnership: Bool
     }
@@ -1144,11 +1194,13 @@ struct VisionMotion {
     let mode: Mode
     let pending: Mode?
     let switching, ownsMode, headFollow, canTakeOver: Bool
+    let extendedModes, ready, smoothing: Bool
+    private let standby: Bool
     let selectionHint: String?
     let armsOnly: Bool
     let fingerNotice: String?
     let targetFresh: Bool?
-    private let canSwitch, canEnableHead, manual: Bool
+    private let canSwitch, canCancel, canEnableHead, manual: Bool
     private let sample: Int
     private let expires: Double
 
@@ -1161,6 +1213,10 @@ struct VisionMotion {
               let enabled = h.HEAD_FOLLOW, h.CAN_VISION != nil else { return nil }
         if let raw = h.PENDING_MODE, Mode(rawValue: raw) == nil { return nil }
         mode = current
+        extendedModes = h.MODE_CONTROL_V2 == true
+        smoothing = h.smoothing
+        standby = h.CONTROL_PHASE == "vision" && current == .off && !owned &&
+            !s.following && !h.START && !enabled && h.RETURNING == false
         pending = h.PENDING_MODE.flatMap(Mode.init(rawValue:))
         manual = h.CONTROL_PHASE == "manual" && (current != .off || (changing && pending != nil))
         switching = changing
@@ -1174,20 +1230,30 @@ struct VisionMotion {
         expires = panel.expires
         let idle = !changing && !enabled && !h.INITIALIZING && h.RETURNING == false &&
             h.HOME_SAVING != true && h.MOVING != true && h.PENDING_MODE == nil
-        let upperMode = h.CONTROL_PHASE == "manual" && (current == .upper || current == .mobile)
-        let selectable = idle && s.ready && h.READY && !s.recording && h.RECORD_RUNNING == false &&
+        ready = s.ready && h.READY && !changing && !h.INITIALIZING &&
+            (!manual || !extendedModes || h.MANUAL_READY == true)
+        let selectable = idle && ready && !s.recording && h.RECORD_RUNNING == false &&
             !s.following && !h.START
-        // MAC_ONLINE is neither consent nor a prerequisite. Only PC2 can
-        // offer a stable, idle external lease for a handover.
-        canTakeOver = selectable && upperMode && !owned && h.VISION_CAN_TAKEOVER == true
-        canSwitch = selectable && ((h.CONTROL_PHASE == "vision" && current == .off) ||
-            (upperMode && owned) || canTakeOver)
+        // MAC_ONLINE is neither consent nor a prerequisite. A legacy PC2
+        // may support a safe transfer between upper and mobile only.
+        let transferable = manual && current != .off && (extendedModes || current == .upper || current == .mobile)
+        canTakeOver = selectable && transferable && !owned && h.VISION_CAN_TAKEOVER == true
+        canSwitch = selectable && (standby || (transferable && owned) || canTakeOver)
+        // Pending entry can be cancelled even while READY is false. Never
+        // reinterpret cancellation as exit if PC2 finishes in this epoch.
+        canCancel = extendedModes && manual && owned && changing && current == .off &&
+            pending != nil && pending != .off && !enabled && h.RETURNING == false &&
+            !s.recording && h.RECORD_RUNNING == false && !s.following && !h.START
         if changing { selectionHint = nil }
         else if s.recording || h.RECORD_RUNNING == true { selectionHint = "请先结束录制" }
-        else if !s.ready || !h.READY { selectionHint = "等待 PC2 确认机载反馈" }
+        else if h.RETURNING == true { selectionHint = "请等待回位结束" }
         else if h.MOVING == true { selectionHint = "请等待机器人停稳" }
-        else if canTakeOver { selectionHint = "可由头显接管" }
-        else if !owned && current != .off { selectionHint = "其他控制端占用中" }
+        else if h.HOME_SAVING == true { selectionHint = "正在保存回位姿态" }
+        else if !ready { selectionHint = "等待模式就绪" }
+        else if manual && !transferable { selectionHint = "请更新 PC2 以启用四模式切换" }
+        else if canTakeOver { selectionHint = "可接管" }
+        else if !owned && current != .off { selectionHint = "等待接管条件" }
+        else if !extendedModes { selectionHint = "旧版 PC2 仅支持两种模式" }
         else { selectionHint = nil }
         canEnableHead = idle && !armsOnly && h.manualVision && current == .mobile && h.TRACKING_FRESH &&
             h.TRACKING_HOLD != true && h.TRACKING_RECOVERY != true && s.following && h.START && s.ready && h.READY
@@ -1198,8 +1264,10 @@ struct VisionMotion {
     // The mode is off during entry. A release or an inconsistent heartbeat
     // must never count as a grant of the requested session.
     func confirms(_ target: Mode) -> Bool {
-        guard manual && ownsMode else { return false }
-        return switching ? mode == .off && pending == target : mode == target && pending == nil
+        if target == .off { return extendedModes && standby && !switching && pending == nil && ready }
+        guard manual && ownsMode, extendedModes || target == .upper || target == .mobile else { return false }
+        if switching && mode == .off { return pending == target }
+        return (!switching || smoothing) && mode == target && pending == nil
     }
 
     // Use only the generation observed on this endpoint. In particular,
@@ -1211,13 +1279,17 @@ struct VisionMotion {
 
     func confirmation(_ action: Action, now: Double, renewOwned: Bool = false) -> Confirmation? {
         guard now < expires - 0.25 else { return nil }
-        let sameMode = (action == .upper && mode == .upper) || (action == .mobile && mode == .mobile)
+        let sameMode = action != .cancelMode && action.target == mode
         let renew = sameMode && ownsMode && renewOwned
         switch action {
-        case .upper, .mobile: guard canSwitch && (canTakeOver || !sameMode || renew) else { return nil }
+        case .cancelMode: guard canCancel else { return nil }
+        case .off: guard extendedModes && manual && ownsMode && canSwitch else { return nil }
+        case .upper, .mobile, .full, .sport:
+            guard extendedModes || action == .upper || action == .mobile,
+                  canSwitch && (canTakeOver || !sameMode || renew) else { return nil }
         case .headOn: guard canEnableHead else { return nil }
         }
-        return Confirmation(action: action, identity: identity, mode: mode, takesOwnership: canTakeOver,
+        return Confirmation(action: action, identity: identity, mode: mode, pending: pending, takesOwnership: canTakeOver,
                             renewsOwnership: renew)
     }
 
@@ -1233,14 +1305,16 @@ struct VisionMotion {
 struct VisionModeAttempt {
     let source: RuntimeIdentity
     let target: VisionMotion.Mode
+    let cancelling: VisionMotion.Mode?
     let sentAt: Double
     private(set) var observedEntry = false
     var nextEpoch: Int { source.epoch % VisionGate.maxID + 1 }
 
     init?(_ selection: VisionMotion.Confirmation, now: Double) {
-        guard selection.action != .headOn else { return nil }
+        guard let selected = selection.action.target else { return nil }
         source = selection.identity
-        target = selection.action == .upper ? .upper : .mobile
+        target = selected
+        cancelling = selection.action == .cancelMode ? selection.pending : nil
         sentAt = now
     }
 
@@ -1265,13 +1339,30 @@ struct VisionModeAttempt {
         let epoch = h.CONTROL_EPOCH
         // Neither a status preceding the command nor a previous failure in
         // that status is an acknowledgement of this request.
-        if epoch == source.epoch { return .waiting }
-        guard epoch == nextEpoch || epoch == nextEpoch % VisionGate.maxID + 1 else { return .unknown }
+        if epoch == source.epoch {
+            if let cancelling, let state, state.pending != cancelling {
+                return .interrupted("切换已结束，未执行取消。请核对当前模式。")
+            }
+            return .waiting
+        }
+        guard epoch == nextEpoch || (cancelling == nil && epoch == nextEpoch % VisionGate.maxID + 1)
+        else { return .unknown }
         if h.stopped || h.RESTART_PENDING == true {
             return .interrupted(h.MODE_ISSUE ?? h.stopNotice ?? "PC2 已停止控制或正在重启。")
         }
         if let issue = h.MODE_ISSUE?.trimmingCharacters(in: .whitespacesAndNewlines), !issue.isEmpty {
             return .interrupted(issue)
+        }
+        // A deliberate SDK release advances once when the lease is revoked
+        // and once when the vendor has taken back the arms. A direct low
+        // level exit advances once. An expiry is never an acknowledged exit.
+        if target == .off {
+            guard h.CONTROL_REASON == "manual_exit", h.VISION_OWNS_MODE == false,
+                  let state, state.extendedModes else { return .unknown }
+            if state.confirms(.off) { return .completed }
+            guard state.switching || h.CONTROL_PHASE == "vision" && state.mode == .off else { return .unknown }
+            observedEntry = true
+            return .entering("正在交还控制权，请保持支撑并等待待命确认。")
         }
         if epoch != nextEpoch {
             if h.CONTROL_PHASE == "vision", h.MANUAL_MODE == "off", h.VISION_OWNS_MODE == false {
@@ -1281,8 +1372,10 @@ struct VisionModeAttempt {
         }
         guard let state, state.isFresh(at: now) else { return .waiting }
         guard matches(state) else { return .unknown }
-        if !state.switching { return .completed }
+        if state.ready { return .completed }
         observedEntry = true
+        if state.smoothing { return .entering("正在平滑对齐关节，请等待停稳。") }
+        if !state.switching { return .entering("已接管「\(target.title)」，等待 PC2 确认模式就绪。") }
         switch h.MODE_PROGRESS ?? h.GAIT_REASON {
         case "hold_settling": return .entering("正在等待双臂持位稳定，请保持头显追踪。")
         case "handoff_wait_lease": return .entering("等待 PC2 确认本次切换的头姿数据。")
@@ -1301,9 +1394,27 @@ struct VisionModeAttempt {
 /// Only an explicit, local mode request may keep a headset-owned lease
 /// alive. A poll after a reconnect cannot start uploading head samples.
 struct VisionModeLease {
+    // PC2 expires manual control after 850 ms. Reserve time for the first
+    // actual pose of the confirmed generation. Never guess its epoch.
+    private static let grantWindow = 0.75
     private var requested: VisionModeAttempt?
     private var active: VisionModeAttempt?
+    private var preflight = false
     var hasActiveLease: Bool { active != nil }
+
+    // Expiry revokes every frame from the previous state. A pending request
+    // may still get its first, fresh grant in time. A transport failure or
+    // disconnect instead discards the whole lease, including the request.
+    mutating func expireStatus(now: Double) {
+        active = nil
+        preflight = false
+        if let request = requested, now >= request.sentAt + Self.grantWindow { requested = nil }
+    }
+
+    func awaitingGrant(now: Double) -> Bool {
+        guard let requested else { return false }
+        return now < requested.sentAt + Self.grantWindow
+    }
 
     // A direct change may complete before the first new pose arrives. A
     // subsequent lease loss is reported one epoch after the observed grant.
@@ -1316,27 +1427,34 @@ struct VisionModeLease {
     }
 
     mutating func request(_ confirmation: VisionMotion.Confirmation, now: Double) {
-        requested = VisionModeAttempt(confirmation, now: now)
+        requested = confirmation.action.target == .off ? nil : VisionModeAttempt(confirmation, now: now)
+        preflight = requested != nil
     }
 
     mutating func cancelRequest() { requested = nil }
 
     mutating func observe(_ status: VisionMotion?, now: Double, pollStarted: Double? = nil) {
+        if let pollStarted, let request = requested, pollStarted < request.sentAt { return }
         guard let status, status.isFresh(at: now) else { self = Self(); return }
         let id = status.identity
         if active?.matches(status) != true { active = nil }
         if let request = requested {
-            if let pollStarted, pollStarted < request.sentAt { return }
-            if now >= request.sentAt + 1.2 || request.source != id {
+            let onTime = awaitingGrant(now: now)
+            if !onTime || request.source != id {
                 requested = nil
-                if now < request.sentAt + 1.2 && request.matches(status) { active = request }
+                if onTime && request.matches(status) { active = request }
             }
         }
     }
 
+    func canCancel(_ status: VisionMotion?, now: Double) -> Bool {
+        guard let status, status.confirmation(.cancelMode, now: now) != nil else { return false }
+        return active?.matches(status) == true
+    }
+
     func permitsHeadOnly(_ status: VisionMotion?, now: Double) -> Bool {
         guard let status, !status.headFollow, status.isFresh(at: now) else { return false }
-        if let request = requested, request.source == status.identity, now < request.sentAt + 1.2 { return true }
+        if preflight && requested?.source == status.identity && awaitingGrant(now: now) { return true }
         return active?.matches(status) == true
     }
 }

@@ -493,20 +493,29 @@ private struct VisionMotionControls: View {
                     }
                     .fixedSize()
                 } else {
-                    Label(modeText, systemImage: "figure.stand")
-                        .fontWeight(.medium)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label(modeText, systemImage: "figure.stand").fontWeight(.medium)
+                        if !model.showsFollowToolbar, let hint = model.movement?.selectionHint {
+                            Text(hint).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
                     Spacer(minLength: 0)
                     if model.showsFollowToolbar && model.movement?.mode == .mobile {
                         if model.movement?.armsOnly != true {
                             Text("开启后，走动和转头会带动机器人。").font(.caption).foregroundStyle(.secondary)
                             choice(.headOn, "跟随移动…")
                         }
+                    } else if model.movement?.pending != nil && model.movement?.ownsMode == true &&
+                                model.movement?.extendedModes == true {
+                        choice(.cancelMode, "取消切换…")
                     } else if !model.showsFollowToolbar {
-                        if let hint = model.movement?.selectionHint {
-                            Text(hint).font(.caption).foregroundStyle(.secondary)
-                        }
                         choice(.upper, "仅上肢")
                         choice(.mobile, "站立 + 上肢")
+                        if model.movement?.extendedModes == true {
+                            choice(.full, "全身")
+                            choice(.sport, "原厂步态")
+                            choice(.off, "待命")
+                        }
                     }
                 }
             }
@@ -529,7 +538,8 @@ private struct VisionMotionControls: View {
 
     private func choice(_ action: VisionMotion.Action, _ title: String) -> some View {
         let selection = model.movementConfirmation(action)
-        let prefix = selection?.renewsOwnership == true ? "恢复" : selection?.takesOwnership == true ? "接管" : ""
+        let same = selection?.mode == action.target
+        let prefix = selection?.renewsOwnership == true ? "恢复" : same && selection?.takesOwnership == true ? "接管" : ""
         return Button(prefix + title) { confirmation = selection }
             .fixedSize()
             .disabled(selection == nil)
@@ -537,22 +547,30 @@ private struct VisionMotionControls: View {
 
     private var modeText: String {
         guard let state = model.movement else { return "等待 PC2 提供模式状态" }
+        if state.smoothing { return "关节平滑对齐中" }
         if state.switching { return state.pending.map { "切换中 · " + $0.title } ?? "切换中" }
+        if !state.ready && state.ownsMode { return "初始化中 · " + state.mode.title }
         return (state.ownsMode ? "头显控制 · " : "当前模式 · ") + state.mode.title
     }
 
     private func confirmTitle(_ selection: VisionMotion.Confirmation) -> String {
         if selection.action == .headOn { return "确认跟随移动" }
+        if selection.action == .cancelMode { return "确认取消切换" }
+        if selection.action == .off { return "确认退出" }
         if selection.renewsOwnership { return "确认恢复" }
         return selection.takesOwnership ? "确认接管" : "确认切换"
     }
 
     private func warning(_ selection: VisionMotion.Confirmation) -> String {
-        let owner = selection.renewsOwnership ? "将重新申请当前模式，之后需手动准备双手。" :
+        let owner = selection.renewsOwnership ? "将重新申请当前模式。" :
             selection.takesOwnership ? "控制权将从原控制端转交头显。" : ""
         switch selection.action {
         case .upper: return owner + "仅上肢。请确认机器人静止，机身和四肢有独立支撑，人员已远离。"
         case .mobile: return owner + "站立 + 上肢可能解除低层持位并主动站起。请确认双脚平稳着地，已做好防倒保护并清场。跟随移动需另行开启。"
+        case .full: return owner + "全身低层控制会退出原厂平衡。请确认已可靠悬吊、四肢静止、人员远离，现场急停可用。头显仅跟随上肢。"
+        case .sport: return owner + "原厂步态可能主动站起并接管全身。请确认双脚平稳着地、有防倒支撑、现场已清空。此模式不支持双臂跟随。"
+        case .cancelMode: return "将取消进入「\(selection.pending?.title ?? "新模式")」。原厂控制器可能仍在切换，请保持可靠支撑并等待停稳。若已完成切换，将维持当前模式。"
+        case .off: return "将退出「\(selection.mode.title)」并交还控制权，双臂可能回到接管前姿态。请确认机器人停稳且有可靠支撑、人员已远离，现场急停可用。"
         case .headOn: return "机器人将随头显平移和转向。请先站稳并面向前方，确认双方路径畅通、现场急停可用。"
         }
     }

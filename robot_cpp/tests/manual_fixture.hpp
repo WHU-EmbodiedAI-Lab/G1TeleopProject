@@ -11,10 +11,10 @@ struct ManualRig {
         GaitState state;
         int stops = 0, moves = 0, jogs = 0, renewals = 0;
         int transitions = 0;
-        bool allow_transition = false;
+        bool allow_transition = false, allow_low_transition = false;
         bool transition(bool regular, int initial_fsm) override {
             ++transitions;
-            if (!allow_transition || !regular || initial_fsm != -1)
+            if (regular ? (!allow_transition || initial_fsm != -1) : (!allow_low_transition || initial_fsm != 501))
                 return false;
             state.switching = true;
             return true;

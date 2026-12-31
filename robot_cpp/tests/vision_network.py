@@ -2,7 +2,7 @@
 import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 import hashlib
 import http.client
 import json
@@ -53,6 +53,24 @@ def check_camera_route(port, camera, token, tls, expected=101):
         check(status == expected, f"expected {expected} for {camera} camera, got {status}")
 
 
+@contextmanager
+def tracking_peer(info, tls, *, busy=False):
+    # A second legacy Vuer client has no compact-hands header. It must receive
+    # only "busy" if the first peer is driving, never a pong or a pose slot.
+    headers = {"Connection": "Upgrade", "Upgrade": "websocket", "Sec-WebSocket-Version": "13",
+               "Sec-WebSocket-Key": base64.b64encode(secrets.token_bytes(16)).decode("ascii")}
+    with closing(http.client.HTTPSConnection("127.0.0.1", info["vuer_port"], context=tls, timeout=2)) as ws:
+        ws.request("GET", "/", headers=headers)
+        with ws.getresponse() as response:
+            check(response.status == 101, "Vuer upgrade failed")
+            if busy:
+                check(response.fp.read(6) == b"\x81\x04busy", "second Vuer client displaced active peer")
+            else:
+                ws.sock.sendall(b"\x89\x80" + secrets.token_bytes(4))  # masked, empty ping
+                check(response.fp.read(2) == b"\x8a\x00", "idle Vuer reconnect did not receive pong")
+            yield
+
+
 def run(info, executable, independent, home, handoff, head_home):
     folder = info["dir"]
     mac = (folder / "mac.token").read_text().strip()
@@ -96,6 +114,11 @@ def run(info, executable, independent, home, handoff, head_home):
             while not stop.wait(.025):
                 current = request(info["port"], "/v1/status", token=mac)
                 if current["vision_following"] and current["runtime_ready"]:
+                    with tracking_peer(info, tls, busy=True):
+                        hb = request(info["launcher_port"], "/state")["hb"]
+                        check(hb["TRACKING_BUSY_REJECTIONS"] == 1 and hb["TRACKING_REPLACEMENTS"] == 0
+                              and hb["TRACKING_REPLACEMENT_STOPS"] == 0 and hb["START"] and not hb["LOCKED"]
+                              and hb["CONTROL_EPOCH"] == current["epoch"], "busy probe changed controller")
                     request(info["port"], "/v1/mac/supervise", token=mac, expected=403,
                             data={"supervisor": supervisor, "epoch": current["epoch"]})
                     monitored = request(info["port"], "/v1/status", token=mac)
@@ -142,6 +165,17 @@ def run(info, executable, independent, home, handoff, head_home):
                   "Vision power not visible in the Mac role")
             check(state.get("mode") == "vision" and not state.get("vision_following"),
                   "pause did not preserve authority")
+            if independent:
+                # The original client has exited. A new idle socket can now
+                # connect, and an ordinary idle replacement still works.
+                with tracking_peer(info, tls):
+                    before = request(info["launcher_port"], "/state")["hb"]
+                    with tracking_peer(info, tls):
+                        after = request(info["launcher_port"], "/state")["hb"]
+                        check(after["TRACKING_REPLACEMENTS"] == before["TRACKING_REPLACEMENTS"] + 1
+                              and after["TRACKING_BUSY_REJECTIONS"] == 1 and not after["LOCKED"]
+                              and after["TRACKING_REPLACEMENT_STOPS"] == 0, "idle reconnect failed")
+                print("Concurrent Vuer connection refused during follow. Idle reconnect and replacement passed.")
             check(state["home_available"] == home, "unexpected startup pose availability")
             if home:
                 check(state["hold_confirmed"] and state["q"] == start_pose, "wrong final home pose")

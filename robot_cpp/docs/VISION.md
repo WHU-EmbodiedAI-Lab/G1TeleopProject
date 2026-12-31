@@ -14,13 +14,15 @@
 
 头显 1.9.4 在手动上肢模式下读取 `FINGER_FAULT_MASK`、`VISION_START_CODE`（诊断码）、`VISION_START_ISSUE`（提示）和 `VISION_ARMS_ONLY`。手桥已确认发出故障轴停止指令、控制权和静止条件均满足后，头显可显式请求 `GET /cmd?c=CMD_START_ARMS.E.S`。普通开始与仅双臂开始互不替代，PC2 在处理命令时再次校验。E/S 的来源与普通开始一致。新鲜头姿和双手追踪的最大年龄为 150 毫秒。收到成功回执后仍须检查 `START` 与 `VISION_TARGET_FRESH`，后者仅表示手动跟随最近 150 毫秒内收到有效解算目标。详见[手指反馈异常](ASSISTED.md#手指反馈异常)。
 
-配对头显可通过 HTTP 8099 的空请求体 POST 调用 `/cmd?c=CMD_UPPER.E.S`、`CMD_MOBILE.E.S`、`CMD_HEAD_ON.E.S` 和 `CMD_HEAD_OFF`。E/S 来自新鲜状态的代次和样本号。关闭跟随移动无需等待新样本。服务拒绝由头显选择其余模式。切换时要求现场确认和有效头姿。参见[四种模式](ASSISTED.md)。
+配对头显通过 HTTP 8099 发送空正文的 `POST /cmd?c=命令.E.S`，E/S 为新鲜的控制代次与样本号。模式选择使用 `CMD_UPPER`、`CMD_MOBILE`、`CMD_FULL`、`CMD_SPORT`。后两项与退出 `CMD_OFF`、取消进行中的切换 `CMD_CANCEL_MODE` 需要 `MODE_CONTROL_V2=true`。客户端先按[四种模式](ASSISTED.md)确认支撑、地面和现场条件。所有模式请求需要有效头姿。跟随移动用 `CMD_HEAD_ON.E.S` 开启，用不带样本号的 `CMD_HEAD_OFF` 停止。
 
-默认配置允许头显在待命时自行选择模式。已有其他控制端持有 `upper` 或 `mobile` 时，只有 `VISION_CAN_TAKEOVER=true` 才可确认接管。服务器收到请求时会再次核对会话、动作、稳定时间和反馈。接管会更新代次，切换和保活不依赖 Mac。心跳中 `MOVING` 表示机载正在执行移动，旧服务缺少交接字段时不应显示跨端接管。
+默认配置允许头显在待命时自行选择模式。其他端持有手动模式时，只有 `VISION_CAN_TAKEOVER=true` 才可确认接管。服务端再次检查会话、动作、静止时间和反馈。手动会话下，`CMD_START` 和 `CMD_START_ARMS` 都要求头显已经持有模式。成功接管会更新代次，原控制端的保活失效。只有当前持有者能普通退出或取消尚未完成的切换。取消请求迟到会被拒绝。已经发给原厂的操作仍需等待实际状态确认。软件急停仍可跨端执行。
 
-`/state` 的心跳提供 `MANUAL_MODE`、`PENDING_MODE`、`MODE_SWITCHING`、`CAN_VISION`、`VISION_OWNS_MODE` 与 `HEAD_FOLLOW`。手动会话下开始或暂停上肢跟随不改变原所有者的代次，旧样本不能在暂停后再次启动。头显只在确认机载进程和新代次后，随普通 `CAMERA_MOVE` 发送成对的 `manual_runtime` 与 `manual_epoch`，时间戳为单调毫秒。旧包不能续约新模式，回位包与普通手动包互斥。只允许头显为自己建立的模式续约。切换到其他跟踪连接会终止头显拥有的会话。
+头显 1.10.0 只在明确申请后接受同一进程的新代次授权。首次确认窗口为 750 毫秒，PC2 保活期限为 850 毫秒。收到授权后用普通 `CAMERA_MOVE` 同时发送 `manual_runtime` 与 `manual_epoch`，时间戳为单调毫秒。切换和对齐中也要续约。旧轮询不得清除新申请，旧包不能续约新模式，断线不自动恢复。会话暂停不会转交所有权。
 
-切换响应中的 `ok` 表示请求是否受理。立即拒绝时返回 `reason` 与中文 `msg`。受理后查看 `MODE_PROGRESS`，包括心跳等待 `handoff_wait_lease`、双臂稳定等待 `hold_settling` 和站立确认等步骤。若交接中止，查看 `CONTROL_REASON`、`GAIT_REASON` 和可显示的 `MODE_ISSUE`。成功时 `MODE_ISSUE` 为空。客户端使用新代次的实际模式和归属核对结果。
+`VISION_OWNS_MODE` 表示归属，`MANUAL_READY` 表示模式就绪，`CAN_VISION` 另行判断上肢可用性。`PENDING_MODE` 是硬件切换目标，`MODE_SWITCHING` 包括平滑对齐，`INITIALIZING` 还覆盖 SDK 权重变化。正常退出要核对 `CONTROL_REASON=manual_exit`、模式为 `off`、无持有者及切换已结束。SDK 主动退出可能更新两次代次。
+
+切换响应中的 `ok` 表示请求是否受理。立即拒绝时返回 `reason` 与中文 `msg`。受理后查看 `MODE_PROGRESS`，包括心跳等待 `handoff_wait_lease`、关节平滑对齐 `handoff_smoothing`、双臂稳定等待 `hold_settling` 和站立确认等步骤。若交接中止，查看 `CONTROL_REASON`、`GAIT_REASON` 和可显示的 `MODE_ISSUE`。成功时 `MODE_ISSUE` 为空。客户端使用新代次的实际模式和归属核对结果。
 
 ## 重启 PC2 服务
 
@@ -30,8 +32,8 @@ PC2 正在运行且由匹配的 systemd 单元托管时才提供新接口。服�
 
 ## 宿主约定
 
-- 8012 只保留最新的已授权动捕连接。新连接通过地址校验并成功升级 WebSocket 后，PC2 清空旧手部和头部数据，关闭旧套接字。先到但握手较晚完成的连接不能反抢。旧会话正在跟随或回位时会触发软件急停，旧帧和旧指令失效。普通待命重连不会启动双臂，独立 API 动作不因空闲头显重连而被抢占。相机连接与状态查询不参与动捕交接。
-- 机载诊断心跳的 `TRACKING_REPLACEMENTS` 和 `TRACKING_REPLACEMENT_STOPS` 分别累计动捕连接替换次数和因此发生的跟随或回位中止次数。
+- 8012 同时只接纳一条动捕连接。原连接处于跟随、回位或头显持有手动模式时，即使已暂停跟随，新连接也仅收到 `busy` 随即关闭。原连接、姿态缓存和控制代次保持不变。原连接已断开时仍按原有断链保护处理，重连不会自动启动跟随。空闲时允许新连接通过地址校验并成功升级 WebSocket 后替换旧连接，同时清空旧姿态。握手较晚完成的旧连接不能反抢。相机、状态查询与独立 API 动作不受空闲动捕重连影响。
+- 完整的 `/state` 心跳和机载诊断心跳都提供累计计数。`TRACKING_BUSY_REJECTIONS` 记录受控期间被拒的连接，`TRACKING_REPLACEMENTS` 记录实际替换，`TRACKING_REPLACEMENT_STOPS` 记录受控期间因强制换流触发的软件急停。
 - 新版 Swift 在 8012 握手请求中发送 `X-G1-Hands: xyz32-v1`。当前连接收到相同的确认才使用紧凑格式。每手 16 个腕部矩阵分量加 24 组 XYZ，共 88 个数。没有确认、重连尚未完成或开启手指旋转时保留原 400 个数。MessagePack 中的位姿仍为 float32，两手必须使用相同格式。
 - `parse_vuer` 将两种报文统一为原始布局。每手 25×16 个列主序 OpenXR 数字，米制，腕部保留完整位姿，其余关节可用整数 0 占位，只读各自的第 12–14 项平移。手部状态由 `leftState`、`rightState` 提供。头部矩阵在 `value.camera.matrix`。电机控制以服务端接收时刻判断时效，单独的头部事件不能续期手部追踪。运行时先检查头、腕、手部几何和时效，再更新追踪状态。
 - `vision_route` 接收原始请求路径、实际对端 IPv4、HTTP 头、仲裁快照、上下文和两个回调。HTTP 层保留原始查询串，拒绝重复头和实际请求体。头显 IP 使用 `context.vision_ip`，诊断端用 `monitor_ip`。诊断端只返回简化快照，本机只读。无地址配置时不会通过缺省地址给局域网客户端授权。沿用原系统的 Bonjour 服务广播 `_g1teleop._tcp` 的 8099 端口和 `path=/state`。

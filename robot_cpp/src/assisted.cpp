@@ -1,5 +1,6 @@
 #include "g1/deepseek.hpp"
 #include "g1/device.hpp"
+#include "g1/vision.hpp"
 
 namespace g1 {
 namespace {
@@ -13,16 +14,12 @@ const char *Control::headset_blocker(double t, const GaitState &g) const {
     const auto &m = *manual_;
     if (m.vla || m.positioning)
         return "controller_busy";
-    // A Start may join an idle manual session, never cancel a live goal.
     // Recheck inside the writer lock even if an earlier heartbeat allowed it.
     if (!m.vision) {
-        if (m.ai_busy() || m.jog_open || std::isfinite(m.arm_deadline))
+        if (!manual_motion_idle())
             return "controller_busy";
         if (g.moving || g.jogging || (!g.low && !g.still))
             return "not_stationary";
-        for (int id = m.mode == "full" ? 0 : 15; id < (m.fingers ? 41 : 29); ++id)
-            if (std::abs(m.cursor[id] - m.goal[id]) > 1.e-6)
-                return "controller_busy";
     }
     if (!measured_hands_ || !fresh(t, hand_feedback_at_, .15))
         return "hand_feedback_expired";
@@ -36,7 +33,9 @@ const char *Control::headset_blocker(double t, const GaitState &g) const {
         if (m.vision && (m.ai_busy() || m.jog_open || g.moving || g.jogging || (!g.low && !g.still)))
             return "not_stationary";
     }
-    return nullptr;
+    // Starting or streaming on a Mac lease would leave following dependent
+    // on the other device's keepalive. Require an explicit selection first.
+    return m.headset_owner ? nullptr : "takeover_required";
 }
 
 bool Control::headset_available(double t) const {
@@ -80,30 +79,44 @@ bool Control::headset_command(const std::string &verb, Id e, Id sample, double t
         return false;
     };
     if (verb == "CMD_HEAD_OFF") {
+        // The unscoped safety stop remains available. A scoped stop from an
+        // older session must not interrupt a subsequent head-follow grant.
+        if (e && e != epoch_)
+            return reject("stale_epoch");
         stop_head();
         return true;
     }
-    const bool select = verb == "CMD_UPPER" || verb == "CMD_MOBILE";
+    const auto selected = headset_mode(verb);
     if (!reading || !fresh(t, reading->body.stamp, .1))
         return reject("feedback_unavailable");
     if (!fresh(t, camera_stamp_, .15))
         return reject("camera_stale");
     if (!e || e != epoch_ || (manual_ && sample <= manual_->vision_barrier))
         return reject("stale_epoch");
-    if (select) {
-        // An explicit mode choice can transfer an idle upper-body session.
-        // Tracking and ordinary start packets can never request that transfer.
+    if (selected) {
+        if (!independent_)
+            return reject("manual_unavailable");
+        const bool cancel = verb == "CMD_CANCEL_MODE";
+        const bool off = verb == "CMD_OFF" || cancel;
+        if (off && (!manual_ || !manual_->headset_owner || manual_->releasing))
+            return reject("owner_required");
+        if (off && !cancel && manual_->entering)
+            return reject("switching");
         if (!manual_ && mode_ != "vision")
             return reject("controller_busy");
         if (manual_ && !manual_->camera_ms)
             return reject("camera_stale");
+        // The paired client issues a scoped POST only after the operator
+        // confirms support and, for the vendor gait, contact with the floor.
         Json fields{{"client", std::string(32, '0')}, {"runtime_id", runtime_}, {"epoch", e},
                     {"sample", sample}, {"supported", true}, {"direct", true},
-                    {"mode", verb == "CMD_UPPER" ? "upper" : "mobile"}, {"grounded", verb == "CMD_MOBILE"}};
+                    {"mode", selected}, {"grounded", verb == "CMD_MOBILE" || verb == "CMD_SPORT"}};
         if (manual_ && !manual_->headset_owner)
             fields["takeover"] = true;
+        if (cancel)
+            fields["cancel_pending"] = true;
         const auto reply = manual("manual_mode", fields, t, device, reading, std::nullopt, true);
-        if (reply.first != 200 || !manual_)
+        if (reply.first != 200 || (!off && !manual_))
             return reject(reply.second.value("error", "controller_busy"));
         return true;
     }
@@ -158,9 +171,16 @@ bool Control::headset_command(const std::string &verb, Id e, Id sample, double t
 
 // The runtime has checked camera geometry before taking its writer lock.
 bool Control::headset_frame(const Json &event, double received, double now) {
-    if (!fresh(now, received, .15) || received <= camera_stamp_) {
-        stop_head();
+    const auto invalid = [&] {
+        // A stale preview packet cannot invalidate the Mac's latest sample
+        // or continuously postpone an explicit idle takeover. If the headset
+        // actually owns the lease, preserve the fail-closed movement stop.
+        if (manual_ && manual_->headset_owner)
+            stop_head();
         return false;
+    };
+    if (!fresh(now, received, .15) || received <= camera_stamp_) {
+        return invalid();
     }
     if (!manual_ || manual_->releasing) {
         if (event.contains("manual_epoch"))
@@ -175,16 +195,14 @@ bool Control::headset_frame(const Json &event, double received, double now) {
         !event.contains("manual_runtime") || event.at("manual_runtime") != runtime_ ||
         !event.contains("ts") || !event.at("ts").is_number_integer() || event.at("ts") <= m.camera_ms ||
         event.at("ts") > max_id) {
-        stop_head();
-        return false;
+        return invalid();
     }
     const auto ms = event.at("ts").get<Id>();
     const double source = ms / 1000.;
     m.camera_offset = std::min(m.camera_offset, received - source);
     const double stamp = std::min(received, source + m.camera_offset);
     if (!fresh(now, stamp, .15)) {
-        stop_head();
-        return false;
+        return invalid();
     }
     m.camera_ms = ms;
     camera_stamp_ = stamp;

@@ -59,6 +59,8 @@ class VisionPower {
 };
 
 nlohmann::json vision_state(const nlohmann::json &status, const nlohmann::json &context);
+// Explicit, epoch-scoped POST requests only. Never infer a selection from tracking.
+const char *headset_mode(const std::string &verb);
 // Returns nullptr for normal states and unknown internal codes.
 const char *mode_message(const std::string &issue);
 // Canonical, explicitly confirmed POST only. Empty on malformed input.

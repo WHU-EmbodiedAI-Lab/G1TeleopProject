@@ -94,7 +94,7 @@ class Control {
   public:
     explicit Control(bool simulation, double now, Id epoch = 0, Id instance = 0, bool independent = true,
                      bool mac_stop_only = true);
-    Json status(double now);
+    Json status(double now, const Reading *latest = nullptr);
     Reply handle(const std::string &role, const std::string &action, const Json &body, double now,
                  double sample_fresh = api_sample_ttl, double target_fresh = api_target_ttl,
                  double offset_limit = .12);
@@ -173,6 +173,22 @@ class Control {
             bool blending = false;
         };
         std::optional<Handover> handover;
+        // Align once per axis between deliberate movements. The measured
+        // target is frozen on request, never updated by subsequent sag.
+        struct Alignment {
+            std::array<double, 29> origin{}, target{};
+            int first = 15;
+            double elapsed = 0;
+            bool started = false;
+        };
+        std::array<bool, 29> aligned{};
+        std::optional<Alignment> alignment;
+        Id aligned_at = 0;
+        bool cancelled_alignment = false;
+        // Preserve only an existing full-body writer's fixed leg/waist
+        // command while upper is read-only or a gait handoff is pending.
+        bool lower_hold = false;
+        bool handoff_active() const { return alignment.has_value(); }
         // Upper-body streams use the operator's existing writer. An SDK
         // locomotion-only mode must never acquire the arms implicitly.
         bool upper_mode() const { return mode == "upper" || mode == "mobile" || mode == "full"; }
@@ -229,6 +245,8 @@ class Control {
     bool finger_paused_vla_ = false;
     void isolate_fingers(std::uint16_t mask, std::optional<double> error);
     void advance_release(Manual &, double dt);
+    bool prepare_alignment(Manual &, const Reading &, double now) const;
+    void advance_alignment(Manual &, double dt);
     // Reclaim is explicit and must never double as emergency acknowledgement.
     bool emergency_latched_ = false;
     std::string last_manual_mode_;
@@ -243,7 +261,9 @@ class Control {
     bool paused_hold_ = false;
     std::string mode_progress(const GaitState &) const;
     bool manual_upper_ready(const GaitState &, double now) const;
-    bool mode_transfer_ready(const GaitState &, double now) const;
+    bool manual_sport_ready(const GaitState &, double now) const;
+    bool manual_motion_idle() const;
+    bool mode_transfer_ready(const GaitState &, double now, const Reading *latest) const;
     void abort_entry(double now, const std::string &reason);
     void cancel_upper_plan(bool hold = false);
     void leave_manual(double now, const char *reason);

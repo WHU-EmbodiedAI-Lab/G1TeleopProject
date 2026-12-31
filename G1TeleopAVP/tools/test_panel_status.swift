@@ -378,7 +378,18 @@ struct PanelStatusCheck {
     }
 
     static func checkMotionModes() throws {
+        var reads = RobotStatusReads()
+        let preCommand = reads.begin(1)
+        reads.invalidate()
+        precondition(!reads.current(preCommand) && reads.endpoint == nil)
+        let postCommand = reads.begin(1)
+        reads.finish(preCommand) // stale failure cannot clear the newer request
+        precondition(!reads.current(preCommand) && reads.current(postCommand) && reads.endpoint == 1)
+        reads.finish(postCommand)
+        precondition(reads.endpoint == nil)
+
         let capable: [String: Any] = [
+            "MODE_CONTROL_V2": true, "MANUAL_READY": true,
             "MANUAL_MODE": "off", "CAN_VISION": false, "VISION_OWNS_MODE": false,
             "MODE_SWITCHING": false, "HEAD_FOLLOW": false, "MAC_STOP_ONLY": true,
             "VISION_INDEPENDENT": true, "RUNTIME_ID": 10, "CAN_ESTOP": true,
@@ -397,6 +408,12 @@ struct PanelStatusCheck {
         precondition(legacy == nil)
         let idle = movement(try snap([:]))!
         precondition(idle.manualSession(revision: 1, now: 1.08) == nil)
+        let legacyPC2 = movement(try snap(["MODE_CONTROL_V2": NSNull(), "MANUAL_READY": NSNull()]))!
+        precondition(legacyPC2.confirmation(.upper, now: 1.08) != nil)
+        precondition(legacyPC2.confirmation(.mobile, now: 1.08) != nil)
+        for action in [VisionMotion.Action.sport, .full, .off] {
+            precondition(legacyPC2.confirmation(action, now: 1.08) == nil)
+        }
         let upper = idle.confirmation(.upper, now: 1.08)!
         let mobile = idle.confirmation(.mobile, now: 1.08)!
         let noMac = try snap(["MAC_ONLINE": false])
@@ -439,8 +456,33 @@ struct PanelStatusCheck {
         precondition(!lease.permitsHeadOnly(pending, now: 1.1))
         lease.request(mobile, now: 1.1)
         precondition(lease.permitsHeadOnly(idle, now: 1.11))
-        lease.observe(pending, now: 1.2)
+        lease.observe(nil, now: 1.15, pollStarted: 1.09)
+        lease.observe(pending, now: 1.2, pollStarted: 1.11)
         precondition(lease.permitsHeadOnly(pending, now: 1.21))
+        var expiredActive = lease
+        expiredActive.expireStatus(now: 1.61)
+        precondition(!expiredActive.hasActiveLease && !expiredActive.awaitingGrant(now: 1.61))
+        var inFlight = VisionModeLease()
+        inFlight.request(mobile, now: 1.1)
+        inFlight.expireStatus(now: 1.61)
+        precondition(inFlight.awaitingGrant(now: 1.61) && !inFlight.hasActiveLease)
+        let prior = movement(try snap([:]), startedAt: 1.62)!
+        inFlight.observe(prior, now: 1.67, pollStarted: 1.62)
+        precondition(!inFlight.permitsHeadOnly(prior, now: 1.67))
+        var disconnected = inFlight
+        disconnected.observe(nil, now: 1.68, pollStarted: 1.63)
+        let newGrant = movement(try snap(["CONTROL_PHASE": "manual", "CONTROL_EPOCH": 12,
+                                        "MANUAL_MODE": "mobile", "VISION_OWNS_MODE": true]), startedAt: 1.69)!
+        inFlight.observe(newGrant, now: 1.74, pollStarted: 1.69)
+        precondition(inFlight.permitsHeadOnly(newGrant, now: 1.75))
+        disconnected.observe(newGrant, now: 1.74, pollStarted: 1.69)
+        precondition(!disconnected.permitsHeadOnly(newGrant, now: 1.75))
+        var delayed = VisionModeLease()
+        delayed.request(mobile, now: 1.1)
+        let lateGrant = movement(try snap(["CONTROL_PHASE": "manual", "CONTROL_EPOCH": 12,
+                                         "MANUAL_MODE": "mobile", "VISION_OWNS_MODE": true]), startedAt: 1.8)!
+        delayed.observe(lateGrant, now: 1.86)
+        precondition(!delayed.hasActiveLease && !delayed.permitsHeadOnly(lateGrant, now: 1.87))
         let ownedHeartbeat = try snap(["CONTROL_PHASE": "manual", "MANUAL_MODE": "mobile",
                                        "VISION_OWNS_MODE": true, "CONTROL_EPOCH": 12])
         let owned = movement(ownedHeartbeat)!
@@ -461,7 +503,14 @@ struct PanelStatusCheck {
 
         // A stable external mode may be transferred only on the explicit
         // PC2 offer. Selection can target the same mode as the previous owner.
-        for name in ["upper", "mobile"] {
+        let modes: [VisionMotion.Action] = [.upper, .mobile, .sport, .full]
+        for action in modes {
+            let enter = idle.confirmation(action, now: 1.08)!
+            precondition(latest.path(enter, now: 1.1) == "/cmd?c=\(action.rawValue).11.9")
+        }
+        precondition(idle.confirmation(.off, now: 1.08) == nil)
+        for source in modes {
+            let name = source.target!.rawValue
             let fields: [String: Any] = [
                 "CONTROL_PHASE": "manual", "MANUAL_MODE": name, "VISION_CAN_TAKEOVER": true,
                 "MOVING": false, "MAC_ONLINE": false
@@ -469,6 +518,22 @@ struct PanelStatusCheck {
             let external = movement(try snap(fields))!
             let take = external.confirmation(.mobile, now: 1.08)!
             precondition(external.canTakeOver && take.takesOwnership)
+            precondition(external.confirmation(.off, now: 1.08) == nil)
+            let local = movement(try snap(fields.merging(["VISION_OWNS_MODE": true, "VISION_CAN_TAKEOVER": false]) { _, new in new }))!
+            precondition(local.confirmation(.off, now: 1.08) != nil)
+            for action in modes {
+                let takeover = external.confirmation(action, now: 1.08)!
+                precondition(takeover.takesOwnership)
+                precondition(external.path(takeover, now: 1.08) == "/cmd?c=\(action.rawValue).11.3")
+                precondition((local.confirmation(action, now: 1.08) == nil) == (action == source))
+                let outcome = movement(try snap(["CONTROL_PHASE": "manual", "MANUAL_MODE": action.target!.rawValue,
+                                                 "VISION_OWNS_MODE": true, "CONTROL_EPOCH": 12]))!
+                var cross = VisionModeLease()
+                cross.request(takeover, now: 1.08)
+                cross.observe(outcome, now: 1.15)
+                precondition(cross.permitsHeadOnly(outcome, now: 1.15))
+                precondition(outcome.manualSession(revision: 1, now: 1.15)?.epoch == 12)
+            }
             precondition(external.confirmation(.upper, now: 1.08)?.takesOwnership == true)
             precondition(external.path(take, now: 1.09) == "/cmd?c=CMD_MOBILE.11.3")
             precondition(external.manualSession(revision: 1, now: 1.1)?.epoch == 11)
@@ -481,7 +546,7 @@ struct PanelStatusCheck {
             precondition(!owned.canTakeOver)
             for denied: [String: Any] in [
                 ["VISION_CAN_TAKEOVER": false], ["VISION_CAN_TAKEOVER": NSNull()],
-                ["MANUAL_MODE": "sport"], ["MANUAL_MODE": "full"], ["CONTROL_PHASE": "api"],
+                ["MANUAL_READY": false], ["MANUAL_READY": NSNull()], ["CONTROL_PHASE": "api"],
                 ["MOVING": true], ["MODE_SWITCHING": true], ["LOCKED": true], ["HEAD_FOLLOW": true],
                 ["RECORD_RUNNING": true], ["RETURNING": true], ["VISION_INDEPENDENT": false]
             ] {
@@ -589,6 +654,55 @@ struct PanelStatusCheck {
         let entering: [String: Any] = ["CONTROL_PHASE": "manual", "PENDING_MODE": "mobile",
                                        "MODE_SWITCHING": true, "VISION_OWNS_MODE": true,
                                        "CONTROL_EPOCH": 12, "READY": false, "INITIALIZING": true]
+        for changes: [String: Any] in [
+            ["MODE_SWITCHING": true, "MODE_PROGRESS": "handoff_smoothing"],
+            ["MANUAL_READY": false], ["INITIALIZING": true], ["READY": false]
+        ] {
+            let fields = granted.merging(changes) { _, value in value }
+            guard case .entering = try result(fields) else { preconditionFailure("Premature ready") }
+            let status = movement(try snap(fields))!
+            var ramp = VisionModeLease()
+            ramp.request(switchToMobile, now: 1.1)
+            ramp.observe(status, now: 1.2)
+            precondition(ramp.permitsHeadOnly(status, now: 1.2))
+            precondition(status.confirmation(.off, now: 1.2) == nil)
+        }
+        attempt = VisionModeAttempt(switchToMobile, now: 1.1)!
+        // A cancel belongs to the pending entry, even if its completion
+        // would otherwise have exactly the same runtime and epoch.
+        let cancellable = movement(try snap(entering))!
+        let cancel = cancellable.confirmation(.cancelMode, now: 1.2)!
+        precondition(cancel.pending == .mobile && !cancel.renewsOwnership)
+        precondition(cancellable.path(cancel, now: 1.21) == "/cmd?c=CMD_CANCEL_MODE.12.3")
+        precondition(cancellable.confirmation(.off, now: 1.21) == nil)
+        precondition(owned.path(cancel, now: 1.21) == nil)
+        for conflict: [String: Any] in [
+            ["VISION_OWNS_MODE": false], ["MODE_CONTROL_V2": false], ["CONTROL_EPOCH": 13],
+            ["PENDING_MODE": "full"], ["PENDING_MODE": NSNull()], ["MANUAL_MODE": "mobile"],
+            ["MODE_SWITCHING": false], ["RECORD_RUNNING": true], ["RETURNING": true]
+        ] {
+            let invalid = movement(try snap(entering.merging(conflict) { _, v in v }))
+            precondition(invalid?.path(cancel, now: 1.21) == nil)
+        }
+        var cancellation = VisionModeLease()
+        precondition(!cancellation.canCancel(cancellable, now: 1.2))
+        cancellation.request(switchToMobile, now: 1.1)
+        cancellation.observe(cancellable, now: 1.2)
+        precondition(cancellation.canCancel(cancellable, now: 1.2))
+        cancellation.request(cancel, now: 1.2)
+        precondition(!cancellation.awaitingGrant(now: 1.2) && cancellation.permitsHeadOnly(cancellable, now: 1.2))
+        cancellation.observe(owned, now: 1.22)
+        precondition(!cancellation.canCancel(owned, now: 1.22) && cancellation.permitsHeadOnly(owned, now: 1.22))
+        attempt = VisionModeAttempt(cancel, now: 1.2)!
+        let lateCancel = try result(granted, at: 1.23)
+        guard case .interrupted = lateCancel else { preconditionFailure("Late cancellation treated as exit") }
+        let cancelledButSwitching = try result(["CONTROL_REASON": "manual_exit", "CONTROL_EPOCH": 13,
+                                                "MODE_SWITCHING": true], at: 1.24)
+        guard case .entering = cancelledButSwitching else { preconditionFailure("Wait for vendor release") }
+        let cancelled = try result(["CONTROL_REASON": "manual_exit", "CONTROL_EPOCH": 13], at: 1.25)
+        let wrongGeneration = try result(["CONTROL_REASON": "manual_exit", "CONTROL_EPOCH": 14], at: 1.25)
+        precondition(cancelled == .completed && wrongGeneration == .unknown)
+        attempt = VisionModeAttempt(switchToMobile, now: 1.1)!
         let priorIssue = try result(["MODE_ISSUE": "之前的请求未能切换"])
         let oldPoll = try result(granted, at: 1.09)
         let stalePoll = try result(granted, age: 0.7)
@@ -640,6 +754,20 @@ struct PanelStatusCheck {
                                       "CONTROL_EPOCH": 13, "CONTROL_PHASE": "manual"], at: 1.3)
         precondition(backToUpper == .completed)
 
+        let turnOff = owned.confirmation(.off, now: 1.2)!
+        precondition(owned.path(turnOff, now: 1.2) == "/cmd?c=CMD_OFF.12.3")
+        var exitLease = VisionModeLease()
+        exitLease.request(turnOff, now: 1.2)
+        precondition(!exitLease.permitsHeadOnly(owned, now: 1.21))
+        attempt = VisionModeAttempt(turnOff, now: 1.2)!
+        let releasing = try result(["CONTROL_PHASE": "manual", "CONTROL_EPOCH": 13, "MANUAL_MODE": "mobile",
+                                    "MODE_SWITCHING": true, "CONTROL_REASON": "manual_exit"], at: 1.3)
+        guard case .entering = releasing else { preconditionFailure("SDK release must wait") }
+        for epoch in [13, 14] {
+            let success = try result(["CONTROL_EPOCH": epoch, "CONTROL_REASON": "manual_exit"], at: 1.5)
+            let expiry = try result(["CONTROL_EPOCH": epoch, "CONTROL_REASON": "manual_expired"], at: 1.5)
+            precondition(success == .completed && expiry != .completed)
+        }
         for name in ["upper", "mobile", "full", "sport"] {
             // Even inconsistent permissions in a manual heartbeat cannot
             // enable any of the three independent vision return paths.
@@ -654,6 +782,9 @@ struct PanelStatusCheck {
             precondition(other.confirmation(.upper, now: 1.1) == nil && other.confirmation(.mobile, now: 1.1) == nil)
             var gate = VisionGate()
             observe(&gate, waiting)
+            precondition(!gate.prepare(now: 1.05, generation: 1))
+            data["VISION_OWNS_MODE"] = true
+            observe(&gate, try snap(data))
             if name == "sport" {
                 precondition(!gate.prepare(now: 1.05, generation: 1))
                 continue
@@ -676,8 +807,8 @@ struct PanelStatusCheck {
                 precondition(gate.requestReturnOnce(now: 1.07, hands: true, generation: 1, pose: pose) == nil)
             }
             let panel = movement(live)!
-            let borrowed = panel.manualSession(revision: 1, now: 1.1)!
-            precondition(borrowed.runtime == 10 && borrowed.epoch == 11)
+            let manual = panel.manualSession(revision: 1, now: 1.1)!
+            precondition(manual.runtime == 10 && manual.epoch == 11)
             let on = panel.confirmation(.headOn, now: 1.1)
             if name == "mobile" {
                 precondition(panel.path(on!, now: 1.1) == "/cmd?c=CMD_HEAD_ON.11.4")
