@@ -22,6 +22,7 @@ struct RobotSnapshot: Decodable {
     var error: String?
     var convertOK: Bool?
     let teleopPort: Bool
+    let monitorOnly: Bool
     let version: String?
     let hb: SupervisorHeartbeat?
     let hbAge: Double?
@@ -31,7 +32,9 @@ struct RobotSnapshot: Decodable {
     // invalidate the supervisor heartbeat or turn into a synthetic zero.
     let g1Battery: Int?
     var maintenanceLock: Bool { hb?.MAINTENANCE_LOCK == true }
-    private enum ExtraKeys: String, CodingKey { case G1_BATTERY, SERVICE_RESTART_MS }
+    private enum ExtraKeys: String, CodingKey {
+        case G1_BATTERY, SERVICE_RESTART_MS, G1_SUPERVISED, STOP, CONTROL_EPOCH
+    }
     enum CodingKeys: String, CodingKey {
         case proc, ready, following, paused, recording, error
         case rawDir = "raw_dir"
@@ -67,7 +70,11 @@ struct RobotSnapshot: Decodable {
         following = try c.decode(Bool.self, forKey: .following)
         paused = try c.decode(Bool.self, forKey: .paused)
         recording = try c.decode(Bool.self, forKey: .recording)
-        teleopPort = try c.decode(Bool.self, forKey: .teleopPort)
+        // The monitor route omits teleop_port and strips the control fields.
+        // Keep discovery strict for unrelated malformed responses.
+        monitorOnly = !c.contains(.teleopPort) && extras?.contains(.G1_SUPERVISED) == true &&
+            extras?.contains(.STOP) == true && extras?.contains(.CONTROL_EPOCH) == false
+        teleopPort = monitorOnly ? false : try c.decode(Bool.self, forKey: .teleopPort)
         version = try c.decodeIfPresent(String.self, forKey: .version)
         rawDir = (try? c.decode(String.self, forKey: .rawDir)) ?? ""
         datasetDir = (try? c.decode(String.self, forKey: .datasetDir)) ?? ""
@@ -108,7 +115,9 @@ struct RobotPanelStatus {
             takeover = false
             battery = nil
             tracking = nil
-            if s.proc != "running" || !s.teleopPort {
+            if s.monitorOnly {
+                unavailable = "PC2 仅返回监看状态，请核对头显 IP 和机载配对地址"
+            } else if s.proc != "running" || !s.teleopPort {
                 unavailable = "PC2 遥操服务未就绪"
             } else if s.hb?.G1_SUPERVISED != true {
                 unavailable = "缺少机载状态，请核对头显 IP 和机载配置"
@@ -354,16 +363,18 @@ struct RobotReply: Decodable {
     let ok: Bool?
     let msg: String?
     let homeRevision: Int?
+    let reason: String?
     var movementRejection: String? {
         guard ok == false else { return nil }
         if let detail = msg?.trimmingCharacters(in: .whitespacesAndNewlines),
            !detail.isEmpty && detail != "unavailable" {
             return detail
         }
+        if let reason, !reason.isEmpty { return "PC2 拒绝请求（\(reason)）" }
         return "PC2 未接受请求，请核对当前控制权和追踪状态。"
     }
     enum CodingKeys: String, CodingKey {
-        case ok, msg
+        case ok, msg, reason
         case homeRevision = "home_revision"
     }
 }
@@ -377,6 +388,7 @@ private final class LocalServiceDelegate: NSObject, URLSessionTaskDelegate {
 }
 
 struct RobotClient: Sendable {
+    enum AccessError: Error { case forbidden }
     static let session = URLSession(configuration: .ephemeral, delegate: LocalServiceDelegate(), delegateQueue: nil)
 
     // The stop request cannot wait behind a slow status, motion or recording request.
@@ -412,12 +424,32 @@ struct RobotClient: Sendable {
 
     private func request(_ path: String, method: String, timeout: TimeInterval, body: Data? = nil,
                          power: VisionPower? = nil) async throws -> Data {
-        let req = try makeRequest(path, method: method, timeout: timeout, body: body, power: power)
-        let (data, resp) = try await Self.session.data(for: req)
-        guard let http = resp as? HTTPURLResponse, http.statusCode == 200, data.count < 256 * 1024 else {
-            throw URLError(.badServerResponse)
+        #if os(visionOS)
+        let begin = ContinuousClock.now
+        let operation = TeleopDiagnostics.operation(path)
+        let poll = operation == "/state" || operation == "/health"
+        if !poll { TeleopDiagnostics.record("request", "\(method) \(operation)") }
+        #endif
+        do {
+            let req = try makeRequest(path, method: method, timeout: timeout, body: body, power: power)
+            let (data, resp) = try await Self.session.data(for: req)
+            let status = (resp as? HTTPURLResponse)?.statusCode
+            #if os(visionOS)
+            if !poll || status != 200 || data.count >= 256 * 1024 {
+                let reply = data.count < 256 * 1024 ? try? JSONDecoder().decode(RobotReply.self, from: data) : nil
+                let ok = reply?.ok.map { String($0) } ?? "-"
+                TeleopDiagnostics.record("response", "\(operation) HTTP=\(status ?? -1) bytes=\(data.count) elapsed=\(begin.duration(to: .now)) ok=\(ok) reason=\(TeleopDiagnostics.code(reply?.reason ?? reply?.msg))")
+            }
+            #endif
+            if status == 403 { throw AccessError.forbidden }
+            guard status == 200, data.count < 256 * 1024 else { throw URLError(.badServerResponse) }
+            return data
+        } catch {
+            #if os(visionOS)
+            TeleopDiagnostics.record("network", "\(operation) error=\((error as NSError).code) elapsed=\(begin.duration(to: .now))")
+            #endif
+            throw error
         }
-        return data
     }
 
     func emergencyStop() async -> RobotReply? {
@@ -429,9 +461,8 @@ struct RobotClient: Sendable {
 
     func setMotion(_ ticket: VisionMotion, confirmed: VisionMotion.Confirmation) async -> RobotReply? {
         guard !Task.isCancelled,
-              let path = ticket.path(confirmed, now: ProcessInfo.processInfo.systemUptime),
-              let data = try? await request(path, method: "POST", timeout: 0.7) else { return nil }
-        return try? JSONDecoder().decode(RobotReply.self, from: data)
+              let path = ticket.path(confirmed, now: ProcessInfo.processInfo.systemUptime) else { return nil }
+        return await motionReply(path, method: "POST", timeout: 0.7)
     }
 
     func stopHeadFollow() async -> RobotReply? {
@@ -453,9 +484,18 @@ struct RobotClient: Sendable {
     }
 
     func state(power: VisionPower? = nil) async -> RobotSnapshot? {
-        guard let data = try? await request("/state", method: "GET", timeout: 0.4, power: power)
-            else { return nil }
-        return try? JSONDecoder().decode(RobotSnapshot.self, from: data)
+        try? await readState(power: power)
+    }
+
+    func readState(power: VisionPower?) async throws -> RobotSnapshot {
+        let data = try await request("/state", method: "GET", timeout: 0.4, power: power)
+        do { return try JSONDecoder().decode(RobotSnapshot.self, from: data) }
+        catch {
+            #if os(visionOS)
+            TeleopDiagnostics.record("decode", "state failed bytes=\(data.count) error=\((error as NSError).code)")
+            #endif
+            throw error
+        }
     }
 
     func post(_ path: String, timeout: TimeInterval = 5) async -> RobotReply? {
@@ -466,8 +506,18 @@ struct RobotClient: Sendable {
 
     func command(_ command: FollowCommand) async -> RobotReply? {
         guard !Task.isCancelled else { return nil }
-        guard let data = try? await request(command.path, method: command.method, timeout: 0.4) else { return nil }
-        return try? JSONDecoder().decode(RobotReply.self, from: data)
+        return await motionReply(command.path, method: command.method, timeout: 0.4)
+    }
+
+    static let deniedMessage = "PC2 拒绝访问（HTTP 403），请核对头显 IP 和机载配对地址"
+
+    private func motionReply(_ path: String, method: String, timeout: TimeInterval) async -> RobotReply? {
+        do {
+            let data = try await request(path, method: method, timeout: timeout)
+            return try JSONDecoder().decode(RobotReply.self, from: data)
+        } catch AccessError.forbidden {
+            return RobotReply(ok: false, msg: Self.deniedMessage, homeRevision: nil, reason: "http_403")
+        } catch { return nil }
     }
 
     func resume(_ ticket: StandbyResume, pressed: RuntimeIdentity) async -> RobotReply? {
@@ -512,12 +562,32 @@ struct SupervisorHeartbeat: Decodable {
     let CONTROL_REASON, GAIT_REASON, MODE_ISSUE, MODE_PROGRESS: String?
     let CAN_VISION, HEAD_FOLLOW, MODE_SWITCHING, VISION_OWNS_MODE: Bool?
     let VISION_CAN_TAKEOVER, MOVING: Bool?
+    let FINGER_FAULT_MASK: Int?
+    let VISION_ARMS_ONLY: Bool?
+    let VISION_START_ISSUE, VISION_START_CODE: String?
+    let VISION_TARGET_FRESH: Bool?
+
+    var fingerIssue: String? {
+        guard let mask = FINGER_FAULT_MASK, mask != 0 else { return nil }
+        guard (1...4095).contains(mask) else { return "手指故障状态异常" }
+        let labels = ["拇指弯曲", "拇指辅助旋转", "食指", "中指", "无名指", "小指"]
+        let joints = (0..<12).filter { mask & (1 << $0) != 0 }.map { index in
+            (index < 6 ? "左" : "右") + labels[index % 6] + "（#\(29 + index)）"
+        }
+        return joints.joined(separator: "、") + (armsOnly ? "已隔离" : "报告异常")
+    }
+
+    var armsOnly: Bool {
+        VISION_ARMS_ONLY == true && VISION_OWNS_MODE == true && HEAD_FOLLOW == false && MOVING == false &&
+        (1...4095).contains(FINGER_FAULT_MASK ?? 0) && ["upper", "mobile"].contains(MANUAL_MODE ?? "")
+    }
 
     // The PC2 manual session retains its owner and epoch. Only the upper
     // limbs are delegated to the headset, never the legs or waist.
     var manualVision: Bool {
         CONTROL_PHASE == "manual" && CAN_VISION == true && MODE_SWITCHING == false &&
-        VISION_INDEPENDENT == true && ["upper", "mobile", "full"].contains(MANUAL_MODE ?? "")
+        VISION_INDEPENDENT == true && ["upper", "mobile", "full"].contains(MANUAL_MODE ?? "") &&
+        (((FINGER_FAULT_MASK ?? 0) == 0 && VISION_ARMS_ONLY != true) || armsOnly)
     }
     var visionSource: Bool { CONTROL_PHASE == "vision" || manualVision }
 
@@ -533,7 +603,8 @@ struct SupervisorHeartbeat: Decodable {
     var permitsVision: Bool {
         guard MODE_SWITCHING != true else { return false }
         if CONTROL_PHASE == "manual" { return manualVision }
-        guard MANUAL_MODE == nil || MANUAL_MODE == "off" else { return false }
+        guard (MANUAL_MODE == nil || MANUAL_MODE == "off"), (FINGER_FAULT_MASK ?? 0) == 0,
+              VISION_ARMS_ONLY != true else { return false }
         return independentVision || apiTakeover || (MAC_STOP_ONLY != true && MAC_ONLINE == true && CONTROL_PHASE == "vision")
     }
     var stopped: Bool {
@@ -560,7 +631,14 @@ struct SupervisorHeartbeat: Decodable {
     var connectionIssue: String? {
         if MODE_SWITCHING == true { return "模式切换中，请等待 PC2 就绪" }
         if CONTROL_PHASE == "manual", !manualVision {
-            return MANUAL_MODE == "sport" ? "全身运动控制由原厂步态接管，不能遥操上肢" : "请等待当前控制端释放上肢并确认就绪"
+            if MANUAL_MODE == "sport" { return "全身运动控制由原厂步态接管，不能遥操上肢" }
+            if let issue = VISION_START_ISSUE, !issue.isEmpty { return issue }
+            if let fingerIssue { return fingerIssue + "，等待 PC2 确认仅双臂跟随条件" }
+            if VISION_CAN_TAKEOVER == true { return "请在模式栏确认接管，再准备双手" }
+            return VISION_OWNS_MODE == true ? "头显已接管，等待 PC2 确认上肢就绪" : "请等待当前控制端释放上肢并确认就绪"
+        }
+        if CONTROL_PHASE != "manual", let fingerIssue {
+            return fingerIssue + "，请在停稳后选择「仅上肢」或「站立 + 上肢」并确认接管"
         }
         if CONTROL_PHASE == "api" && !apiTakeover { return "API 正在控制，头显跟随不可用" }
         if CONTROL_PHASE == "hold" { return "原位保持中，头显跟随不可用" }
@@ -616,12 +694,14 @@ enum ReturnPose: String, CaseIterable {
 
 enum FollowCommand: Equatable {
     case start(epoch: Int, sample: Int)
+    case startArms(epoch: Int, sample: Int)
     case pause
     case pauseHome(epoch: Int, sample: Int, pose: ReturnPose = .home)
 
     var wire: String {
         switch self {
         case .start(let epoch, let sample): return "CMD_START.\(epoch).\(sample)"
+        case .startArms(let epoch, let sample): return "CMD_START_ARMS.\(epoch).\(sample)"
         case .pause: return "CMD_PAUSE"
         case .pauseHome(let epoch, let sample, let pose): return "CMD_PAUSE_\(pose.rawValue).\(epoch).\(sample)"
         }
@@ -649,6 +729,20 @@ struct HandPairClock {
     }
 }
 
+/// A 250 ms tracking heartbeat is too old to authorize a manual start.
+struct StartUplink {
+    let connection: Int
+    let generation: Int
+    let left: Double
+    let right: Double
+    let head: Double
+
+    func valid(now: Double, connection: Int, generation: Int) -> Bool {
+        self.connection == connection && self.generation == generation &&
+        VisionGate.freshPair(left: left, right: right, now: now) && (0...0.150).contains(now - head)
+    }
+}
+
 struct VisionGate {
     struct ReturnHead {
         let runtime: Int
@@ -664,6 +758,7 @@ struct VisionGate {
     private var epoch = 0
     private var sample = 0
     private var firstSample = 0
+    private var manualRuntime: Int?
     private var eligibility = false
     private var serverFollowing = false
     private var serverReturning = false
@@ -689,6 +784,7 @@ struct VisionGate {
     private(set) var returnState: String?
     private(set) var returnOutcome: String?
     private var trackingFresh = false
+    private(set) var armsOnly = false
     private var supportsRecovery = false
     private var handGeneration = -1
     private var acknowledgeBefore = -Double.infinity
@@ -755,6 +851,12 @@ struct VisionGate {
         if let returnHead, returnHead.runtime != headRuntime { reset() }
         let prior = phase
         let previousEpoch = epoch
+        let incomingRuntime = hb.CONTROL_PHASE == "manual" ? hb.RUNTIME_ID : nil
+        if manualRuntime != incomingRuntime && armed { reset() }
+        manualRuntime = incomingRuntime
+        let wasArmsOnly = armsOnly
+        armsOnly = hb.manualVision && hb.armsOnly
+        if wasArmsOnly != armsOnly && armed { reset() }
         phase = hb.CONTROL_PHASE
         epoch = hb.CONTROL_EPOCH
         sample = hb.CONTROL_SAMPLE
@@ -874,12 +976,17 @@ struct VisionGate {
         return true
     }
 
-    mutating func requestOnce(now: Double, hands: Bool, generation: Int) -> FollowCommand? {
-        guard startable(now), permitFrames(now: now, hands: hands, generation: generation)
+    mutating func requestOnce(now: Double, hands: Bool, generation: Int, confirmArmsOnly: Bool = false) -> FollowCommand? {
+        guard confirmArmsOnly == armsOnly, startable(now), permitFrames(now: now, hands: hands, generation: generation)
             else { return nil }
         stage = .requesting
         acknowledgeBefore = now + 0.8
-        return .start(epoch: epoch, sample: sample)
+        return armsOnly ? .startArms(epoch: epoch, sample: sample) : .start(epoch: epoch, sample: sample)
+    }
+
+    func canSendStart(now: Double, ticketDeadline: Double) -> Bool {
+        stage == .requesting && now < ticketDeadline && now < acknowledgeBefore &&
+        available(now) && trackingFresh && !serverFollowing && !serverReturning
     }
 
     mutating func requestReturnOnce(now: Double, hands: Bool, generation: Int,
@@ -1012,7 +1119,7 @@ struct VisionMotion {
             switch self {
             case .off: return "待命"
             case .upper: return "仅上肢"
-            case .mobile: return "移动 + 上肢"
+            case .mobile: return "站立 + 上肢"
             case .full: return "全身控制"
             case .sport: return "全身运动控制"
             }
@@ -1030,6 +1137,7 @@ struct VisionMotion {
         let identity: RuntimeIdentity
         let mode: Mode
         let takesOwnership: Bool
+        let renewsOwnership: Bool
     }
 
     let identity: RuntimeIdentity
@@ -1037,6 +1145,9 @@ struct VisionMotion {
     let pending: Mode?
     let switching, ownsMode, headFollow, canTakeOver: Bool
     let selectionHint: String?
+    let armsOnly: Bool
+    let fingerNotice: String?
+    let targetFresh: Bool?
     private let canSwitch, canEnableHead, manual: Bool
     private let sample: Int
     private let expires: Double
@@ -1055,6 +1166,9 @@ struct VisionMotion {
         switching = changing
         ownsMode = owned
         headFollow = enabled
+        armsOnly = h.manualVision && h.armsOnly
+        fingerNotice = h.fingerIssue
+        targetFresh = h.VISION_TARGET_FRESH
         identity = RuntimeIdentity(endpointRevision: revision, runtimeID: runtime, epoch: h.CONTROL_EPOCH)
         sample = h.CONTROL_SAMPLE
         expires = panel.expires
@@ -1075,7 +1189,7 @@ struct VisionMotion {
         else if canTakeOver { selectionHint = "可由头显接管" }
         else if !owned && current != .off { selectionHint = "其他控制端占用中" }
         else { selectionHint = nil }
-        canEnableHead = idle && h.manualVision && current == .mobile && h.TRACKING_FRESH &&
+        canEnableHead = idle && !armsOnly && h.manualVision && current == .mobile && h.TRACKING_FRESH &&
             h.TRACKING_HOLD != true && h.TRACKING_RECOVERY != true && s.following && h.START && s.ready && h.READY
     }
 
@@ -1095,18 +1209,20 @@ struct VisionMotion {
         return (identity.runtimeID, identity.epoch)
     }
 
-    func confirmation(_ action: Action, now: Double) -> Confirmation? {
+    func confirmation(_ action: Action, now: Double, renewOwned: Bool = false) -> Confirmation? {
         guard now < expires - 0.25 else { return nil }
+        let sameMode = (action == .upper && mode == .upper) || (action == .mobile && mode == .mobile)
+        let renew = sameMode && ownsMode && renewOwned
         switch action {
-        case .upper: guard canSwitch && (canTakeOver || mode != .upper) else { return nil }
-        case .mobile: guard canSwitch && (canTakeOver || mode != .mobile) else { return nil }
+        case .upper, .mobile: guard canSwitch && (canTakeOver || !sameMode || renew) else { return nil }
         case .headOn: guard canEnableHead else { return nil }
         }
-        return Confirmation(action: action, identity: identity, mode: mode, takesOwnership: canTakeOver)
+        return Confirmation(action: action, identity: identity, mode: mode, takesOwnership: canTakeOver,
+                            renewsOwnership: renew)
     }
 
     func path(_ confirmed: Confirmation, now: Double) -> String? {
-        guard confirmed == confirmation(confirmed.action, now: now) else { return nil }
+        guard confirmed == confirmation(confirmed.action, now: now, renewOwned: confirmed.renewsOwnership) else { return nil }
         return "/cmd?c=\(confirmed.action.rawValue).\(identity.epoch).\(sample)"
     }
 }

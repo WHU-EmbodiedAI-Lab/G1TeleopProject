@@ -103,59 +103,56 @@ final class MotionSource {
     private(set) var startFailure: String?
 
     func start() async throws {
-        guard !isRunning, !starting else { return }
+        guard !isRunning else { return }
+        guard !starting, !Task.isCancelled else { throw CancellationError() }
+        stop()
         starting = true
-        defer { starting = false }
         startFailure = nil
-
-        // 重建一套全新的 session / provider（旧的已被 stop，不能复用）
-        session = ARKitSession()
-        handTracking = HandTrackingProvider()
-        worldTracking = WorldTrackingProvider()
-        leftCalibration = WristCalibration()
-        rightCalibration = WristCalibration()
-        leftKeypoints = nil
-        rightKeypoints = nil
-        leftPoses = nil
-        rightPoses = nil
-        lastLeftTimestamp = -1
-        lastRightTimestamp = -1
-
-        let auth = await session.requestAuthorization(for: [.handTracking, .worldSensing])
-        log("授权 hand=\(String(describing: auth[.handTracking])) world=\(String(describing: auth[.worldSensing]))")
-        if let hand = auth[.handTracking], hand != .allowed {
-            startFailure = "手部追踪权限未授予（\(hand)），请到 设置 > 隐私与安全 > 手部追踪 里打开"
-            log(startFailure!)
-            throw MotionError.notAuthorized(startFailure!)
+        let attempt = ARKitSession()
+        session = attempt
+        let hands = HandTrackingProvider()
+        let world = WorldTrackingProvider()
+        handTracking = hands
+        worldTracking = world
+        defer {
+            if session === attempt { starting = false }
         }
-
-        // 关键：两路解耦。
-        // 世界感知（头显位姿）在 .full 沉浸下可能拿不到授权或不受支持，
-        // 一旦把它和手部追踪塞进同一次 run()，它一失败就把动捕整体带崩 ——
-        // 表现就是机器人一帧都收不到。手部追踪失败才真的没法遥操。
-        do {
-            try await session.run([handTracking, worldTracking])
-            handTrackingReady = true
-            worldTrackingReady = true
-            log("ARKit 已启动：手部追踪 + 世界感知")
-        } catch {
-            log("world 一路失败（\(error.localizedDescription)），回退为仅手部追踪")
-            do {
-                if handTracking.state != .running {
-                    try await session.run([handTracking])
-                }
-                handTrackingReady = true
-                worldTrackingReady = false
-                log("ARKit 已启动：仅手部追踪（无头显位姿，手臂位移会少一层头→腰换算）")
-            } catch {
-                handTrackingReady = false
-                worldTrackingReady = false
-                startFailure = "手部追踪启动失败：\(error.localizedDescription)"
-                log(startFailure!)
-                throw MotionError.notAuthorized(startFailure!)
+        func checkAttempt() throws {
+            guard !Task.isCancelled, starting, session === attempt else {
+                attempt.stop()
+                throw CancellationError()
             }
         }
-
+        guard HandTrackingProvider.isSupported, WorldTrackingProvider.isSupported else {
+            let message = "当前环境不支持双手与头部联合追踪，无法开始遥操"
+            startFailure = message
+            log(message)
+            throw MotionError.notAuthorized(message)
+        }
+        let auth = await attempt.requestAuthorization(for: [.handTracking, .worldSensing])
+        try checkAttempt()
+        log("授权 hand=\(String(describing: auth[.handTracking])) world=\(String(describing: auth[.worldSensing]))")
+        if let hand = auth[.handTracking], hand != .allowed {
+            let message = "请在设置的「隐私与安全」中允许手部追踪，再重新进入沉浸空间"
+            startFailure = message
+            log(message)
+            throw MotionError.notAuthorized(message)
+        }
+        // A hand-only session cannot satisfy the PC2 camera timestamp check.
+        // On failure TeleopModel may start a separate viewer-only session.
+        do {
+            try await attempt.run([hands, world])
+        } catch {
+            try checkAttempt()
+            attempt.stop()
+            let message = "双手和头部追踪启动失败，请检查权限并重新进入沉浸空间。\(error.localizedDescription)"
+            startFailure = message
+            log(message)
+            throw MotionError.notAuthorized(message)
+        }
+        try checkAttempt()
+        handTrackingReady = true
+        worldTrackingReady = true
         isRunning = true
         observeHands()
         log("动捕就绪 running=\(isRunning) hands=\(handTrackingReady) world=\(worldTrackingReady)")
@@ -184,10 +181,13 @@ final class MotionSource {
 
     /// 打点到系统日志，真机上用 `devicectl --console` 或 Xcode 控制台都能看到
     private func log(_ text: String) {
+        TeleopDiagnostics.record("arkit", text)
         print("[G1][Motion] \(text)")
     }
 
     func stop() {
+        starting = false
+        firstAnchorIssue = nil
         isRunning = false
         anchorTask?.cancel()
         anchorTask = nil
@@ -207,6 +207,7 @@ final class MotionSource {
         lastLeftTimestamp = -1
         lastRightTimestamp = -1
         session.stop()
+        session = ARKitSession()
     }
 
     // Consume each anchor event once. A removal invalidates the active stream

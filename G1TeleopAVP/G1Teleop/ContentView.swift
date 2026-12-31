@@ -66,6 +66,8 @@ struct ContentView: View {
 
                 statsCard
 
+                card("诊断日志") { DiagnosticControls() }
+
                 #if !targetEnvironment(simulator)
                 footer
                 #endif
@@ -89,6 +91,7 @@ struct ContentView: View {
             if !immersed { model.windows.closeAll(dismissWindow) }
         }
         .onChange(of: phase, initial: true) { _, newPhase in
+            TeleopDiagnostics.record("window", "phase=\(newPhase)")
             if newPhase == .active { model.bonjour.start() }
             else { model.bonjour.stop() }
         }

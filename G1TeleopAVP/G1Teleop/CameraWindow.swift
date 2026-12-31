@@ -122,6 +122,7 @@ final class CameraFeed {
         } onStatus: { status in
             guard self.generation == id, !Task.isCancelled else { return }
             if !status.live { self.image = nil }
+            TeleopDiagnostics.record("camera", status.label)
             self.status = status
         }
         #endif

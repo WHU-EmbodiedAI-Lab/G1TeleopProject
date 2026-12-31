@@ -143,8 +143,12 @@ final class TeleopModel {
         didSet { if !isConnected { loseMovementStatus(); resetFollowIntent(reason: "动捕连接断开") } }
     }
     private(set) var uplinkInterruption: String?
-    var lastError: String?
-    var isImmersive = false
+    var lastError: String? {
+        didSet { if let lastError, lastError != oldValue { TeleopDiagnostics.record("error", lastError) } }
+    }
+    var isImmersive = false {
+        didSet { if oldValue != isImmersive { TeleopDiagnostics.record("space", "immersive=\(isImmersive)") } }
+    }
     var leavingVR = false
     var motionReady = false
 
@@ -175,8 +179,11 @@ final class TeleopModel {
             && !stopping && !savingHome
     }
     private var panelStatus: RobotPanelStatus?
+    private var statusReadIssue: String?
     private(set) var movement: VisionMotion?
-    private(set) var movementNotice: String?
+    private(set) var movementNotice: String? {
+        didSet { if let movementNotice, movementNotice != oldValue { TeleopDiagnostics.record("mode", movementNotice) } }
+    }
     private var modeLease = VisionModeLease()
     private var modeAttempt: VisionModeAttempt?
     var checkingMode: Bool { modeAttempt != nil }
@@ -185,7 +192,9 @@ final class TeleopModel {
     private var stoppingHead = false
     private var stopSequence = 0
     private var stopPressedAt: Double?
-    private(set) var stopNotice: String?
+    private(set) var stopNotice: String? {
+        didSet { if let stopNotice, stopNotice != oldValue { TeleopDiagnostics.record("stop", stopNotice) } }
+    }
     private(set) var supportsEmergencyStop: Bool?
     var stopping: Bool { stopPressedAt != nil }
     private var homeTicket: HomeCapture?
@@ -194,7 +203,9 @@ final class TeleopModel {
     private var supportsHomeCapture: Bool?
     private var loadedHomeRuntime: Int?
     private var homeStorageError = false
-    private(set) var captureNotice: String?
+    private(set) var captureNotice: String? {
+        didSet { if let captureNotice, captureNotice != oldValue { TeleopDiagnostics.record("home", captureNotice) } }
+    }
     var savingHome: Bool { pendingHome != nil || serverSavingHome }
     var homeIdentity: RuntimeIdentity? {
         guard let ticket = homeTicket, !savingHome, controlAvailable, gate.stage == .active,
@@ -232,7 +243,9 @@ final class TeleopModel {
     private var restartAttempt: RuntimeRestart.Attempt?
     private var supportsServiceRestart: Bool?
     private var serverRestarting = false
-    private(set) var restartNotice: String?
+    private(set) var restartNotice: String? {
+        didSet { if let restartNotice, restartNotice != oldValue { TeleopDiagnostics.record("restart", restartNotice) } }
+    }
     var restarting: Bool { restartAttempt != nil }
     var emergencyStopped: Bool { robotAvailable && panelStatus?.emergencyStopped(at: now) == true }
     var trackingNotice: String? { panelStatus?.trackingNotice(at: now) }
@@ -282,7 +295,9 @@ final class TeleopModel {
     var rawEpisodes = 0
     var lerobotEpisodes = 0
     /// 启动器返回的最近一条错误/提示
-    var robotMessage = ""
+    var robotMessage = "" {
+        didSet { if !robotMessage.isEmpty, robotMessage != oldValue { TeleopDiagnostics.record("notice", robotMessage) } }
+    }
     /// 界面上给用户看的落盘位置（录制写到哪）
     var datasetPathText: String {
         datasetDir.isEmpty ? "（连接启动器后显示）" : datasetDir
@@ -297,10 +312,24 @@ final class TeleopModel {
 
     // 统计累加器
     @ObservationIgnored private var sentCounter = 0
+    @ObservationIgnored private var previousDiagnostic = ""
+    @ObservationIgnored private var lastDiagnostic = 0.0
+    @ObservationIgnored private var lastStreamReport = 0.0
+    @ObservationIgnored private var headPackets = 0
+    @ObservationIgnored private var handPackets = 0
+    @ObservationIgnored private var missingHeads = 0
+    @ObservationIgnored private var epochSerial = 0
+    @ObservationIgnored private var lastDiagnosticEpoch: Int?
+    @ObservationIgnored private var lastDiagnosticRuntime: Int?
+    @ObservationIgnored private var runtimeSerial = 0
     @ObservationIgnored private var lastSentBytes = 0
     @ObservationIgnored private var lastFrames = (sent: 0, hand: 0)
 
     init() {
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"] as? String ?? "-"
+        let build = info?["CFBundleVersion"] as? String ?? "-"
+        TeleopDiagnostics.record("launch", "version=\(version) build=\(build) OS=\(ProcessInfo.processInfo.operatingSystemVersionString)")
         loadPreferences()
         cameras.onSettingsChange = { [weak self] in self?.savePreferences() }
         restoringPreferences = false
@@ -308,16 +337,20 @@ final class TeleopModel {
             guard let self else { return }
             switch state {
             case .idle:
+                TeleopDiagnostics.record("socket", "idle")
                 self.isConnected = false
                 self.connectionText = "未连接"
             case .connecting:
+                TeleopDiagnostics.record("socket", "connecting revision=\(self.client.connectionRevision)")
                 self.isConnected = false
                 self.connectionText = "连接中…"
             case .connected:
+                TeleopDiagnostics.record("socket", "connected revision=\(self.client.connectionRevision)")
                 self.isConnected = true
                 self.connectionText = "已连接"
                 self.lastError = nil
             case let .failed(reason):
+                TeleopDiagnostics.record("socket", "failed \(reason)")
                 if self.gate.armed { self.noteInterruption(reason) }
                 self.isConnected = false
                 self.connectionText = "连接失败"
@@ -405,6 +438,7 @@ final class TeleopModel {
     // MARK: 连接
 
     func connect() {
+        TeleopDiagnostics.record("action", "connect endpoint=\(endpointRevision) stage=\(gate.stage) revision=\(actionRevision)")
         let port = Int(portText.trimmingCharacters(in: .whitespaces)) ?? 8012
         lastError = nil
         client.connect(host: host, port: port)
@@ -420,6 +454,7 @@ final class TeleopModel {
     }
 
     func disconnect() {
+        TeleopDiagnostics.record("action", "disconnect stage=\(gate.stage) revision=\(actionRevision)")
         stopTeleop()
         tickTask?.cancel(); tickTask = nil
         statsTask?.cancel(); statsTask = nil
@@ -430,12 +465,19 @@ final class TeleopModel {
 
     // MARK: 遥操启停
 
+    @ObservationIgnored private var trackingStartup: UUID?
+
     func startTeleop() async {
-        guard !motion.isRunning else { return }
+        TeleopDiagnostics.record("action", "start capture targetHz=\(sendRateHz) stage=\(gate.stage) revision=\(actionRevision)")
+        guard !motion.isRunning, trackingStartup == nil, !Task.isCancelled else { return }
+        let startup = UUID()
+        trackingStartup = startup
+        defer { if trackingStartup == startup { trackingStartup = nil } }
         viewerUnavailable = false
         do {
             try await motion.start()
-            guard !Task.isCancelled else {
+            guard trackingStartup == startup else { return }
+            guard !Task.isCancelled, motion.isRunning, motion.handTrackingReady else {
                 motion.stop()
                 return
             }
@@ -444,22 +486,25 @@ final class TeleopModel {
             if isConnected { lastError = nil }
             print("[G1][Teleop] 动捕已启动，开始 \(sendRateHz) Hz 上行")
         } catch {
+            guard trackingStartup == startup else { return }
             motionReady = false
             guard !Task.isCancelled else { return }
             lastError = "动捕启动失败：\(error.localizedDescription)"
             print("[G1][Teleop] 动捕启动失败：\(error.localizedDescription)")
             await motion.startViewerOnly()
-            if !Task.isCancelled { viewerUnavailable = !motion.worldTrackingReady }
+            if trackingStartup == startup && !Task.isCancelled { viewerUnavailable = !motion.worldTrackingReady }
             return
         }
         startTickLoop()
     }
 
     func stopTeleop() {
+        trackingStartup = nil
+        TeleopDiagnostics.record("action", "stop capture stage=\(gate.stage) revision=\(actionRevision)")
         endMovementSession()
         resetFollowIntent()
         tickTask?.cancel(); tickTask = nil
-        if motion.isRunning || motion.worldTrackingReady { motion.stop() }
+        motion.stop()
         motionReady = false
         viewerUnavailable = false
         sendHz = 0
@@ -488,6 +533,8 @@ final class TeleopModel {
     }
 
     @ObservationIgnored private var handClock = HandPairClock()
+    @ObservationIgnored private var startUplink: StartUplink?
+    @ObservationIgnored private var deliveredHead = -Double.infinity
     @ObservationIgnored private var lastHeadSend: Double = -.infinity
     @ObservationIgnored private var lastReturnHeadSend: Double = -.infinity
 
@@ -510,6 +557,7 @@ final class TeleopModel {
                 let message = VuerProtocol.cameraMove(timestampMS: Int64(timestamp * 1000), matrix: head,
                                                      returnSession: (ticket.runtime, ticket.epoch))
                 guard await client.send(message) else { return }
+                headPackets += 1
                 sentCounter += 1
             }
             // A scoped pose alone does not refresh the old epoch. Until
@@ -528,7 +576,10 @@ final class TeleopModel {
             return
         }
         guard checkHandStream() else { return }
-        guard handClock.take(left: motion.lastLeftTimestamp, right: motion.lastRightTimestamp, now: timestamp),
+        let leftStamp = motion.lastLeftTimestamp
+        let rightStamp = motion.lastRightTimestamp
+        let generation = motion.trackingGeneration
+        guard handClock.take(left: leftStamp, right: rightStamp, now: timestamp),
               let left = motion.leftPoses, let right = motion.rightPoses else { return }
         let nowMS = Int64(Date().timeIntervalSince1970 * 1000)
         let revision = actionRevision
@@ -546,13 +597,18 @@ final class TeleopModel {
         // The pair is captured before any suspension. Do not send an
         // older hand sample after a slow camera write or intent change.
         if timestamp - lastHeadSend >= 1.0 / 30, let packet = currentHeadPacket(timestamp) {
-            guard await client.send(packet) else { return }
+            guard await client.send(packet), revision == actionRevision, connection == client.connectionRevision else { return }
+            deliveredHead = timestamp
+            headPackets += 1
         }
         guard !Task.isCancelled, revision == actionRevision, connection == client.connectionRevision,
               gate.needsHandStream, checkHandStream(),
               pairRevision == motion.interruptedPair, CACurrentMediaTime() - timestamp < 0.15 else { return }
-        guard await client.send(message) else { return }
+        guard await client.send(message), revision == actionRevision, connection == client.connectionRevision else { return }
+        startUplink = StartUplink(connection: connection, generation: generation,
+                                  left: leftStamp, right: rightStamp, head: deliveredHead)
         sentCounter += 1
+        handPackets += 1
 
         // 每 2 秒报一次，确认「在发」以及「手部有没有新帧」
         if tick % (Int(max(sendRateHz, 1)) * 2) == 0 {
@@ -570,8 +626,10 @@ final class TeleopModel {
     }
 
     private func sendCurrentHead(_ timestamp: Double) async -> Bool {
-        guard let packet = currentHeadPacket(timestamp) else { return false }
-        return await client.send(packet)
+        guard let packet = currentHeadPacket(timestamp) else { missingHeads += 1; return false }
+        let sent = await client.send(packet)
+        if sent { headPackets += 1 }
+        return sent
     }
 
     // MARK: 统计
@@ -599,6 +657,11 @@ final class TeleopModel {
 
                 self.lastFrames = (self.sentCounter, self.motion.totalHandUpdates)
                 self.lastSentBytes = self.client.bytesSent
+                if self.now - self.lastStreamReport >= 2 && self.isImmersive {
+                    let rate = String(format: "%.1f", self.uplinkKBps)
+                    TeleopDiagnostics.record("stream", "stage=\(self.gate.stage) ws=\(self.isConnected) compact=\(self.client.compactHands) headTotal=\(self.headPackets) handTotal=\(self.handPackets) missedHeadTotal=\(self.missingHeads) left=\(self.motion.leftAnchorPresent) right=\(self.motion.rightAnchorPresent) generation=\(self.motion.trackingGeneration) fresh=\(self.motion.handsFresh) world=\(self.motion.worldTrackingReady) handHz=\(Int(self.handHz)) sentHz=\(Int(self.sendHz)) KBps=\(rate)")
+                    self.lastStreamReport = self.now
+                }
             }
         }
     }
@@ -644,9 +707,15 @@ final class TeleopModel {
         let startedAt = now
         let address = robotClient
         let known = powerPeer?.matches(address, revision: revision, now: startedAt) == true
-        let snap = await address.state(power: known ? VisionPower.read() : nil)
+        var snap: RobotSnapshot?
+        var issue: String?
+        do { snap = try await address.readState(power: known ? VisionPower.read() : nil) }
+        catch RobotClient.AccessError.forbidden { issue = RobotClient.deniedMessage }
+        catch is DecodingError { issue = "PC2 状态格式不完整，请检查头显和机载版本" }
+        catch { issue = "请检查 PC2 状态连接和头显网络" }
         guard revision == endpointRevision, serial == statusRevision,
               !Task.isCancelled else { return }
+        statusReadIssue = issue
         detectionFinished = true
         if let requested = stopPressedAt, now - requested > 1.6 {
             stopPressedAt = nil
@@ -665,6 +734,10 @@ final class TeleopModel {
             restartNotice = "60 秒内未确认重启结果，请核对机载服务。没有重试。"
         }
         guard let snap else {
+            if previousDiagnostic != "offline" {
+                TeleopDiagnostics.record("state", "PC2 unavailable endpoint=\(revision)")
+                previousDiagnostic = "offline"
+            }
             powerPeer = nil
             panelStatus = nil
             loseMovementStatus()
@@ -704,7 +777,7 @@ final class TeleopModel {
             for ip in targets {
                 group.addTask {
                     let client = RobotClient(host: ip, port: 8099)
-                    guard await client.health(), let result = await client.state() else { return nil }
+                    guard await client.health(), let result = await client.state(), !result.monitorOnly else { return nil }
                     return (ip, result)
                 }
             }
@@ -728,6 +801,7 @@ final class TeleopModel {
             portText = String(port)
         }
         endpointRevision &+= 1
+        statusReadIssue = nil
         automaticAddress = automatic
         host = next
         if automatic { portText = "8012"; robotPortText = "8099" }
@@ -814,12 +888,22 @@ final class TeleopModel {
         !resuming && !emergencyStopped && !followIntentActive && !robotFollowing && !robotReturning && !pausePending
     }
     private var preparationIssue: String? {
-        guard robotAvailable, let panelStatus else { return "请检查 PC2 状态连接和头显网络" }
+        guard robotAvailable, let panelStatus else { return statusReadIssue ?? "请检查 PC2 状态连接和头显网络" }
+        if isImmersive, motionReady, !motion.worldTrackingReady { return "头姿追踪未就绪，请检查世界感知权限并重新进入沉浸空间" }
+        if isImmersive, !motionReady, let issue = motion.startFailure { return issue }
+        if isImmersive, teleopPortOpen, !isConnected {
+            return connectionText == "连接中…" ? "动捕正在连接" : "动捕连接已断开，点「准备双手」重连"
+        }
         if let reason = panelStatus.reason(at: now) { return reason }
+        if gate.phase == "manual", movement?.manualSession(revision: endpointRevision, now: now) == nil {
+            return "PC2 未提供完整的手动会话，无法绑定头姿。请核对机载版本。"
+        }
         if !controlAvailable { return "等待 PC2 确认跟随条件" }
+        if let movement, movement.ownsMode && !modeLease.hasActiveLease && !movement.switching {
+            return "本机头姿上行已停，请在模式栏确认恢复「\(movement.mode.title)」后再准备"
+        }
         if robotRecording { return "录制中，暂不能准备双手" }
         if !isImmersive { return "请进入沉浸界面准备双手" }
-        if !isConnected { return connectionText == "连接中…" ? "动捕正在连接" : "动捕连接已断开，点「准备双手」重连" }
         if !motionReady { return "手部追踪未就绪，请检查动捕权限" }
         return motion.calibrationIssue
     }
@@ -832,11 +916,11 @@ final class TeleopModel {
         return motion.handsFresh ? "条件已恢复，请再点「准备双手」" : "请将双手放在头显可见范围"
     }
     var canPrepare: Bool {
-        isConnected && isImmersive && motionReady && controlAvailable &&
+        isConnected && isImmersive && motionReady && motion.worldTrackingReady && controlAvailable &&
         !robotFollowing && !robotReturning && !robotRecording && !followIntentActive && !pausePending
     }
     var canStart: Bool {
-        motion.handsFresh && gate.startable(now) && controlAvailable &&
+        motion.handsFresh && motion.worldTrackingReady && gate.startable(now) && controlAvailable &&
         !robotFollowing && !robotRecording && !pausePending
     }
     var phaseText: String {
@@ -858,7 +942,10 @@ final class TeleopModel {
         if robotFollowing && gate.initializing { return "PC2 正在初始化，保持双手可见" }
         if robotFollowing {
             if gate.stage != .active { return "PC2 报告跟随，请核实机器人状态" }
-            if gate.phase == "manual" { return "上肢跟随中" }
+            if gate.phase == "manual" && movement?.targetFresh == false {
+                return "PC2 已接受跟随，等待新的双臂目标，请保持头部和双手可追踪"
+            }
+            if gate.phase == "manual" { return movement?.armsOnly == true ? "仅双臂跟随中，手指与跟随移动已禁用" : "上肢跟随中" }
             if supportsHomeCapture == true && !robotRecording && !savingHome && homeIdentity == nil {
                 return "头显跟随中 · 设为回位姿态前请停稳双臂"
             }
@@ -866,7 +953,9 @@ final class TeleopModel {
         }
         if gate.stage == .requesting { return "等待 PC2 确认，超时不会重试" }
         if gate.stage == .prepared {
+            if !motion.worldTrackingReady { return "头姿追踪不可用，请检查世界感知权限" }
             if !gate.startable(now) { return "等待 PC2 收到双手数据" }
+            if movement?.armsOnly == true { return "双腕已准备，仅跟随双臂，不控制手指或移动" }
             return ReturnPose.allCases.contains(where: canReturn) ? "双手已准备，可开始跟随或回位" : "双手已准备，请手动开始跟随"
         }
         if let issue = preparationIssue { return issue }
@@ -874,16 +963,22 @@ final class TeleopModel {
     }
 
     private func noteInterruption(_ reason: String) {
+        TeleopDiagnostics.record("interrupt", reason)
         guard uplinkInterruption == nil else { return }
         let time = Date().formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute().second())
         uplinkInterruption = "\(time) 上行已停 · \(reason)"
     }
 
     func resetFollowIntent(reason: String? = nil) {
+        if followIntentActive || gate.returnRequested {
+            TeleopDiagnostics.record("reset", "stage=\(gate.stage) reason=\(reason ?? "-")")
+        }
         followDetailsExpanded = false
         checkedHands = false
         if gate.armed, let reason { noteInterruption(reason) }
         actionRevision &+= 1
+        startUplink = nil
+        deliveredHead = -.infinity
         startTask?.cancel()
         startTask = nil
         returnTask?.cancel()
@@ -918,9 +1013,12 @@ final class TeleopModel {
     }
 
     func prepareHands() {
+        defer { diagnoseIntent("prepare") }
+        TeleopDiagnostics.record("action", "prepare hands allowed=\(canCheckHands) stage=\(gate.stage) revision=\(actionRevision)")
         guard canCheckHands else { return }
         movementNotice = nil
-        if !isConnected && connectionText != "连接中…" && controlAvailable && !robotRecording {
+        if !isConnected && connectionText != "连接中…" && robotAvailable && teleopPortOpen &&
+            now < (panelStatus?.expires ?? -.infinity) && !robotRecording {
             // Restore the transport only. A separate fresh press is required
             // after opening the socket, even if both hands are already visible.
             reconnect()
@@ -951,10 +1049,12 @@ final class TeleopModel {
         } else if !gate.allowsModeSelection || startTask != nil || robotRecording || robotFollowing {
             return nil
         }
-        return movement?.confirmation(action, now: now)
+        return movement?.confirmation(action, now: now, renewOwned: !modeLease.hasActiveLease)
     }
 
     func confirmMovement(_ selection: VisionMotion.Confirmation) async {
+        defer { diagnoseIntent("mode") }
+        TeleopDiagnostics.record("action", "mode \(selection.action.rawValue) stage=\(gate.stage) revision=\(actionRevision)")
         guard !Task.isCancelled, movementConfirmation(selection.action) == selection else { return }
         if selection.action != .headOn && gate.stage == .prepared {
             // Revoke local hand streaming before any suspension. No pause,
@@ -973,9 +1073,13 @@ final class TeleopModel {
             // Establish the initial pose only after the explicit confirmation.
             guard await sendCurrentHead(pressed), await client.confirmPoseDelivery(),
                   CACurrentMediaTime() - pressed < 0.15 else {
+                TeleopDiagnostics.record("delivery", "mode timeout elapsedMs=\(Int((CACurrentMediaTime() - pressed) * 1000)) missedHeadTotal=\(missingHeads)")
                 if movementRequest?.id == id { movementNotice = "未能及时确认头姿上行，未申请切换。请检查追踪和网络。" }
                 return
             }
+        }
+        if selection.action != .headOn {
+            TeleopDiagnostics.record("delivery", "mode pong=true elapsedMs=\(Int((CACurrentMediaTime() - pressed) * 1000))")
         }
         guard movementRequest?.id == id, !Task.isCancelled, revision == actionRevision, isImmersive, !leavingVR,
               !stopping, !emergencyStopped, isConnected, connection == client.connectionRevision,
@@ -1036,6 +1140,7 @@ final class TeleopModel {
     }
 
     func stopHeadFollow() {
+        TeleopDiagnostics.record("action", "stop head follow stage=\(gate.stage) revision=\(actionRevision)")
         guard !stoppingHead else { return }
         stoppingHead = true
         movementRequest = nil
@@ -1086,32 +1191,64 @@ final class TeleopModel {
 
     // Only an explicit button press can create a start request. No wait for
     // tracking, reconnection, or background retries. Polls only observe state.
-    func startFollow() {
+    func startFollow(armsOnly: Bool = false) {
+        defer { diagnoseIntent("start") }
+        TeleopDiagnostics.record("action", "start follow armsOnly=\(armsOnly) allowed=\(canStart) stage=\(gate.stage) revision=\(actionRevision)")
         let pressed = now
+        let connection = client.connectionRevision
+        let generation = motion.trackingGeneration
         guard canStart, startTask == nil, checkHandStream(),
               let command = gate.requestOnce(now: pressed, hands: motion.handsFresh,
-                               generation: motion.trackingGeneration) else { return }
+                                             generation: generation, confirmArmsOnly: armsOnly) else { return }
         followDetailsExpanded = false
         let revision = actionRevision
+        let address = robotClient
+        let manual = gate.phase == "manual"
+        let ticketDeadline = gate.supervisorFreshUntil - 0.25
+        let sent = startUplink
+        statusRevision &+= 1
+        readingStatusAt = nil
         startTask = Task { @MainActor [weak self] in
             guard let self, revision == self.actionRevision, !Task.isCancelled else { return }
-            guard self.now - pressed < 0.10, self.checkHandStream(), self.gate.stage == .requesting else {
-                self.resetFollowIntent(reason: "开始请求未及时发出")
+            // Bind the ping to a pair actually sent *before* it. Hand samples
+            // arriving during the ping cannot authorize this button press.
+            if manual {
+                let delivered = await self.client.confirmPoseDelivery()
+                TeleopDiagnostics.record("delivery", "start pong=\(delivered) elapsedMs=\(Int((self.now - pressed) * 1000)) headTotal=\(self.headPackets) handTotal=\(self.handPackets)")
+                guard !Task.isCancelled, revision == self.actionRevision else { return }
+                guard delivered, sent?.valid(now: CACurrentMediaTime(), connection: connection,
+                                             generation: generation) == true else {
+                    self.resetFollowIntent(reason: "未在 150 毫秒内确认头姿和双手送达，请重新准备双手")
+                    return
+                }
+            }
+            guard self.now - pressed < 0.10, self.client.connectionRevision == connection,
+                  self.motion.worldTrackingReady, self.checkHandStream(),
+                  self.gate.canSendStart(now: self.now, ticketDeadline: ticketDeadline),
+                  !self.robotRecording, !self.pausePending, !self.leavingVR else {
+                self.resetFollowIntent(reason: "开始请求未及时发出或追踪状态已变化")
                 return
             }
-            let response = await self.robotClient.command(command)
+            let response = await address.command(command)
             guard !Task.isCancelled, revision == self.actionRevision else { return }
             self.startTask = nil
-            if response?.ok != true {
-                self.resetFollowIntent(reason: "开始请求未获确认")
-                self.robotMessage = "开始请求未获确认，请核实机器人状态"
+            if self.gate.stage == .requesting {
+                if let refusal = response?.movementRejection, response?.msg != "机载端未确认请求" {
+                    self.resetFollowIntent(reason: refusal)
+                    self.robotMessage = refusal
+                } else if response?.ok != true {
+                    self.robotMessage = "未收到开始回执，正在核对 PC2 跟随状态。不会重发。"
+                }
             }
+            await self.refreshRobot()
+            if self.gate.stage == .active { self.robotMessage = "" }
         }
     }
 
     // This POST uses a separate session. It does not wait for a recent tracking
     // pair, a controller lease, a dataset command or a running return.
     func emergencyStop() {
+        TeleopDiagnostics.record("action", "emergency stop stage=\(gate.stage) revision=\(actionRevision)")
         if isImmersive { panelVisible = true }
         let address = robotClient
         let endpoint = endpointRevision
@@ -1132,6 +1269,7 @@ final class TeleopModel {
         stopNotice = "正在发送急停，运动意图已清除。"
         Task(priority: .high) { @MainActor [weak self] in
             let reply = await address.emergencyStop()
+            TeleopDiagnostics.record("stop", "ack=\(reply?.ok.map(String.init) ?? "missing")")
             guard let self, self.endpointRevision == endpoint,
                   self.stopSequence == sequence, self.stopping else { return }
             self.stopNotice = reply?.ok == true
@@ -1144,6 +1282,7 @@ final class TeleopModel {
     // A successful HTTP response acknowledges acceptance only. The durable
     // revision must then be observed in the same PC2 runtime.
     func captureHome(_ pressed: RuntimeIdentity) {
+        TeleopDiagnostics.record("action", "save home stage=\(gate.stage) revision=\(actionRevision)")
         guard homeIdentity == pressed, let ticket = homeTicket else { return }
         let address = robotClient
         pendingHome = (ticket, nil, now)
@@ -1167,6 +1306,7 @@ final class TeleopModel {
     // A fresh pair is required at the button press. Once submitted, a
     // compatible server accepts only the scoped, live headset stream.
     func pauseAndReturn(_ pose: ReturnPose = .home, confirmed: RuntimeIdentity? = nil) {
+        TeleopDiagnostics.record("action", "return \(pose.rawValue) stage=\(gate.stage) revision=\(actionRevision)")
         let pressed = now
         guard returnTask == nil, !robotReturning, !pausePending else { return }
         guard canReturn(pose), pose == .home || confirmed == presetIdentity else {
@@ -1229,6 +1369,7 @@ final class TeleopModel {
     }
 
     func pauseFollow(explanation: String? = nil) {
+        TeleopDiagnostics.record("action", "pause stage=\(gate.stage) revision=\(actionRevision)")
         guard canPause else { return }
         let send = robotReturning || (controlAvailable && (gate.stage == .requesting || robotFollowing))
         resetFollowIntent()
@@ -1245,6 +1386,7 @@ final class TeleopModel {
 
     // Reconnecting the uplink alone never authorizes hand data or control.
     func reconnect() {
+        TeleopDiagnostics.record("action", "reconnect stage=\(gate.stage) revision=\(actionRevision)")
         resetFollowIntent(reason: "重新连接动捕")
         client.disconnect()
         isConnected = false
@@ -1255,6 +1397,7 @@ final class TeleopModel {
     // Single explicit tap. A fresh poll after the POST must show the next
     // generation in standby. No retries, hand preparation or follow request.
     func resumeStandby(_ pressed: RuntimeIdentity) async {
+        TeleopDiagnostics.record("action", "resume standby stage=\(gate.stage) revision=\(actionRevision)")
         guard !Task.isCancelled, resumeIdentity == pressed, let ticket = resumeTicket else { return }
         pendingResume = (ticket, nil)
         restartNotice = nil
@@ -1278,6 +1421,7 @@ final class TeleopModel {
     // The confirmation captures the previous runtime and epoch. Read the
     // latest ticket only at confirmation, once, without any implicit retries.
     func confirmRestart(_ identity: RuntimeRestart.Identity) async {
+        TeleopDiagnostics.record("action", "restart stage=\(gate.stage) revision=\(actionRevision)")
         guard !Task.isCancelled, restartIdentity == identity, let ticket = restartTicket else { return }
         let attempt = RuntimeRestart.Attempt(identity: identity, startedAt: now)
         restartAttempt = attempt
@@ -1429,9 +1573,49 @@ final class TeleopModel {
         datasetDir = snap.datasetDir
         rawEpisodes = snap.rawEpisodes
         lerobotEpisodes = snap.lerobotEpisodes
+        diagnoseStatus(snap, startedAt: startedAt)
+    }
+
+    private func diagnoseIntent(_ name: String) {
+        let issue = handCheckNotice ?? motion.trackingIssue ?? phaseText
+        TeleopDiagnostics.record("intent", "\(name) stage=\(gate.stage) connected=\(isConnected) ready=\(motionReady) fresh=\(motion.handsFresh) canStart=\(canStart) pending=\(startTask != nil) \(issue)")
+    }
+
+    // Use local sequence numbers rather than persisting reusable PC2 command identifiers.
+    private func diagnoseStatus(_ snap: RobotSnapshot, startedAt: Double) {
+        let h = snap.hb
+        if lastDiagnosticEpoch != h?.CONTROL_EPOCH {
+            epochSerial += 1
+            lastDiagnosticEpoch = h?.CONTROL_EPOCH
+        }
+        if lastDiagnosticRuntime != h?.RUNTIME_ID {
+            runtimeSerial += 1
+            lastDiagnosticRuntime = h?.RUNTIME_ID
+        }
+        func flag(_ v: Bool?) -> String { v.map { $0 ? "1" : "0" } ?? "-" }
+        let code = TeleopDiagnostics.code
+        let summary = [
+            "target=\(endpointRevision) proc=\(snap.proc) runtime#\(runtimeSerial) epoch#\(epochSerial)",
+            "port=\(snap.teleopPort) ready=\(snap.ready) recording=\(snap.recording)",
+            "phase=\(code(h?.CONTROL_PHASE)) reason=\(code(h?.CONTROL_REASON)) mode=\(code(h?.MANUAL_MODE)) pending=\(code(h?.PENDING_MODE))",
+            "gait=\(code(h?.GAIT_REASON)) issue=\(code(h?.MODE_ISSUE)) progress=\(code(h?.MODE_PROGRESS))",
+            "locked=\(flag(h?.LOCKED)) fatal=\(flag(h?.FATAL)) hold=\(flag(h?.HOLD_CONFIRMED)) mac=\(flag(h?.MAC_ONLINE))",
+            "owns=\(flag(h?.VISION_OWNS_MODE)) canTakeOver=\(flag(h?.VISION_CAN_TAKEOVER)) canVision=\(flag(h?.CAN_VISION))",
+            "switch=\(flag(h?.MODE_SWITCHING)) headFollow=\(flag(h?.HEAD_FOLLOW)) moving=\(flag(h?.MOVING))",
+            "armsOnly=\(flag(h?.VISION_ARMS_ONLY)) fingerMask=\(h?.FINGER_FAULT_MASK ?? -1) startIssue=\(code(h?.VISION_START_CODE)) armTargetFresh=\(flag(h?.VISION_TARGET_FRESH))",
+            "tracking=\(flag(h?.TRACKING_FRESH)) start=\(flag(h?.START)) following=\(snap.following) initializing=\(flag(h?.INITIALIZING))",
+            "lease=\(modeLease.hasActiveLease) stage=\(gate.stage) eligible=\(controlAvailable) canStart=\(canStart)"
+        ].joined(separator: " ")
+        guard summary != previousDiagnostic || now - lastDiagnostic >= 10 else { return }
+        previousDiagnostic = summary
+        lastDiagnostic = now
+        let latency = String(format: "%.0f", (now - startedAt) * 1000)
+        let age = String(format: "%.0f", (snap.hbAge ?? -1) * 1000)
+        TeleopDiagnostics.record("state", "\(summary) pollMs=\(latency) heartbeatMs=\(age) \(phaseText)")
     }
 
     func startRecording() async {
+        TeleopDiagnostics.record("action", "record start stage=\(gate.stage) revision=\(actionRevision)")
         if canStartRecording {
             recordingPending = true
             defer { recordingPending = false }
@@ -1444,6 +1628,7 @@ final class TeleopModel {
     }
 
     func stopRecording() async {
+        TeleopDiagnostics.record("action", "record stop stage=\(gate.stage) revision=\(actionRevision)")
         if canStopRecording && !recordingPending {
             recordingPending = true
             defer { recordingPending = false }

@@ -497,18 +497,24 @@ private struct VisionMotionControls: View {
                         .fontWeight(.medium)
                     Spacer(minLength: 0)
                     if model.showsFollowToolbar && model.movement?.mode == .mobile {
-                        Text("开启后，走动和转头会带动机器人。").font(.caption).foregroundStyle(.secondary)
-                        choice(.headOn, "跟随移动…")
+                        if model.movement?.armsOnly != true {
+                            Text("开启后，走动和转头会带动机器人。").font(.caption).foregroundStyle(.secondary)
+                            choice(.headOn, "跟随移动…")
+                        }
                     } else if !model.showsFollowToolbar {
                         if let hint = model.movement?.selectionHint {
                             Text(hint).font(.caption).foregroundStyle(.secondary)
                         }
                         choice(.upper, "仅上肢")
-                        choice(.mobile, "移动 + 上肢")
+                        choice(.mobile, "站立 + 上肢")
                     }
                 }
             }
             .frame(maxWidth: .infinity, minHeight: 48)
+            if let state = model.movement, let notice = state.fingerNotice {
+                Text(notice + (state.armsOnly ? "。仅跟随双臂，手指与跟随移动已禁用。" : "。请核对手部状态。"))
+                    .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
             if let notice = model.movementNotice {
                 Text(notice).font(.caption)
                     .foregroundStyle(model.checkingMode ? Color.primary : Color.orange)
@@ -523,7 +529,8 @@ private struct VisionMotionControls: View {
 
     private func choice(_ action: VisionMotion.Action, _ title: String) -> some View {
         let selection = model.movementConfirmation(action)
-        return Button(title) { confirmation = selection }
+        let prefix = selection?.renewsOwnership == true ? "恢复" : selection?.takesOwnership == true ? "接管" : ""
+        return Button(prefix + title) { confirmation = selection }
             .fixedSize()
             .disabled(selection == nil)
     }
@@ -536,14 +543,16 @@ private struct VisionMotionControls: View {
 
     private func confirmTitle(_ selection: VisionMotion.Confirmation) -> String {
         if selection.action == .headOn { return "确认跟随移动" }
+        if selection.renewsOwnership { return "确认恢复" }
         return selection.takesOwnership ? "确认接管" : "确认切换"
     }
 
     private func warning(_ selection: VisionMotion.Confirmation) -> String {
-        let owner = selection.takesOwnership ? "控制权将从原控制端转交头显。" : ""
+        let owner = selection.renewsOwnership ? "将重新申请当前模式，之后需手动准备双手。" :
+            selection.takesOwnership ? "控制权将从原控制端转交头显。" : ""
         switch selection.action {
         case .upper: return owner + "仅上肢。请确认机器人静止，机身和四肢有独立支撑，人员已远离。"
-        case .mobile: return owner + "移动 + 上肢可能解除低层持位并主动站起。请确认双脚平稳着地，已做好防倒保护并清场。"
+        case .mobile: return owner + "站立 + 上肢可能解除低层持位并主动站起。请确认双脚平稳着地，已做好防倒保护并清场。跟随移动需另行开启。"
         case .headOn: return "机器人将随头显平移和转向。请先站稳并面向前方，确认双方路径畅通、现场急停可用。"
         }
     }
@@ -567,7 +576,7 @@ struct ImmersivePanel: View {
                     Divider()
                 }
             }
-            if !recovering && (!following || model.movement?.mode == .mobile || model.movement?.headFollow == true) {
+            if !recovering && (!following || model.movement?.mode == .mobile || model.movement?.headFollow == true || model.movement?.armsOnly == true) {
                 VisionMotionControls()
             }
             if recovering {
@@ -704,8 +713,14 @@ struct ImmersivePanel: View {
         HStack(spacing: 10) {
             if model.canPause {
                 if model.canStart {
-                    Button("开始跟随") { model.startFollow() }
-                        .buttonStyle(.borderedProminent).tint(.green)
+                    if model.movement?.armsOnly == true {
+                        Button("仅启动双臂") { model.startFollow(armsOnly: true) }
+                            .buttonStyle(.borderedProminent).tint(.orange)
+                            .accessibilityHint("故障手指已隔离。仅跟随双臂，不控制手指或移动。")
+                    } else {
+                        Button("开始跟随") { model.startFollow() }
+                            .buttonStyle(.borderedProminent).tint(.green)
+                    }
                     if model.showPauseHome { ReturnHomeButton() }
                 }
                 PauseControls()

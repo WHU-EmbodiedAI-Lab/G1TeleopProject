@@ -451,6 +451,10 @@ struct PanelStatusCheck {
         precondition(!lease.permitsHeadOnly(owned, now: 2.6))
         precondition(owned.confirmation(.upper, now: 1.1) != nil)
         precondition(owned.confirmation(.mobile, now: 1.1) == nil)
+        let renew = owned.confirmation(.mobile, now: 1.1, renewOwned: true)!
+        precondition(renew.renewsOwnership && !renew.takesOwnership)
+        precondition(owned.path(renew, now: 1.1) == "/cmd?c=CMD_MOBILE.12.3")
+        precondition(pending.path(renew, now: 1.1) == nil && owned.path(renew, now: 1.7) == nil)
         lease.observe(nil, now: 2.7)
         lease.observe(refreshed, now: 2.8)
         precondition(!lease.permitsHeadOnly(refreshed, now: 2.8))
@@ -490,6 +494,64 @@ struct PanelStatusCheck {
             let ownershipChanged = movement(try snap(fields.merging(["VISION_OWNS_MODE": true]) { _, v in v }))
             precondition(ownershipChanged?.path(take, now: 1.1) == nil)
         }
+        let monitor = try JSONDecoder().decode(RobotSnapshot.self, from: Data(
+            #"{"proc":"running","following":false,"paused":true,"recording":false,"ready":true,"hb":{"G1_SUPERVISED":true,"STOP":false},"hb_age":0.01}"#.utf8))
+        precondition(monitor.monitorOnly && !monitor.teleopPort && movement(monitor) == nil)
+        let monitorPanel = RobotPanelStatus(monitor, startedAt: 1, now: 1.01)
+        precondition(monitorPanel.reason(at: 1.02)?.contains("监看") == true)
+        let pair = StartUplink(connection: 3, generation: 5, left: 9.99, right: 10, head: 9.95)
+        precondition(pair.valid(now: 10.05, connection: 3, generation: 5))
+        precondition(!pair.valid(now: 10.11, connection: 3, generation: 5))
+        precondition(!pair.valid(now: 10.05, connection: 4, generation: 5))
+        precondition(!pair.valid(now: 10.05, connection: 3, generation: 6))
+        let stale = StartUplink(connection: 3, generation: 5, left: 9.88, right: 10, head: 10)
+        precondition(!stale.valid(now: 10.05, connection: 3, generation: 5))
+
+        // A Mac-owned mobile lease cannot silently become an arms-only grant.
+        var fault: [String: Any] = ["CONTROL_PHASE": "manual", "MANUAL_MODE": "mobile",
+            "FINGER_FAULT_MASK": 128, "VISION_ARMS_ONLY": false, "VISION_CAN_TAKEOVER": true, "MOVING": false,
+            "VISION_START_ISSUE": "手指已隔离，请先接管", "CAN_VISION": false]
+        let blocked = try snap(fault)
+        precondition(blocked.hb?.connectionIssue == "手指已隔离，请先接管")
+        precondition(movement(blocked)?.fingerNotice?.contains("右拇指辅助旋转") == true)
+        let grant = movement(blocked)!.confirmation(.mobile, now: 1.08)!
+        precondition(grant.takesOwnership && !grant.renewsOwnership)
+        var gated = VisionGate()
+        observe(&gated, blocked)
+        precondition(!gated.prepare(now: 1.08, generation: 1))
+        fault["VISION_START_ISSUE"] = NSNull()
+        fault["VISION_ARMS_ONLY"] = true
+        fault["CAN_VISION"] = true
+        observe(&gated, try snap(fault))
+        precondition(!gated.prepare(now: 1.08, generation: 1))
+        fault["VISION_OWNS_MODE"] = true
+        fault["VISION_CAN_TAKEOVER"] = false
+        fault["CONTROL_EPOCH"] = 12
+        observe(&gated, try snap(fault))
+        precondition(gated.prepare(now: 1.08, generation: 1))
+        fault["CONTROL_SAMPLE"] = 5
+        fault["TRACKING_FRESH"] = true
+        observe(&gated, try snap(fault))
+        precondition(gated.requestOnce(now: 1.09, hands: true, generation: 1) == nil)
+        let arms = gated.requestOnce(now: 1.09, hands: true, generation: 1, confirmArmsOnly: true)
+        precondition(arms?.path == "/cmd?c=CMD_START_ARMS.12.5" && arms?.method == "GET")
+        precondition(gated.canSendStart(now: 1.10, ticketDeadline: 1.12))
+        precondition(!gated.canSendStart(now: 1.13, ticketDeadline: 1.12))
+        let armsLive = try snap(fault, following: true)
+        for mismatch: [String: Any] in [["HEAD_FOLLOW": true], ["MOVING": true], ["RUNTIME_ID": 9],
+                                          ["VISION_OWNS_MODE": false], ["FINGER_FAULT_MASK": 4096]] {
+            var blockedGate = gated
+            let changed = try snap(fault.merging(mismatch) { _, new in new }, following: true)
+            observe(&blockedGate, changed)
+            precondition(!blockedGate.armed)
+        }
+        observe(&gated, armsLive)
+        precondition(gated.showsFollowToolbar(1.1))
+        precondition(movement(armsLive)!.confirmation(.headOn, now: 1.1) == nil)
+        fault["FINGER_FAULT_MASK"] = 0
+        fault["VISION_ARMS_ONLY"] = false
+        observe(&gated, try snap(fault, following: true))
+        precondition(!gated.armed)
         let denied = try JSONDecoder().decode(RobotReply.self, from: Data(#"{"ok":false,"msg":"请等待底盘停稳"}"#.utf8))
         precondition(denied.movementRejection == "请等待底盘停稳")
 
