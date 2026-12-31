@@ -1227,6 +1227,61 @@ void timed_model() {
         r.tick();
     assert(r.last.source == "hold" && r.state()["reason"] == "api_timeout");
 }
+void skipped_model_tail(bool skip_frozen) {
+    Rig r(true, true);
+    r.activate_api();
+    const double stamp = r.t;
+    ModelPlan plan{};
+    for (auto &row : plan) {
+        row.q[0] = .02;
+        row.q[7] = .05;
+        row.hands = Hands{};
+        (*row.hands)[0][2] = .4;
+    }
+    assert(r.c.model_plan(r.plan_ids(), stamp, plan, Hands{}, r.t).first == 200);
+    auto tick = [&] {
+        r.c.hand_feedback(Hands{}, r.t);
+        r.tick();
+    };
+    while (r.t + .06 < stamp + n17_plan_horizon)
+        tick();
+    const auto sent = r.last;
+    assert(sent.source == "api" && sent.hands && sent.q[0] > 0 && sent.q[7] > 0);
+    // The final sample expires in the writer, after the planner accepted it.
+    r.c.hand_feedback(Hands{}, r.t);
+    r.f.stamp = r.t = sent.valid_until - .001;
+    bool skipped = false;
+    assert(!r.c.step(r.f, r.t, [&](Output &out) {
+        assert(out.source == "api" && out.hands && out.valid_until == sent.valid_until);
+        skipped = true;
+        return Publication::skipped;
+    }));
+    assert(skipped);
+    // Feedback differs both from the initial pose and the last successful command.
+    r.f.q[0] = .01;
+    r.f.q[7] = .03;
+    tick();
+    assert(r.last.source == "api" && r.last.q == sent.q && !r.last.hands);
+    const auto deadline = r.last.valid_until;
+    assert(std::abs(deadline - (stamp + n17_target_ttl)) < eps);
+    if (skip_frozen) {
+        // A later missed write may already have switched the source to hold.
+        // The API timeout must still refresh both arms from measured joints.
+        r.t += .03;
+        r.f.stamp = r.t;
+        assert(!r.c.step(r.f, r.t, [](Output &) { return Publication::skipped; }));
+    }
+    while (r.t + .03 < deadline) {
+        tick();
+        assert(r.last.source == (skip_frozen ? "hold" : "api"));
+        assert(r.last.q == sent.q && !r.last.hands);
+    }
+    tick();
+    assert(r.state()["reason"] == "api_timeout");
+    assert(r.last.source == "hold" && r.last.q == r.f.q && !r.last.hands);
+    tick();
+    assert(r.last.q == r.f.q && !r.last.hands);
+}
 void preset_feedback() {
     Arm initial{};
     initial[2] = -.19;
@@ -1475,6 +1530,8 @@ int main() {
     api_gravity_handoff();
     smooth_move();
     timed_model();
+    skipped_model_tail(false);
+    skipped_model_tail(true);
     preset_feedback();
     plan_revocation();
     std::cout << "Control state transitions verified\n";

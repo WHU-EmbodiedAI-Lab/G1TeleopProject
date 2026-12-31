@@ -327,6 +327,7 @@ class Control {
     std::string return_state() const;
     Output output(double);
     bool reset_confirmed(double now) const;
+    void finish_playback();
     void interpolate(Output &, double now, double dt);
 };
 } // namespace g1

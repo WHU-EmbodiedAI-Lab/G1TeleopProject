@@ -230,7 +230,7 @@ void Control::change(const std::string &mode, const std::string &why, double t, 
         freeze(t);
     else {
         hold_effort_ = {};
-        if (mode == "stopped" || source_ != "hold" || !hold_)
+        if (mode == "stopped" || why == "api_timeout" || source_ != "hold" || !hold_)
             hold_ = ready(t) ? std::optional<Arm>(frame_->q) : std::nullopt;
     }
     confirmed_write_.reset();
@@ -931,17 +931,22 @@ void Control::sample_playback(Output &o, double t) const {
                 (*o.hands)[side][j] = value((*p.entry.hands)[side][j], (*a.hands)[side][j],
                                             (*b.hands)[side][j]);
 }
+void Control::finish_playback() {
+    // A completed or missed segment never renews the enclosing API lease.
+    target_->q = sent_;
+    target_->hands.reset();
+    playback_.reset();
+    sent_hands_.reset();
+}
 void Control::interpolate(Output &o, double t, double dt) {
     if (playback_) {
         const auto &p = *playback_;
         if (t >= p.end) {
             // Preserve the API lease but freeze the last successful position.
             // In particular, never keep chasing an unachieved final knot.
-            o.q = target_->q = sent_;
+            finish_playback();
+            o.q = sent_;
             o.hands.reset();
-            target_->hands.reset();
-            playback_.reset();
-            sent_hands_.reset();
             return;
         }
         o.valid_until = std::min(o.valid_until, p.end);
@@ -1458,6 +1463,13 @@ bool Control::step(const Frame &input, double t, const Writer &emit) {
     }
     if (result.result == Publication::skipped && (o.source == "vision" || o.source == "api")) {
         // No acknowledgement. Consume the missed input without advancing the last successful write.
+        if (o.source == "api" && playback_) {
+            // The writer can cross the segment deadline between interpolation
+            // and publication. Freeze as on normal completion, without retrying
+            // the missed pose or switching to feedback before the API timeout.
+            finish_playback();
+            return false;
+        }
         used_ = target_time_;
         if (o.source == "api") {
             hold_ = sent_;
